@@ -1,0 +1,75 @@
+# z50u_openandroiddex — Magisk bridge for OpenAndroidDeX standalone
+
+**Target:** nubia Z50 Ultra (NX712J), MyOS 13 (Android 13), Magisk root.
+**License:** GPL-3.0-or-later. Bundles `openandroiddex-wmd.dex` from the
+`OpenAndroidDeX-Z50U` fork; source is in that repository under
+`openandroiddex-wmd/src` (see `Z50U-FORK-NOTICE.md`).
+
+## What it does
+
+OpenAndroidDeX standalone mode normally relies on the Windows/macOS companion
+to set several things over adb. This module applies them at boot:
+
+1. `settings put global hidden_api_policy 1` — lets `setLaunchWindowingMode(5)`
+   put apps into freeform windows on MyOS 13.
+2. Grants `SYSTEM_ALERT_WINDOW` (via `appops android:system_alert_window`),
+   `WRITE_SECURE_SETTINGS`, `POST_NOTIFICATIONS`, Doze whitelist.
+3. Enables the `CaptionService` accessibility service (window tracking /
+   taskbar Home minimise-restore; API 33 does not draw custom title bars).
+4. Allows the `DexNotifications` notification listener.
+5. Runs `openandroiddex-wmd.dex` as **uid 2000 (shell)** on `127.0.0.1:7191`,
+   restarting it after each boot.
+6. Watches `dumpsys display` every 2 s for `EXTERNAL` / `WIFI` displays. When a
+   new display id > 0 appears, launches
+   `com.ccrstech.openandroiddex.launcher/.LauncherActivity` on that display
+   with root `am start --display <id>`.
+
+## Install
+
+1. Install the fork APK (`OpenAndroidDeX-Z50U.apk`) normally or silently.
+2. Flash `z50u_openandroiddex_v1.0.zip` in Magisk (or copy the folder to
+   `/data/adb/modules/z50u_openandroiddex` and reboot).
+3. Reboot. Check logs:
+   - `/data/adb/z50u_openandroiddex/oad.log`
+   - `/data/adb/z50u_openandroiddex/service.log`
+   - `/data/adb/z50u_openandroiddex/wmd.log`
+   - `logcat -s OpenDeX` for the app side (`[z50u]` lines).
+
+## Usage
+
+- **External USB-C / HDMI monitor**: plug it in. The watcher launches the
+  desktop on the external display automatically.
+- **Manual launch / status**: tap the module's Action button in Magisk (runs
+  `action.sh`), or as root:
+  ```sh
+  sh /data/adb/modules/z50u_openandroiddex/bin/oadctl.sh status
+  sh /data/adb/modules/z50u_openandroiddex/bin/oadctl.sh action
+  ```
+- **Config** `/data/adb/z50u_openandroiddex/config`:
+  ```sh
+  WATCH_TYPES="EXTERNAL WIFI"   # add OVERLAY only for adb overlay-display tests
+  WATCH_POLL=2
+  ```
+  Do **not** add `VIRTUAL` unless you want Olyvexis/scrcpy virtual displays to
+  be taken over by OpenAndroidDeX.
+- **Stop wmd / module**: `oadctl.sh stop-wmd`, or disable the module in Magisk
+  and reboot. Removing the module cleans up `/data/adb/z50u_openandroiddex`.
+- **Coexistence with Taskbar/Olyvexis**: this module does not change default
+  HOME. It only launches on watched external displays. Keep Taskbar's desktop
+  mode off if you want OpenAndroidDeX to own the external display; both use
+  `SECONDARY_HOME` otherwise.
+
+## Notes / limits on Z50U MyOS 13
+
+- Android 13 cannot draw OpenAndroidDeX's custom window title bars
+  (`attachAccessibilityOverlayToWindow` is API 34); apps on the external
+  display use the platform's freeform caption bar. Resizing/moving works via
+  the system caption and/or taskbar `wmd` bounds commands.
+- `hidden_api_policy` is read when an app process starts; the boot script sets
+  it before the watcher launches the desktop. If the setting was missing when
+  the Launcher process started, relaunch the desktop after the boot script
+  fixes it.
+- The `wmd` daemon must run as uid 2000 (`shell`) for `am start --display` on
+  untrusted/overlay displays and for `DESKTOP`/taskbar actions. Do not start it
+  as root from `su -c` unless debugging: the launcher only accepts uid 2000 or
+  root for the full command set; shell is what upstream expects.

@@ -1,0 +1,51 @@
+# Z50U fork notice / GPL-3.0 compliance
+
+This repository is a **fork of Open Android DeX** for the **nubia Z50 Ultra
+(NX712J), MyOS 13 / Android 13**, maintained as a separate GPL-3.0 work.
+
+- Upstream: https://github.com/dotnetdreamer/open-android-dex
+- Upstream base commit: `90707bc723516076cc072d3f851d100a6200220d` (v0.3.41, 2026-12-29)
+- Fork branch: `z50u-myos13`
+- License: **GNU GPL-3.0-or-later** (same as upstream `LICENSE` / `COPYRIGHT`)
+
+## Modifications in this fork
+
+Original upstream copyright (`Open Android DeX, Copyright (C) 2026 Idrees`) is
+preserved in `COPYRIGHT`. Modifications below are Copyright (C) 2026 the Z50U
+fork contributors and are licensed under GPL-3.0-or-later.
+
+1. `openandroiddex-launcher/app/src/main/java/com/ccrstech/openandroiddex/launcher/Z50UCompat.java`
+   (new): nubia/ZTE MyOS device detection, logcat profile line, self-repair of
+   `Settings.Global.hidden_api_policy=1` when `WRITE_SECURE_SETTINGS` is granted,
+   and cached `ActivityOptions.setLaunchWindowingMode(5)` reflection with a
+   one-time warning instead of silently dropping freeform mode.
+2. `openandroiddex-launcher/app/src/main/java/com/ccrstech/openandroiddex/launcher/LauncherActivity.java`
+   (modified): calls `Z50UCompat.prepareStandalone(this)` in `onCreate`, and
+   delegates the freeform-mode reflection in `shapeForDesktop` to
+   `Z50UCompat.applyFreeformWindowingMode`.
+3. `z50u/magisk/z50u_openandroiddex/` (new): Magisk module
+   `z50u_openandroiddex` that provides the PC-side glue OpenAndroidDeX normally
+   needs over adb for standalone mode: sets `hidden_api_policy=1`, grants
+   overlay / `WRITE_SECURE_SETTINGS` / notification listener / accessibility,
+   starts `openandroiddex-wmd.dex` as shell uid 2000, and watches for external
+   displays to launch the desktop on display id > 0.
+4. `z50u/` helper scripts and test logs (new).
+
+## Distribution compliance
+
+If you distribute an APK, module zip, or any modified build from this fork:
+
+- keep `LICENSE` and `COPYRIGHT` intact and include this notice;
+- state that the build is modified from upstream Open Android DeX and list the
+  modified files (above);
+- provide the **complete corresponding source** of the exact build under
+  GPL-3.0-or-later (this repository, at the matching commit/tag, is that source);
+- do not add GPL-prohibited restrictions, DRM, or closed-source subclasses.
+
+The bundled `z50u/magisk/z50u_openandroiddex/openandroiddex-wmd.dex` is built
+from `openandroiddex-wmd/src` in this same repository; the module scripts are
+included in source under `z50u/magisk/z50u_openandroiddex/` and are themselves
+GPL-3.0-or-later.
+
+Third-party components listed in `COPYRIGHT` keep their own licenses; see the
+upstream `COPYRIGHT` and `open-android-dex-tauri/src-tauri/resources/THIRD_PARTY_LICENSES.md`.

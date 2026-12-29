@@ -876,6 +876,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         refreshDisplayMetrics();
+        Z50UCompat.prepareStandalone(this);
         // First line the PC sees from us: which display we actually landed on
         // (it asked for one specific id), at what scale, and which of the two
         // chrome layouts that width bought.
@@ -7302,12 +7303,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // off a Bundle (ActivityOptions.fromBundle is hidden), and a window that opens
         // in the corner of the screen instead of where it was asked for reads as a bug.
         if (bounds != null) lastShapedBounds = new Rect(bounds);
-        try {
-            ActivityOptions.class
-                    .getMethod("setLaunchWindowingMode", int.class)
-                    .invoke(opts, 5 /* WINDOWING_MODE_FREEFORM */);
-        } catch (Exception ignored) {
-        }
+        Z50UCompat.applyFreeformWindowingMode(opts);
         return opts;
     }
 
