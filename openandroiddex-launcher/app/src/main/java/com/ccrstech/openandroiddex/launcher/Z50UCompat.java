@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.provider.Settings;
+import android.view.Display;
 
 import java.lang.reflect.Method;
 
@@ -46,6 +47,19 @@ final class Z50UCompat {
         String fingerprint = Build.FINGERPRINT == null ? "" : Build.FINGERPRINT;
         return display.startsWith("MyOS") || display.contains("MyOS")
                 || fingerprint.contains("/MyOS") || fingerprint.contains("MyOS");
+    }
+
+    /**
+     * MyOS 13 force-hides {@code TYPE_APPLICATION_OVERLAY} windows on a
+     * secondary display: WindowManager marks them
+     * {@code mForceHideNonSystemOverlayWindow=true} and they never become
+     * visible, while a {@code TYPE_ACCESSIBILITY_OVERLAY} from CaptionService
+     * does show. Callers use this to skip app-overlay windows there and take
+     * their accessibility-overlay or in-activity path instead.
+     */
+    static boolean isMyOsSecondaryDisplay(Display display) {
+        return isZteMyOs() && display != null
+                && display.getDisplayId() != Display.DEFAULT_DISPLAY;
     }
 
     /**

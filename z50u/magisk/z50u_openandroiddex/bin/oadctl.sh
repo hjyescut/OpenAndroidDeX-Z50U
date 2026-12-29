@@ -130,6 +130,37 @@ setup_permissions() {
         && log "notification listener allowed" || log "WARN: notification listener not allowed"
 }
 
+# MyOS 13 quirk: once a package was force-stopped (or its process died hard),
+# writing enabled_accessibility_services while it is stopped does not bind the
+# service when the activity is later started. Without CaptionService bound the
+# taskbar falls back to an in-activity bar (MyOS hides app overlays on the
+# secondary display). If the setting is present but the service is not in
+# dumpsys accessibility's Bound services, toggle just our component once the
+# app process is up; CaptionService.onServiceConnected then re-seats the bar.
+ensure_a11y_bound() {
+    enabled=$(settings get secure enabled_accessibility_services 2>/dev/null)
+    [ "$enabled" = "null" ] && enabled=""
+    case ":$enabled:" in
+        *":$A11Y:"*) ;;
+        *) return 0 ;;
+    esac
+    if dumpsys accessibility 2>/dev/null | grep -q 'label=Open Android DeX'; then
+        return 0
+    fi
+    log "accessibility service enabled but not bound — rebinding"
+    rest=$(printf '%s' "$enabled" | sed -e "s|$A11Y||" -e 's|::*|:|g' -e 's|^:||' -e 's|:$||')
+    if [ -z "$rest" ]; then
+        settings delete secure enabled_accessibility_services >/dev/null 2>&1
+    else
+        settings put secure enabled_accessibility_services "$rest" >/dev/null 2>&1
+    fi
+    settings put secure accessibility_enabled 0 >/dev/null 2>&1
+    sleep 1
+    settings put secure enabled_accessibility_services "$enabled" >/dev/null 2>&1
+    settings put secure accessibility_enabled 1 >/dev/null 2>&1
+    sleep 1
+}
+
 list_displays() {
     dumpsys display 2>/dev/null | grep 'mBaseDisplayInfo=DisplayInfo{' | while IFS= read -r line; do
         id=$(printf '%s\n' "$line" | sed -n 's/.*displayId \([0-9][0-9]*\).*/\1/p')
@@ -150,9 +181,24 @@ wanted_type() {
 launch_display() {
     display_id="$1"
     log "launching $ACTIVITY on display $display_id"
-    am start --user 0 --display "$display_id" \
-        -a android.intent.action.MAIN -c android.intent.category.HOME \
-        -n "$ACTIVITY" >>"$STATE/am.log" 2>&1
+    # Z50U/MyOS 13: `-a MAIN -c HOME` makes the singleTask launcher land on
+    # display 0 instead of the requested secondary display; a plain explicit
+    # component start lands on --display as expected.
+    #
+    # Do NOT append `>>$STATE/am.log` here: redirecting am's output straight
+    # to a file under /data/adb on MyOS 13 makes the binder call fail with
+    # "Failed transaction (2147483646)" (rc=2), while /dev/null, a pipe, or
+    # /data/local/tmp work. Also tie stdin to /dev/null: called from the
+    # `while read ... < displays.tmp` loops, am otherwise inherits that
+    # regular file as stdin and fails the same way. Capture the output and
+    # write a one-line summary.
+    out=$(am start --user 0 --display "$display_id" -n "$ACTIVITY" </dev/null 2>&1)
+    rc=$?
+    summary=$(printf '%s\n' "$out" | tr '\n' ' ' | cut -c1-240)
+    log "am start rc=$rc: $summary"
+    sleep 2
+    ensure_a11y_bound </dev/null
+    return $rc
 }
 
 wmd_ping() {
@@ -178,28 +224,30 @@ watch_loop() {
     log "watcher started (WATCH_TYPES=$WATCH_TYPES, poll=${WATCH_POLL}s)"
     while true; do
         cur=""
-        for pair in $(list_displays); do
-            id=${pair%% *}
-            type=${pair#* }
+        # Read one `id type` pair per line. `for pair in $(list_displays)`
+        # loses the line boundary and turns "2 OVERLAY" into two bogus pairs
+        # ("2", "OVERLAY"), which made the watcher pass "OVERLAY" to
+        # `am start --display` and fail every poll.
+        list_displays > "$STATE/displays.tmp"
+        while read -r id type; do
+            [ -n "$id" ] || continue
             wanted_type "$type" || continue
             cur="$cur $id"
             case " $seen " in
                 *" $id "*) ;;
                 *)
                     log "display $id ($type) appeared"
-                    setup_permissions
-                    launch_display "$id"
+                    # MyOS's settings/appops/pm wrappers also misbehave when
+                    # they inherit the displays.tmp regular file as stdin.
+                    setup_permissions </dev/null
+                    launch_display "$id" </dev/null
                     ;;
             esac
-        done
-        # keep only displays still present, so a reconnect triggers a fresh launch
-        new_seen=""
-        for id in $seen; do
-            case " $cur " in
-                *" $id "*) new_seen="$new_seen $id" ;;
-            esac
-        done
-        seen="$new_seen"
+        done < "$STATE/displays.tmp"
+        # Every display still present stays known; one that vanished drops out
+        # of `cur`, so a later reconnect triggers a fresh launch. (The old
+        # prev-only filter never added new ids and relaunched every poll.)
+        seen="$cur"
         sleep "$WATCH_POLL"
     done
 }
@@ -218,16 +266,20 @@ case "$1" in
     action)
         load_config
         status
+        # An `am force-stop` (or a crash) clears enabled_accessibility_services
+        # on MyOS 13; re-apply before launching so CaptionService hosts the
+        # taskbar as an accessibility overlay.
+        setup_permissions </dev/null
         found=0
-        for pair in $(list_displays); do
-            id=${pair%% *}
-            type=${pair#* }
+        list_displays > "$STATE/displays.tmp"
+        while read -r id type; do
+            [ -n "$id" ] || continue
             if wanted_type "$type"; then
-                launch_display "$id"
+                launch_display "$id" </dev/null
                 found=1
                 break
             fi
-        done
+        done < "$STATE/displays.tmp"
         if [ "$found" = "0" ]; then
             echo "no display of type [$WATCH_TYPES] found; edit $STATE/config to include OVERLAY for a test display"
         fi

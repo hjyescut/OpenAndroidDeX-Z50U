@@ -24,10 +24,32 @@ to set several things over adb. This module applies them at boot:
    `com.ccrstech.openandroiddex.launcher/.LauncherActivity` on that display
    with root `am start --display <id>`.
 
+## MyOS 13 behaviour verified on NX712J (v1.1)
+
+- **App overlays are force-hidden on the secondary display.** MyOS marks
+  `TYPE_APPLICATION_OVERLAY` windows on a secondary display
+  `mForceHideNonSystemOverlayWindow=true`; the OAD drawer and taskbar therefore
+  run inside `LauncherActivity` (in-activity fallback), then move to
+  `CaptionService`'s `TYPE_ACCESSIBILITY_OVERLAY` (`ty=2032`) once the service
+  binds. The script's `ensure_a11y_bound` re-binds the service after a
+  force-stop or cold start because MyOS clears the enabled setting.
+- **Launch exactly as explicit component, without HOME categories.**
+  `am start --user 0 --display N -n pkg/.LauncherActivity` works;
+  adding `-a MAIN -c HOME` can land the singleTask launcher on display 0.
+  Inside the watcher, redirect `am`/`settings`/`pm`/`appops` stdin from
+  `/dev/null` and never redirect `am` output directly to a file under
+  `/data/adb` — both trigger `Failed transaction (2147483646)` on MyOS 13.
+- **Desktop task gets narrowed when the first freeform window opens.** MyOS
+  shrinks the launcher task to a 405×720 column centered on a 1280×720 display
+  (`438,0-843,720`). The fork's `LauncherActivity.ensureMyOsDesktopBounds`
+  asks `wmd` to restore `0,0-1280,720` on resume, window focus and taskbar Home.
+  Verified on display 2: after opening Settings and pressing Home the desktop
+  is full width again.
+
 ## Install
 
-1. Install the fork APK (`OpenAndroidDeX-Z50U.apk`) normally or silently.
-2. Flash `z50u_openandroiddex_v1.0.zip` in Magisk (or copy the folder to
+1. Install the fork APK (`OpenAndroidDeX-Z50U-debug-v4.apk`) normally or silently.
+2. Flash `z50u_openandroiddex_v1.1.zip` in Magisk (or copy the folder to
    `/data/adb/modules/z50u_openandroiddex` and reboot).
 3. Reboot. Check logs:
    - `/data/adb/z50u_openandroiddex/oad.log`

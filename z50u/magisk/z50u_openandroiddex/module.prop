@@ -1,6 +1,6 @@
 id=z50u_openandroiddex
 name=Z50U OpenAndroidDeX Bridge
-version=v1.0
-versionCode=1
+version=v1.1
+versionCode=2
 author=Z50U OAD fork (GPL-3.0-or-later)
 description=Standalone OpenAndroidDeX bootstrap for nubia Z50 Ultra / MyOS 13: hidden_api_policy=1, wmd daemon as uid 2000, overlay/a11y/notification permissions, and auto-launch on external displays. GPL-3.0-or-later; source is in the OpenAndroidDeX-Z50U fork.

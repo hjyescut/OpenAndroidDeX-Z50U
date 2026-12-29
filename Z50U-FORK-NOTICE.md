@@ -17,18 +17,26 @@ fork contributors and are licensed under GPL-3.0-or-later.
 1. `openandroiddex-launcher/app/src/main/java/com/ccrstech/openandroiddex/launcher/Z50UCompat.java`
    (new): nubia/ZTE MyOS device detection, logcat profile line, self-repair of
    `Settings.Global.hidden_api_policy=1` when `WRITE_SECURE_SETTINGS` is granted,
-   and cached `ActivityOptions.setLaunchWindowingMode(5)` reflection with a
-   one-time warning instead of silently dropping freeform mode.
+   cached `ActivityOptions.setLaunchWindowingMode(5)` reflection with a
+   one-time warning instead of silently dropping freeform mode, and
+   `isMyOsSecondaryDisplay` to detect the secondary display where MyOS hides
+   application overlays.
 2. `openandroiddex-launcher/app/src/main/java/com/ccrstech/openandroiddex/launcher/LauncherActivity.java`
-   (modified): calls `Z50UCompat.prepareStandalone(this)` in `onCreate`, and
+   (modified): calls `Z50UCompat.prepareStandalone(this)` in `onCreate`,
    delegates the freeform-mode reflection in `shapeForDesktop` to
-   `Z50UCompat.applyFreeformWindowingMode`.
+   `Z50UCompat.applyFreeformWindowingMode`, hides/rejects app overlays on a
+   MyOS secondary display and routes the taskbar through `CaptionService`'s
+   accessibility overlay (with in-activity fallback), and restores the desktop
+   task to full display bounds via `wmd` (`ensureMyOsDesktopBounds`) after
+   MyOS shrinks it when the first freeform window opens.
 3. `z50u/magisk/z50u_openandroiddex/` (new): Magisk module
    `z50u_openandroiddex` that provides the PC-side glue OpenAndroidDeX normally
    needs over adb for standalone mode: sets `hidden_api_policy=1`, grants
    overlay / `WRITE_SECURE_SETTINGS` / notification listener / accessibility,
-   starts `openandroiddex-wmd.dex` as shell uid 2000, and watches for external
-   displays to launch the desktop on display id > 0.
+   starts `openandroiddex-wmd.dex` as shell uid 2000, watches for external
+   displays to launch the desktop on display id > 0, and contains MyOS 13
+   workarounds in `bin/oadctl.sh` (per-line display parsing, `seen` tracking,
+   `/dev/null` stdin for `am`/`settings`/`pm`/`appops`, accessibility rebinding).
 4. `z50u/` helper scripts and test logs (new).
 
 ## Distribution compliance

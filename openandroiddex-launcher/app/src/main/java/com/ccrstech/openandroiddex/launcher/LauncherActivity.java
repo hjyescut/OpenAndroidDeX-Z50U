@@ -1258,6 +1258,54 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // Back in front, possibly on a display other than the one the shell was
         // built for — a move nothing else announced (see refreshDisplayMetrics).
         maybeRebuildForDisplay();
+        // MyOS's desktop mode shrinks the desktop's own task to a phone-sized
+        // freeform column when the first app window opens over it (438..843 x 720
+        // for a 1280x720 display on NX712J). Put it back whenever the desktop
+        // returns to the front; without this, Home leaves a narrow desktop column.
+        ensureMyOsDesktopBounds("resume");
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // A translucent SettingsActivity can leave this activity RESUMED (so
+        // onResume does not run when Home brings it forward again); the focus
+        // change is what actually tells us the desktop is in front once more.
+        if (hasFocus) ensureMyOsDesktopBounds("focus");
+    }
+
+    /**
+     * Z50U/MyOS only: keep the desktop task at the display's full bounds.
+     *
+     * MyOS 13's freeform desktop arranges the previous freeform task into a
+     * standard portrait window when the first real window opens, and the task
+     * stays that size after the app closes or Home is pressed. The window daemon
+     * can set the task bounds directly (BOUNDS); ask it only when our task no
+     * longer matches the panel's real size. On every other device this is a no-op.
+     */
+    private void ensureMyOsDesktopBounds(String why) {
+        if (isFinishing() || isDestroyed()) return;
+        Display display = getWindowManager().getDefaultDisplay();
+        if (!Z50UCompat.isMyOsSecondaryDisplay(display)) return;
+        final Point real = new Point();
+        display.getRealSize(real);
+        final int displayId = displayId();
+        final int taskId = getTaskId();
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        client.post(() -> {
+            List<WmClient.Task> tasks = client.list(displayId);
+            if (tasks == null) return;
+            for (WmClient.Task t : tasks) {
+                if (t.taskId != taskId) continue;
+                if (t.left == 0 && t.top == 0 && t.right == real.x && t.bottom == real.y) return;
+                DexLog.step("z50u", "restoring desktop task " + taskId + " from "
+                        + t.left + "," + t.top + "," + t.right + "," + t.bottom
+                        + " to 0,0," + real.x + "," + real.y + " (" + why + ")");
+                client.bounds(displayId, taskId, 0, 0, real.x, real.y);
+                return;
+            }
+        });
     }
 
     @Override
@@ -1720,7 +1768,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // the taskbar stuck underneath every app window. Not where overlays
         // are buried: there the permission arriving changes nothing.
         addTaskbarToActivity();
-        if (!overlaysBuried()) scheduleOverlayUpgrade(0);
+        if (!overlaysBuried() && !Z50UCompat.isMyOsSecondaryDisplay(getDisplay())) {
+            scheduleOverlayUpgrade(0);
+        }
     }
 
     private void addTaskbarToActivity() {
@@ -1745,7 +1795,14 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      * takes its in-activity fallback when the answer is no.
      */
     boolean overlaysUsable() {
-        return Settings.canDrawOverlays(this) && !overlaysBuried();
+        if (!Settings.canDrawOverlays(this) || overlaysBuried()) return false;
+        // MyOS 13 hides every TYPE_APPLICATION_OVERLAY window on a secondary
+        // display (mForceHideNonSystemOverlayWindow=true), so the drawer, the
+        // notification cards and the HUDs must use their in-activity fallbacks
+        // there. The taskbar is the exception and has its own accessibility
+        // overlay path in attachTaskbarOverlay().
+        if (Z50UCompat.isMyOsSecondaryDisplay(getDisplay())) return false;
+        return true;
     }
 
     /**
@@ -1812,6 +1869,15 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             return false;
         }
         if (!onPhone() && addTaskbarToCaptionService()) return true;
+        // MyOS 13 marks app-overlay windows on a secondary display as
+        // force-hidden; the accessibility overlay tried above is the only
+        // window that stays visible there. Fall back to the in-activity bar
+        // and let captionServiceChanged() re-seat it when the service binds.
+        if (!onPhone() && Z50UCompat.isMyOsSecondaryDisplay(getDisplay())) {
+            DexLog.warn("taskbar", "[z50u] app overlay hidden on this MyOS display — "
+                    + "taskbar falls back to the activity until CaptionService is up");
+            return false;
+        }
         if (!android.provider.Settings.canDrawOverlays(this)) {
             DexLog.warn("taskbar", "no overlay permission yet — app windows will cover the bar");
             return false;
@@ -1930,7 +1996,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             addTaskbarToActivity();
             // Inside the activity for want of the permission: keep watching for it, as
             // the first seating does (a chain already running stops at the upgrade).
-            if (!overlaysBuried()) scheduleOverlayUpgrade(0);
+            if (!overlaysBuried() && !Z50UCompat.isMyOsSecondaryDisplay(getDisplay())) {
+                scheduleOverlayUpgrade(0);
+            }
         }
         DexLog.step("taskbar", "caption service " + (service != null ? "up" : "gone")
                 + " — taskbar re-seated " + taskbarWhere());
@@ -4522,6 +4590,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // taskbar icon bringing back its own.
         sendBroadcast(new Intent(ACTION_SHOW_DESKTOP).setPackage(getPackageName()));
         bringDesktopForward();
+        ensureMyOsDesktopBounds("home");
     }
 
     /**
