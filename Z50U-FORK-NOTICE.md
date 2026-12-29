@@ -36,7 +36,9 @@ fork contributors and are licensed under GPL-3.0-or-later.
    starts `openandroiddex-wmd.dex` as shell uid 2000, watches for external
    displays to launch the desktop on display id > 0, and contains MyOS 13
    workarounds in `bin/oadctl.sh` (per-line display parsing, `seen` tracking,
-   `/dev/null` stdin for `am`/`settings`/`pm`/`appops`, accessibility rebinding).
+   `/dev/null` stdin for `am`/`settings`/`pm`/`appops`, accessibility rebinding,
+   and keeping the uid-2000 wmd dex/log in `/data/local/tmp/z50u_openandroiddex`
+   because `/data/adb` is root-only).
 4. `z50u/` helper scripts and test logs (new).
 
 ## Distribution compliance
