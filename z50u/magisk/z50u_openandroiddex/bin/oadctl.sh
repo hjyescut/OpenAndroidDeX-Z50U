@@ -40,8 +40,10 @@ EOF
 }
 
 is_wmd() {
-    ps -A -o USER,PID,ARGS 2>/dev/null \
-        | grep "$DAEMON_CLASS" | grep -v 'grep' | grep -q '^shell '
+    # TCP probe instead of parsing ps: MyOS 13's toybox ps can abort on a
+    # process with a very long argv (FORTIFY vsprintf), and PING also proves
+    # the daemon is actually serving and running at uid 2000 (shell).
+    printf 'PING\n' | toybox nc -w 1 127.0.0.1 "$PORT" 2>/dev/null | grep -q '^OK 2000'
 }
 
 start_wmd() {
@@ -61,22 +63,31 @@ start_wmd() {
     chmod 666 "$STATE/wmd.log" 2>/dev/null
     log "starting wmd as uid 2000"
     su 2000 -c "cd /data/local/tmp && CLASSPATH=$DEX nohup /system/bin/app_process /system/bin $DAEMON_CLASS </dev/null >>$STATE/wmd.log 2>&1 &" >>"$STATE/oad.log" 2>&1
-    sleep 1
-    if is_wmd; then
-        log "wmd started OK"
-        return 0
-    fi
+    n=0
+    while [ "$n" -lt 5 ]; do
+        sleep 1
+        if is_wmd; then
+            log "wmd started OK"
+            return 0
+        fi
+        n=$((n + 1))
+    done
     log "ERROR: wmd failed to start; see $STATE/wmd.log"
     return 1
 }
 
 stop_wmd() {
-    local_pids=$(ps -A -o USER,PID,ARGS 2>/dev/null \
-        | grep "$DAEMON_CLASS" | grep -v 'grep' | awk '$1 == "shell" { print $2 }')
-    if [ -n "$local_pids" ]; then
-        # shellcheck disable=SC2086
-        kill $local_pids 2>/dev/null
-        log "wmd stopped (pids: $local_pids)"
+    killed=""
+    for pid in $(pidof app_process 2>/dev/null); do
+        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+        case "$cmd" in
+            *openandroiddex.wmd.WmDaemon*)
+                kill "$pid" 2>/dev/null && killed="$killed $pid"
+                ;;
+        esac
+    done
+    if [ -n "$killed" ]; then
+        log "wmd stopped (pids:$killed)"
     else
         log "wmd not running"
     fi
@@ -176,6 +187,7 @@ watch_loop() {
                 *" $id "*) ;;
                 *)
                     log "display $id ($type) appeared"
+                    setup_permissions
                     launch_display "$id"
                     ;;
             esac
