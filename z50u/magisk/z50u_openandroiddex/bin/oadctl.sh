@@ -6,16 +6,18 @@
 
 MODDIR=${MODDIR:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)}
 STATE=${OAD_STATE:-/data/adb/z50u_openandroiddex}
+RUN=${OAD_RUN:-/data/local/tmp/z50u_openandroiddex}
 PKG=com.ccrstech.openandroiddex.launcher
 ACTIVITY="$PKG/.LauncherActivity"
 A11Y="$PKG/$PKG.CaptionService"
 NOTIF="$PKG/$PKG.DexNotifications"
 DAEMON_CLASS=com.ccrstech.openandroiddex.wmd.WmDaemon
-DEX="$STATE/openandroiddex-wmd.dex"
+DEX="$RUN/openandroiddex-wmd.dex"
+WMDLOG="$RUN/wmd.log"
 PORT=7191
 
-mkdir -p "$STATE"
-chmod 755 "$STATE" 2>/dev/null
+mkdir -p "$STATE" "$RUN"
+chmod 755 "$STATE" "$RUN" 2>/dev/null
 if [ -f "$STATE/oad.log" ] && [ "$(wc -c < "$STATE/oad.log" 2>/dev/null || echo 0)" -gt 524288 ]; then
     mv -f "$STATE/oad.log" "$STATE/oad.log.1" 2>/dev/null
 fi
@@ -59,10 +61,10 @@ start_wmd() {
         return 1
     fi
     chmod 644 "$DEX" 2>/dev/null
-    touch "$STATE/wmd.log" 2>/dev/null
-    chmod 666 "$STATE/wmd.log" 2>/dev/null
+    touch "$WMDLOG" 2>/dev/null
+    chmod 666 "$WMDLOG" 2>/dev/null
     log "starting wmd as uid 2000"
-    su 2000 -c "cd /data/local/tmp && CLASSPATH=$DEX nohup /system/bin/app_process /system/bin $DAEMON_CLASS </dev/null >>$STATE/wmd.log 2>&1 &" >>"$STATE/oad.log" 2>&1
+    su 2000 -c "cd /data/local/tmp && CLASSPATH=$DEX nohup /system/bin/app_process /system/bin $DAEMON_CLASS </dev/null >>$WMDLOG 2>&1 &" >>"$STATE/oad.log" 2>&1
     n=0
     while [ "$n" -lt 5 ]; do
         sleep 1
@@ -72,7 +74,7 @@ start_wmd() {
         fi
         n=$((n + 1))
     done
-    log "ERROR: wmd failed to start; see $STATE/wmd.log"
+    log "ERROR: wmd failed to start; see $WMDLOG"
     return 1
 }
 

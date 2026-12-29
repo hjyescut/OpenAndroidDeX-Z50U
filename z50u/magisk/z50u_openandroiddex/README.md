@@ -54,8 +54,13 @@ to set several things over adb. This module applies them at boot:
 3. Reboot. Check logs:
    - `/data/adb/z50u_openandroiddex/oad.log`
    - `/data/adb/z50u_openandroiddex/service.log`
-   - `/data/adb/z50u_openandroiddex/wmd.log`
+   - `/data/local/tmp/z50u_openandroiddex/wmd.log`
    - `logcat -s OpenDeX` for the app side (`[z50u]` lines).
+
+The wmd launcher copy and its log live in `/data/local/tmp/z50u_openandroiddex`
+(chmod 755) because `/data/adb` is root-only and wmd intentionally runs as the
+unprivileged `shell` uid 2000; it could not read the dex or write its log from
+`/data/adb/z50u_openandroiddex`.
 
 ## Usage
 
@@ -75,7 +80,8 @@ to set several things over adb. This module applies them at boot:
   Do **not** add `VIRTUAL` unless you want Olyvexis/scrcpy virtual displays to
   be taken over by OpenAndroidDeX.
 - **Stop wmd / module**: `oadctl.sh stop-wmd`, or disable the module in Magisk
-  and reboot. Removing the module cleans up `/data/adb/z50u_openandroiddex`.
+  and reboot. Removing the module kills wmd and cleans up
+  `/data/adb/z50u_openandroiddex` and `/data/local/tmp/z50u_openandroiddex`.
 - **Coexistence with Taskbar/Olyvexis**: this module does not change default
   HOME. It only launches on watched external displays. Keep Taskbar's desktop
   mode off if you want OpenAndroidDeX to own the external display; both use
