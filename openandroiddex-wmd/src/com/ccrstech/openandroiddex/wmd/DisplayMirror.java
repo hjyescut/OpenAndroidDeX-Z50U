@@ -9,6 +9,7 @@ import android.view.Display;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceControl;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -90,6 +91,31 @@ final class DisplayMirror {
     private static long lastLauncherStartAt;
     private static int mirrorStartedForId = -1;
     private static int lastExtW, lastExtH, lastExtDpi;
+
+    // v17 (P0-2): explicit display state machine + bounded event ring. A display is only
+    // "ready" after its id/size/density/layerStack/physical mode stay stable for a full
+    // watchdog interval (1s). Launch/migrate requests wait for ready and fail with an
+    // explicit app_start_timeout / app_start_cancelled instead of silently doing nothing.
+    static final int DS_NONE = 0;
+    static final int DS_CONNECTED = 1;
+    static final int DS_WAIT_READY = 2;
+    static final int DS_READY = 3;
+    static final int DS_ERROR = 4;
+    static final long READY_WAIT_MS = 3000L;
+    private static final long READY_STABLE_MS = 950L;
+    private static final long READY_ERROR_MS = 6000L;
+    private static final int EVENTS_MAX = 96;
+    private static int dispState = DS_NONE;
+    private static int dispGen;
+    private static long dispSeq;
+    private static long dispStateSince;
+    private static long connectedAt;
+    private static int readyDisplayId = -1;
+    private static String candidateSig = "";
+    private static String readySig = "";
+    private static long candidateSince;
+    private static String lastDisplayError = "";
+    private static final ArrayDeque<String> events = new ArrayDeque<>();
 
     private DisplayMirror() {
     }
@@ -215,7 +241,200 @@ final class DisplayMirror {
             }
             b.append(" dest=").append(dest.left).append(',').append(dest.top).append(',')
                     .append(dest.right).append(',').append(dest.bottom);
+            b.append(" dstate=").append(stateName(dispState))
+                    .append(" dgen=").append(dispGen)
+                    .append(" dseq=").append(dispSeq)
+                    .append(" did=").append(readyDisplayId);
             return b.toString();
+        }
+    }
+
+    private static String sig(Ext d) {
+        return d.w + "x" + d.h + "@" + d.density + "/" + d.layerStack
+                + "/r" + d.rotation + "/" + d.pw + "x" + d.ph;
+    }
+
+    private static String stateName(int s) {
+        switch (s) {
+            case DS_NONE: return "none";
+            case DS_CONNECTED: return "connected";
+            case DS_WAIT_READY: return "waiting_ready";
+            case DS_READY: return "ready";
+            case DS_ERROR: return "error";
+            default: return "?";
+        }
+    }
+
+    /** Record a lightweight display/app-start event; caller must hold LOCK. */
+    private static void eventLocked(String name, int display, String detail) {
+        dispSeq++;
+        String d = detail == null ? "-" : detail.replace('\n', ' ').replace('\r', ' ');
+        String line = "EVT " + dispSeq + " " + SystemClock.uptimeMillis() + " " + name
+                + " " + display + " " + d;
+        events.addLast(line);
+        while (events.size() > EVENTS_MAX) events.removeFirst();
+        System.out.println("display event: " + line.substring(4));
+        LOCK.notifyAll();
+    }
+
+    static String displayStateLine() {
+        synchronized (LOCK) {
+            long now = SystemClock.uptimeMillis();
+            Ext d = activeExt != null ? activeExt : external();
+            StringBuilder b = new StringBuilder("OK state=").append(stateName(dispState))
+                    .append(" id=").append(readyDisplayId)
+                    .append(" gen=").append(dispGen)
+                    .append(" seq=").append(dispSeq)
+                    .append(" stateMs=").append(now - dispStateSince)
+                    .append(" stableMs=").append(dispState == DS_READY ? now - connectedAt
+                            : (candidateSig.isEmpty() ? 0 : now - candidateSince))
+                    .append(" sig=").append(dispState == DS_READY ? readySig
+                            : (candidateSig.isEmpty() ? "-" : candidateSig));
+            if (d != null) b.append(" ext=").append(d.id).append(" extW=").append(d.w)
+                    .append(" extH=").append(d.h).append(" extDpi=").append(d.density)
+                    .append(" stack=").append(d.layerStack);
+            if (!lastDisplayError.isEmpty()) {
+                b.append(" lastError=").append(lastDisplayError.replace(' ', '_'));
+            }
+            return b.toString();
+        }
+    }
+
+    static String displayEvents(long afterSeq) {
+        synchronized (LOCK) {
+            StringBuilder b = new StringBuilder();
+            for (String e : events) {
+                String[] p = e.split(" ", 6);
+                if (p.length < 2) continue;
+                try {
+                    long seq = Long.parseLong(p[1]);
+                    if (seq > afterSeq) b.append(e).append('\n');
+                } catch (Throwable ignored) {
+                }
+            }
+            if (b.length() == 0) b.append("OK NONE\n");
+            b.append("END");
+            return b.toString();
+        }
+    }
+
+    /**
+     * v17: wait until the external display is stable/ready. Used by launch, cast and
+     * display-resize verbs so an app is never started against a half-built display.
+     * Returns "OK &lt;id&gt; gen=&lt;g&gt;" or an explicit ERR app_start_timeout /
+     * app_start_cancelled / display_not_ready.
+     */
+    static String waitReady(int wantedDisplay, int timeoutMs, String verb) {
+        synchronized (LOCK) {
+            Ext d = external();
+            if (d == null) {
+                eventLocked("app_start_cancelled", wantedDisplay, verb + " no_external_display");
+                return "ERR app_start_cancelled: no external display";
+            }
+            int startId = d.id;
+            if (wantedDisplay > 0 && wantedDisplay != startId) {
+                eventLocked("app_start_cancelled", startId,
+                        verb + " display_id_mismatch wanted=" + wantedDisplay);
+                return "ERR display_not_ready: wanted=" + wantedDisplay + " current=" + startId
+                        + " state=" + stateName(dispState);
+            }
+            long deadline = SystemClock.uptimeMillis() + Math.max(50L, timeoutMs);
+            while (true) {
+                d = external();
+                if (d == null) {
+                    eventLocked("app_start_cancelled", startId, verb + " display_removed");
+                    return "ERR app_start_cancelled: display_removed";
+                }
+                if (d.id != startId) {
+                    eventLocked("app_start_cancelled", d.id,
+                            verb + " display_replaced " + startId + "->" + d.id);
+                    return "ERR app_start_cancelled: display_replaced " + startId + "->" + d.id;
+                }
+                // A layout change (TVSIZE/TVDPI/TVFIT) on the same display id is not a
+                // cancel: keep waiting for the new geometry to stabilize. Removal or
+                // replacement above is what cancels a pending launch.
+                if (dispState == DS_READY && readyDisplayId == startId) {
+                    return "OK " + startId + " gen=" + dispGen;
+                }
+                long now = SystemClock.uptimeMillis();
+                if (now >= deadline) {
+                    String why = "display_not_ready id=" + startId + " state="
+                            + stateName(dispState) + " sig=" + sig(d)
+                            + (lastDisplayError.isEmpty() ? "" : " lastError=" + lastDisplayError);
+                    eventLocked("app_start_timeout", startId,
+                            verb + " " + why + " waited=" + timeoutMs + "ms");
+                    return "ERR app_start_timeout: " + why;
+                }
+                try {
+                    LOCK.wait(Math.min(100L, deadline - now));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return "ERR app_start_cancelled: interrupted";
+                }
+            }
+        }
+    }
+
+    /** Mark the current geometry unstable after a command that changes logical size/DPI/fit. */
+    private static void markLayoutPendingLocked(String why) {
+        if (dispState != DS_READY) return;
+        Ext d = external();
+        if (d == null) return;
+        long now = SystemClock.uptimeMillis();
+        dispState = DS_WAIT_READY;
+        candidateSig = "";
+        candidateSince = now;
+        connectedAt = now;
+        dispGen++;
+        lastDisplayError = "";
+        dispStateSince = now;
+        eventLocked("display_changed", d.id, "issued=" + why + " gen=" + dispGen);
+        LOCK.notifyAll();
+    }
+
+    static int replyGen(String reply) {
+        if (reply == null) return -1;
+        int i = reply.lastIndexOf("gen=");
+        if (i < 0) return -1;
+        try {
+            return Integer.parseInt(reply.substring(i + 4).trim().split("\\s+")[0]);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    static int replyDisplay(String reply) {
+        if (reply == null || !reply.startsWith("OK ")) return -1;
+        try {
+            return Integer.parseInt(reply.substring(3).trim().split("\\s+")[0]);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /**
+     * After a launch/move shell call: confirm the display generation that authorized it
+     * is still current. Returns "OK" or an explicit ERR app_start_cancelled.
+     */
+    static String noteStartResult(String verb, int displayId, int gen) {
+        synchronized (LOCK) {
+            Ext d = external();
+            if (d == null) {
+                eventLocked("app_start_cancelled", displayId, verb + " after_start display_removed");
+                return "ERR app_start_cancelled: display_removed";
+            }
+            if (d.id != displayId) {
+                eventLocked("app_start_cancelled", d.id,
+                        verb + " after_start display_replaced " + displayId + "->" + d.id);
+                return "ERR app_start_cancelled: display_replaced";
+            }
+            if (dispGen != gen || dispState != DS_READY) {
+                eventLocked("app_start_cancelled", d.id,
+                        verb + " after_start display_changed gen=" + dispGen);
+                return "ERR app_start_cancelled: display_changed";
+            }
+            eventLocked("app_start_ok", d.id, verb);
+            return "OK";
         }
     }
 
@@ -366,7 +585,12 @@ final class DisplayMirror {
                 activeExt = null;
                 return "ERR no external display; mode=" + mode;
             }
+            if (dispState != DS_READY || readyDisplayId != d.id) {
+                return "ERR app_start_timeout: display_not_ready id=" + d.id
+                        + " state=" + stateName(dispState);
+            }
             if ("mirror".equals(want)) {
+                AppKeepAlive.releaseAll("mirror_mode");
                 ensureLauncher(d);
                 PhoneScreen ps = PhoneScreen.now();
                 startPicture(d, ps);
@@ -413,6 +637,10 @@ final class DisplayMirror {
         synchronized (LOCK) {
             Ext d = external();
             if (d == null) return "ERR no external display";
+            if (dispState != DS_READY || readyDisplayId != d.id) {
+                return "ERR app_start_timeout: display_not_ready id=" + d.id
+                        + " state=" + stateName(dispState);
+            }
             stopPicture();
             mode = "tv";
             activeExt = d;
@@ -425,6 +653,10 @@ final class DisplayMirror {
         synchronized (LOCK) {
             Ext d = external();
             if (d == null) return "ERR no external display";
+            if (dispState != DS_READY || readyDisplayId != d.id) {
+                return "ERR app_start_timeout: display_not_ready id=" + d.id
+                        + " state=" + stateName(dispState);
+            }
             if (w <= 0 || h <= 0) {
                 baseW = baseH = 0;
                 fit = false;
@@ -434,6 +666,7 @@ final class DisplayMirror {
                 pendingDesktopH = d.ph;
                 pendingDesktopFit = true;
                 WindowChrome.armTvReflow(false);
+                markLayoutPendingLocked("tvsize_reset");
             } else {
                 if (w < 320 || h < 240 || w > 7680 || h > 4320) {
                     return "ERR resolution out of range";
@@ -443,6 +676,7 @@ final class DisplayMirror {
                 WmDaemon.sh("cmd display clear-user-preferred-display-mode " + d.id);
                 applyLogicalSize(d);
                 WindowChrome.armTvReflow(fit);
+                markLayoutPendingLocked("tvsize");
             }
             return stateLine();
         }
@@ -473,6 +707,10 @@ final class DisplayMirror {
         synchronized (LOCK) {
             Ext d = external();
             if (d == null) return "ERR no external display";
+            if (dispState != DS_READY || readyDisplayId != d.id) {
+                return "ERR app_start_timeout: display_not_ready id=" + d.id
+                        + " state=" + stateName(dispState);
+            }
             snapshotExternalApps(d.id);
             if (dpi <= 0) {
                 WmDaemon.sh("wm density reset -d " + d.id);
@@ -484,6 +722,7 @@ final class DisplayMirror {
             pendingDesktopH = d.h;
             pendingDesktopFit = true;
             WindowChrome.armTvReflow(fit);
+            markLayoutPendingLocked("tvdpi");
             return stateLine();
         }
     }
@@ -492,6 +731,10 @@ final class DisplayMirror {
         synchronized (LOCK) {
             Ext d = external();
             if (d == null) return "ERR no external display";
+            if (dispState != DS_READY || readyDisplayId != d.id) {
+                return "ERR app_start_timeout: display_not_ready id=" + d.id
+                        + " state=" + stateName(dispState);
+            }
             fit = on;
             if (baseW <= 0 || baseH <= 0) {
                 // Remember the display's current logical size as the base so
@@ -501,6 +744,7 @@ final class DisplayMirror {
             }
             applyLogicalSize(d);
             WindowChrome.armTvReflow(on);
+            markLayoutPendingLocked("tvfit");
             return stateLine();
         }
     }
@@ -708,6 +952,22 @@ final class DisplayMirror {
                 Ext d = external();
                 long now = SystemClock.uptimeMillis();
                 if (d == null) {
+                    if (dispState != DS_NONE) {
+                        int oldId = readyDisplayId >= 0 ? readyDisplayId : lastExtId;
+                        eventLocked("display_removed", oldId,
+                                "state=" + stateName(dispState) + " gen=" + dispGen);
+                        dispState = DS_NONE;
+                        dispGen++;
+                        dispStateSince = now;
+                        candidateSince = now;
+                        readyDisplayId = -1;
+                        candidateSig = "";
+                        readySig = "";
+                        lastDisplayError = "";
+                        WindowChrome.displayInvalidated(oldId);
+                        AppKeepAlive.releaseAll("display_removed");
+                        LOCK.notifyAll();
+                    }
                     // HDMI physically gone: freeze what was on the TV right before the
                     // display vanished. Android usually evacuates its tasks to display 0.
                     if (lastExtId > 0) {
@@ -721,6 +981,26 @@ final class DisplayMirror {
                     activeExt = null;
                     MouseRouter.stop();
                     return;
+                }
+                String sd = sig(d);
+                if (lastExtId > 0 && lastExtId != d.id) {
+                    // The old display was replaced between two ticks (no null observation).
+                    int old = lastExtId;
+                    if (dispState != DS_NONE) {
+                        eventLocked("display_removed", old,
+                                "replaced_by=" + d.id + " state=" + stateName(dispState)
+                                        + " gen=" + dispGen);
+                    }
+                    WindowChrome.displayInvalidated(old);
+                    AppKeepAlive.releaseAll("display_replaced");
+                    dispState = DS_NONE;
+                    dispGen++;
+                    dispStateSince = now;
+                    readyDisplayId = -1;
+                    candidateSig = "";
+                    readySig = "";
+                    lastDisplayError = "";
+                    LOCK.notifyAll();
                 }
                 boolean freshDisplay = lastExtId > 0 && lastExtId != d.id;
                 if (freshDisplay) {
@@ -737,15 +1017,78 @@ final class DisplayMirror {
                     lastLauncherStartAt = 0;
                     mirrorStartedForId = -1;
                 }
+
+                // ── v17 state machine (P0-2) ────────────────────────────────
+                if (dispState == DS_NONE) {
+                    dispState = DS_CONNECTED;
+                    dispGen++;
+                    dispStateSince = now;
+                    connectedAt = now;
+                    candidateSince = now;
+                    candidateSig = sd;
+                    readyDisplayId = -1;
+                    readySig = "";
+                    lastDisplayError = "";
+                    eventLocked("display_connected", d.id, sd + " gen=" + dispGen);
+                } else if (dispState == DS_READY) {
+                    if (!sd.equals(readySig)) {
+                        dispState = DS_WAIT_READY;
+                        candidateSig = sd;
+                        candidateSince = now;
+                        connectedAt = now;
+                        dispGen++;
+                        lastDisplayError = "";
+                        dispStateSince = now;
+                        eventLocked("display_changed", d.id,
+                                "was=" + readySig + " now=" + sd + " gen=" + dispGen);
+                    }
+                } else {
+                    if (!sd.equals(candidateSig)) {
+                        candidateSig = sd;
+                        candidateSince = now;
+                        connectedAt = now;
+                        dispGen++;
+                        dispState = DS_WAIT_READY;
+                        lastDisplayError = "";
+                        dispStateSince = now;
+                        eventLocked("display_changed", d.id,
+                                "while_waiting sig=" + sd + " gen=" + dispGen);
+                    }
+                }
+                if (dispState == DS_CONNECTED) dispState = DS_WAIT_READY;
+                if (dispState == DS_WAIT_READY || dispState == DS_ERROR) {
+                    if (sd.equals(candidateSig) && now - candidateSince >= READY_STABLE_MS) {
+                        dispState = DS_READY;
+                        readyDisplayId = d.id;
+                        readySig = sd;
+                        lastDisplayError = "";
+                        dispStateSince = now;
+                        eventLocked("display_ready", d.id,
+                                "sig=" + sd + " gen=" + dispGen
+                                        + " waited=" + (now - connectedAt) + "ms");
+                        WindowChrome.displayReady(d.id);
+                    } else if (dispState != DS_ERROR && now - connectedAt >= READY_ERROR_MS) {
+                        dispState = DS_ERROR;
+                        dispStateSince = now;
+                        lastDisplayError = "display_not_stable sig=" + sd;
+                        eventLocked("display_error", d.id, lastDisplayError);
+                    }
+                }
+                boolean ready = dispState == DS_READY && readyDisplayId == d.id;
+
                 lastExtId = d.id;
                 lastExtW = d.w;
                 lastExtH = d.h;
                 lastExtDpi = d.density;
                 activeExt = d;
-                recoverSavedApps(d);
-                restoreDesktopIfNeeded(d);
+                if (ready) {
+                    recoverSavedApps(d);
+                    restoreDesktopIfNeeded(d);
+                }
                 // While the display is alive keep a fresh snapshot for the next unplug.
                 refreshRolling(d.id);
+                if (ready && !"mirror".equals(mode)) AppKeepAlive.tick(d.id);
+                if (!ready) return;
                 // Desktop safety net on a rebuilt display.
                 if (!"mirror".equals(mode) && now < launcherWatchUntil
                         && now - lastLauncherStartAt > 3500L) {

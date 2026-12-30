@@ -138,6 +138,7 @@ public final class WmDaemon {
         // a fresh thread, so no handler changes there.
         Looper.prepareMainLooper();
         WindowChrome.init();
+        AppKeepAlive.init();
         try {
             ServerSocket server = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
             System.out.println("wmd listening on 127.0.0.1:" + port + " uid=" + Wm.uid());
@@ -367,11 +368,22 @@ public final class WmDaemon {
                     out.println("ERR not a component: " + comp);
                     return;
                 }
+                String gate = DisplayMirror.waitReady(display, (int) DisplayMirror.READY_WAIT_MS, "launch");
+                if (!gate.startsWith("OK ")) {
+                    out.println(gate);
+                    return;
+                }
                 String reply = sh("am start --display " + display + " -n '" + comp + "'");
                 // `am` reports a refusal on stdout and still exits 0, so the text is the
                 // only answer there is.
                 boolean failed = reply.contains("Error") || reply.contains("Exception");
-                out.println(failed ? "ERR " + reply.replace('\n', ' ') : "OK");
+                if (failed) {
+                    out.println("ERR " + reply.replace('\n', ' '));
+                    return;
+                }
+                String verified = DisplayMirror.noteStartResult("launch",
+                        DisplayMirror.replyDisplay(gate), DisplayMirror.replyGen(gate));
+                out.println(verified.startsWith("OK") ? "OK" : verified);
                 return;
             }
 
@@ -449,6 +461,14 @@ public final class WmDaemon {
                     out.println("ERR bad arguments");
                     return;
                 }
+                String gate = null;
+                if (want > 0) {
+                    gate = DisplayMirror.waitReady(want, (int) DisplayMirror.READY_WAIT_MS, "reclaim");
+                    if (!gate.startsWith("OK ")) {
+                        out.println(gate);
+                        return;
+                    }
+                }
                 long deadline = System.currentTimeMillis() + RECLAIM_WAIT_MS;
                 int[] found = null;
                 while (found == null && System.currentTimeMillis() < deadline) {
@@ -464,6 +484,14 @@ public final class WmDaemon {
                 // same number; where they are not, this is the difference between moving
                 // the window and moving nothing.
                 Wm.moveTaskToDisplay(Wm.hasRootTaskMove() ? found[0] : found[1], want);
+                if (gate != null) {
+                    String verified = DisplayMirror.noteStartResult("reclaim",
+                            DisplayMirror.replyDisplay(gate), DisplayMirror.replyGen(gate));
+                    if (!verified.startsWith("OK")) {
+                        out.println(verified);
+                        return;
+                    }
+                }
                 out.println("OK " + found[0]);
                 return;
             }
@@ -994,6 +1022,28 @@ public final class WmDaemon {
             }
 
             // ── Z50U external TV / mirror controls ──────────────────────────
+            case "DISPLAYSTATE": {
+                out.println(DisplayMirror.displayStateLine());
+                return;
+            }
+
+            case "DISPLAYEVENTS": {
+                long after = 0;
+                if (a.length > 1) {
+                    try {
+                        after = Long.parseLong(a[1]);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                out.println(DisplayMirror.displayEvents(after));
+                return;
+            }
+
+            case "KEEPALIVE": {
+                out.println(AppKeepAlive.describe());
+                return;
+            }
+
             case "CASTSTATE": {
                 out.println(DisplayMirror.stateLine() + castInputState());
                 return;
@@ -1119,6 +1169,11 @@ public final class WmDaemon {
                     out.println("ERR usage: CASTMODE TV|MIRROR");
                     return;
                 }
+                String gate = DisplayMirror.waitReady(0, (int) DisplayMirror.READY_WAIT_MS, "castmode");
+                if (!gate.startsWith("OK ")) {
+                    out.println(gate);
+                    return;
+                }
                 String reply;
                 try {
                     reply = DisplayMirror.setMode(a[1]);
@@ -1136,11 +1191,21 @@ public final class WmDaemon {
                     out.println("ERR bad package");
                     return;
                 }
+                String gate = DisplayMirror.waitReady(0, (int) DisplayMirror.READY_WAIT_MS, "cast");
+                if (!gate.startsWith("OK ")) {
+                    out.println(gate);
+                    return;
+                }
                 String reply;
                 try {
                     reply = DisplayMirror.castApp(a[1]);
                 } catch (Throwable t) {
                     reply = "ERR " + t;
+                }
+                if (reply.startsWith("OK ")) {
+                    String verified = DisplayMirror.noteStartResult("cast",
+                            DisplayMirror.replyDisplay(gate), DisplayMirror.replyGen(gate));
+                    if (!verified.startsWith("OK")) reply = verified;
                 }
                 out.println(reply);
                 return;
@@ -1150,6 +1215,11 @@ public final class WmDaemon {
                 // TVSIZE <w> <h> | TVSIZE 0 0 (reset to panel's own size)
                 if (a.length < 3) {
                     out.println("ERR usage: TVSIZE <w> <h>");
+                    return;
+                }
+                String gate = DisplayMirror.waitReady(0, (int) DisplayMirror.READY_WAIT_MS, "tvsize");
+                if (!gate.startsWith("OK ")) {
+                    out.println(gate);
                     return;
                 }
                 String reply;
@@ -1168,6 +1238,11 @@ public final class WmDaemon {
                     out.println("ERR usage: TVDPI <dpi>");
                     return;
                 }
+                String gate = DisplayMirror.waitReady(0, (int) DisplayMirror.READY_WAIT_MS, "tvdpi");
+                if (!gate.startsWith("OK ")) {
+                    out.println(gate);
+                    return;
+                }
                 String reply;
                 try {
                     reply = DisplayMirror.dpi(i(a, 1));
@@ -1182,6 +1257,11 @@ public final class WmDaemon {
                 // TVFIT 0|1 — over-scan zoom used by the video "去黑边" toggle.
                 if (a.length < 2) {
                     out.println("ERR usage: TVFIT 0|1");
+                    return;
+                }
+                String gate = DisplayMirror.waitReady(0, (int) DisplayMirror.READY_WAIT_MS, "tvfit");
+                if (!gate.startsWith("OK ")) {
+                    out.println(gate);
                     return;
                 }
                 String reply;
@@ -1252,11 +1332,29 @@ public final class WmDaemon {
                 // on Android 10, where "reclaim this window" moved the desktop's own
                 // launcher onto the phone.
                 int target = i(a, 1);
+                int targetDisplay = i(a, 2);
+                String gate = null;
+                if (targetDisplay > 0) {
+                    gate = DisplayMirror.waitReady(targetDisplay,
+                            (int) DisplayMirror.READY_WAIT_MS, "move");
+                    if (!gate.startsWith("OK ")) {
+                        out.println(gate);
+                        return;
+                    }
+                }
                 if (!Wm.hasRootTaskMove()) {
                     int stack = stackForTask(target);
                     if (stack >= 0) target = stack;
                 }
-                Wm.moveTaskToDisplay(target, i(a, 2));
+                Wm.moveTaskToDisplay(target, targetDisplay);
+                if (gate != null) {
+                    String verified = DisplayMirror.noteStartResult("move",
+                            DisplayMirror.replyDisplay(gate), DisplayMirror.replyGen(gate));
+                    if (!verified.startsWith("OK")) {
+                        out.println(verified);
+                        return;
+                    }
+                }
                 out.println("OK");
                 return;
             }
@@ -1868,6 +1966,7 @@ public final class WmDaemon {
 
             log("watchdog: no PC for " + (silent / 1000)
                     + "s and no desktop display — undoing the session");
+            AppKeepAlive.releaseAll("watchdog_exit");
             cleanup(globals);
             log("watchdog: done, exiting");
             System.out.flush();

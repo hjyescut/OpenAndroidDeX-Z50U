@@ -153,6 +153,8 @@ final class WindowChrome {
     private static int taskKickCount;
     /** v16: whether the desktop launcher is the topmost visible root task on the display. */
     private static boolean desktopWasOnTop;
+    /** v17: chrome was active before a hotplug invalidated its display; re-arm when ready. */
+    private static boolean resumeAfterReplug;
 
     private WindowChrome() {
     }
@@ -312,6 +314,7 @@ final class WindowChrome {
 
     /** Socket thread: tear chrome down and release every strip / overlay. */
     static void stop() {
+        resumeAfterReplug = false;
         if (main == null) {
             synchronized (pendingEvents) {
                 pendingEvents.clear();
@@ -319,6 +322,64 @@ final class WindowChrome {
             return;
         }
         main.post(WindowChrome::stopLocked);
+    }
+
+    /**
+     * v17 (P0-2): the external display was removed or replaced. Drop every old window,
+     * token, entry and pending event immediately so nothing can be re-added against a
+     * dead display. If chrome was live, remember to re-arm after the new display is ready.
+     */
+    static void displayInvalidated(int oldDisplayId) {
+        if (main == null) return;
+        main.post(() -> invalidatedLocked(oldDisplayId));
+    }
+
+    /** v17: DisplayMirror reached ready for this display; resume chrome if hotplug dropped it. */
+    static void displayReady(int newDisplayId) {
+        if (main == null) return;
+        main.post(() -> resumeLocked(newDisplayId));
+    }
+
+    private static void resumeLocked(int id) {
+        if (!resumeAfterReplug || enabled) return;
+        log("display ready " + id + " — re-arming chrome after hotplug");
+        if (!enableLocked(id)) resumeAfterReplug = true;
+    }
+
+    private static void invalidatedLocked(int oldDisplayId) {
+        boolean wasEnabled = enabled && (oldDisplayId < 0 || displayId == oldDisplayId);
+        int oldEntries = entries.size();
+        int oldOrphans = orphanEntries.size();
+        if (wasEnabled) resumeAfterReplug = true;
+        main.removeCallbacks(POLL);
+        main.removeCallbacks(TASK_KICK);
+        if (windowManager != null) {
+            for (int i = 0; i < entries.size(); i++) {
+                Entry e = entries.valueAt(i);
+                removeViews(e);
+            }
+            for (Entry e : orphanEntries) removeViews(e);
+        }
+        entries.clear();
+        orphanEntries.clear();
+        strippedIds.clear();
+        closingUntil.clear();
+        synchronized (pendingEvents) {
+            pendingEvents.clear();
+        }
+        enabled = false;
+        paused = false;
+        display = null;
+        displayContext = null;
+        windowManager = null;
+        displayId = -1;
+        desktopWasOnTop = false;
+        reflowUntil = 0;
+        interaction = null;
+        if (wasEnabled || oldEntries > 0 || oldOrphans > 0) {
+            log("invalidated display=" + oldDisplayId + " entries=" + oldEntries
+                    + " orphans=" + oldOrphans + " resume=" + resumeAfterReplug);
+        }
     }
 
     /** Socket thread: user moved the title-bar height slider in Settings. */
@@ -416,14 +477,14 @@ final class WindowChrome {
 
     // ── lifecycle (main thread) ──────────────────────────────────────────────
 
-    private static void enableLocked(int wanted) {
-        if (wanted < 0 || shellContext == null) return;
-        if (enabled && displayId == wanted) return;
+    private static boolean enableLocked(int wanted) {
+        if (wanted < 0 || shellContext == null) return false;
+        if (enabled && displayId == wanted) return true;
         stopLocked();
         Display d = displayManager.getDisplay(wanted);
         if (d == null) {
             log("no display " + wanted);
-            return;
+            return false;
         }
         display = d;
         displayId = wanted;
@@ -433,7 +494,7 @@ final class WindowChrome {
             log("no WindowManager for display " + wanted);
             display = null;
             displayId = -1;
-            return;
+            return false;
         }
         DisplayMetrics dm = new DisplayMetrics();
         d.getRealMetrics(dm);
@@ -451,7 +512,7 @@ final class WindowChrome {
             log("display " + wanted + " has no size");
             display = null;
             displayId = -1;
-            return;
+            return false;
         }
         barPx = Math.max(28, Math.round(captionDp * density));
         edgePx = Math.max(10, Math.round(EDGE_DP * density));
@@ -477,6 +538,7 @@ final class WindowChrome {
 
         enabled = true;
         paused = false;
+        resumeAfterReplug = false;
         interaction = null;
         desktopWasOnTop = false;
         entries.clear();
@@ -491,6 +553,7 @@ final class WindowChrome {
                 + " keyguardGuard=" + guardKeyguard + " type=" + type);
         main.removeCallbacks(POLL);
         main.post(POLL);
+        return true;
     }
 
     private static void stopLocked() {

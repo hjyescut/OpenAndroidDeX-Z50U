@@ -283,3 +283,57 @@ unprivileged `shell` uid 2000; it could not read the dex or write its log from
   lower part of the taskbar (y≈1426 at 2560×1440) or minimise first; Douyin's own
   channel strip is slightly clipped at windowed/maximised sizes; physical HDMI
   unplug and a full reboot were not repeated remotely.
+
+## v2.0 / wmd v17 (2026-12-31) — P0-2 display state machine + P0-3 TV keep-alive
+
+- `wmd` dex 549924 bytes, SHA256 `4626285b04a6f8699994af8dfc2bf59eae211d971377c03884fcfd3d1a6b6931`.
+- **Display state machine (P0-2).** `DisplayMirror` tracks `none -> connected ->
+  waiting_ready -> ready` (with `error` fallback). `ready` requires the external
+  display to exist in state ON with a stable `w×h@dpi/layerStack/rotation/phys`
+  signature for >=950 ms; >6 s unstable records `display_error`. Display
+  connect/remove/replace/geometry change bump `dispGen`.
+- **Ready barrier.** `LAUNCH`, `RECLAIM`, `MOVEDISPLAY` (target > 0), `CASTAPP`,
+  `CASTMODE`, `TVSIZE`, `TVDPI`, `TVFIT` call `waitReady(..., 3000 ms)` before
+  acting. Display removed -> `app_start_cancelled: display_removed`; display id
+  changed/replaced -> `display_replaced` / `display_id_mismatch`; timeout ->
+  `ERR app_start_timeout: display_not_ready ...`; post-start gen check ->
+  `app_start_cancelled`. Same-id geometry changes wait for the new geometry
+  instead of cancelling; other commands issued while `waiting_ready` enter the
+  same barrier.
+- **Events / diagnostics.** Bounded 96-entry event ring in memory + `wmd.log`:
+  `display_connected`, `display_ready`, `display_changed`, `display_removed`,
+  `display_error`, `app_start_ok`, `app_start_timeout`, `app_start_cancelled`.
+  New protocol: `DISPLAYSTATE` (state/id/gen/seq/stateMs/stableMs/sig/ext...),
+  `DISPLAYEVENTS [afterSeq]`; `CASTSTATE` appends `dstate/dgen/dseq/did`.
+- **Hot-plug cleanup.** On external removal/id replacement `tick()` records
+  `display_removed`, calls `WindowChrome.displayInvalidated(oldId)` (clears old
+  overlays/entries/orphans/pending events; restores chrome automatically when
+  the new display is ready) and `AppKeepAlive.releaseAll(...)`; saved apps,
+  desktop, mirror layer and keep-alive only resume after `ready`.
+- **TV keep-alive leases (P0-3).** `AppKeepAlive` scans external-display tasks
+  each second in TV mode; apps (excluding launcher/home/recents/MirrorInput)
+  acquire: `am set-standby-bucket <pkg> active`, `am set-inactive --user 0 <pkg>
+  false`, `cmd deviceidle tempwhitelist -u 0 -d 21600000 <pkg>` (6 h, refreshed
+  every 2 h), `cmd netpolicy add restrict-background-whitelist <uid>` (only if
+  not already whitelisted; never removes pre-existing entries). Original
+  bucket/inactive are recorded and restored on release. Release happens 1.5 s
+  after an app leaves the TV, immediately on `CASTMODE MIRROR`, on unplug, and
+  before watchdog exit; `/data/local/tmp/oad_keepalive.state` (TSV) lets
+  `AppKeepAlive.init()` at wmd start restore/clean leases left by an abnormal
+  exit. New protocol: `KEEPALIVE` (`OK leases=N`, `LEASE pkg=... uid=...
+  origBucket=... origInactive=... temp=0|1 net=0|1 ageMs=...`, `END`).
+- **Verified on NX712J MyOS 13 / HDMI 2560×1440@213 (2026-12-31).** State
+  reaches ready in ~1.0 s; `TVSIZE 1920 1080` -> `waiting_ready`, immediate
+  `CASTAPP` waits ~1.6 s then returns `OK`; error display id returns
+  `ERR display_not_ready`; sustained display-geometry flapping makes `LAUNCH`
+  return `ERR app_start_timeout: display_not_ready ...` after ~3.17 s and logs
+  event 15; red app + X浏览器 both get leases, `KEEPALIVE leases=2`; closing
+  one releases only its lease; closing both leaves `leases=0`, tempwhitelist and
+  netpolicy back to baseline, state file deleted; `CASTMODE MIRROR` releases
+  immediately; `kill -9 wmd` leaves stale entries and the next start logs
+  `keepalive: cleaned stale pkg=...` and re-acquires only for tasks still on
+  the TV; desktop-on-top chrome suppression and restore still pass (desktop
+  `OADChrome*` count 0 with two visible apps behind, chrome returns on restore).
+- **Not physically tested remotely:** real HDMI cable unplug/replug and real
+  display-id teardown/recreate path; timeout was verified by controlled
+  geometry flapping rather than unplugging.

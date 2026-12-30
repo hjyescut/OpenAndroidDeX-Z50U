@@ -148,6 +148,33 @@ fork contributors and are licensed under GPL-3.0-or-later.
      versionCode 10, `openandroiddex-wmd.dex` rebuilt from the v16 wmd sources
      (537892 bytes), module README updated. APK v15 remains the current APK.
 
+9. v17 display-readiness state machine and temporary TV keep-alive (all under
+   GPL-3.0-or-later; APK v15 unchanged, module v2.0 / versionCode 11):
+   - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/DisplayMirror.java`
+     (modified): `none/connected/waiting_ready/ready/error` display state
+     machine, 950 ms geometry-stability ready criterion, `waitReady()` 3 s
+     barrier, `noteStartResult()`, bounded 96-entry event ring (`DISPLAYSTATE`,
+     `DISPLAYEVENTS`), `size()/dpi()/setFit()` readiness checks and
+     `markLayoutPendingLocked()`, and tick-time display-removal/replacement
+     cleanup (`WindowChrome.displayInvalidated`, `AppKeepAlive.releaseAll`).
+   - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/AppKeepAlive.java`
+     (new): per-app TV keep-alive leases (`am set-standby-bucket`,
+     `am set-inactive`, `deviceidle tempwhitelist` 6 h refresh every 2 h,
+     `netpolicy restrict-background-whitelist` add-only) with original-state
+     restore, `/data/local/tmp/oad_keepalive.state` crash recovery, and
+     `KEEPALIVE` protocol.
+   - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/WindowChrome.java`
+     (modified): `displayInvalidated()`, `displayReady()`,
+     `resumeAfterReplug`, boolean `enableLocked()`, and re-arm after display
+     id rebuild.
+   - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/WmDaemon.java`
+     (modified): `AppKeepAlive.init()` / watchdog release, `DISPLAYSTATE` /
+     `DISPLAYEVENTS` / `KEEPALIVE` commands, ready barriers for launch/reclaim/
+     move/cast/mode/TV geometry commands, and `noteStartResult()` checks.
+   - `z50u/magisk/z50u_openandroiddex/` (modified): `module.prop` v2.0 /
+     versionCode 11, `openandroiddex-wmd.dex` rebuilt from v17 sources
+     (549924 bytes, SHA256 `4626285b04a6f8699994af8dfc2bf59eae211d971377c03884fcfd3d1a6b6931`),
+     module README updated with v17 verification and limits.
 ## Distribution compliance
 
 If you distribute an APK, module zip, or any modified build from this fork:
