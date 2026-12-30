@@ -418,7 +418,7 @@ final class PhoneCastBar {
         focusRow.addView(focusExt);
         panel.addView(focusRow);
         TextView focusHint = new TextView(phoneCtx);
-        focusHint.setText("切到手机屏后，键盘与命令输入转向手机，不再自动抢回外接屏；切回外接屏恢复键鼠输入。");
+        focusHint.setText("切到手机屏后，键盘输入转向手机，物理鼠标由 OAD 接管并在手机上显示指针（不再移动外接屏的鼠标，也不会被抢回外接屏）；切回外接屏恢复系统原生鼠标。");
         focusHint.setTextColor(FAINT);
         focusHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         focusHint.setPadding(0, dp(4), 0, 0);
@@ -650,7 +650,7 @@ final class PhoneCastBar {
         boolean extFocus = extOn && state.focus == state.ext;
         if (focusNow != null) {
             String where = !extOn ? "未连接外接显示器"
-                    : phoneFocus ? "当前焦点：手机屏幕"
+                    : phoneFocus ? (state.mouse ? "当前焦点：手机屏幕（物理鼠标已接管）" : "当前焦点：手机屏幕")
                     : extFocus ? "当前焦点：外接显示器" : "当前焦点：其他（#" + state.focus + "）";
             focusNow.setText(where);
         }
@@ -821,7 +821,7 @@ final class PhoneCastBar {
     private void focusTo(int display) {
         final int target = display > 0 ? display : 0;
         focusWanted = target == 0 ? 0 : target;
-        toast(target == 0 ? "键鼠焦点 → 手机屏幕" : "键鼠焦点 → 外接显示器");
+        toast(target == 0 ? "键盘与物理鼠标 → 手机屏幕" : "键鼠焦点 → 外接显示器（系统原生鼠标）");
         wm.post(() -> {
             wm.focusAny(target);
             main.postDelayed(() -> {
@@ -1258,6 +1258,7 @@ final class PhoneCastBar {
         int ext = -1, extW, extH, extDpi, physW, physH, stack;
         int destL, destT, destR, destB;
         int focus = -1, extTask = -1;
+        boolean mouse;
         String extPkg = "";
 
         static CastState parse(String reply) {
@@ -1285,6 +1286,7 @@ final class PhoneCastBar {
                         case "focus": s.focus = Integer.parseInt(v); break;
                         case "extTask": s.extTask = Integer.parseInt(v); break;
                         case "extPkg": s.extPkg = "-".equals(v) ? "" : v; break;
+                        case "mouse": s.mouse = "1".equals(v); break;
                         case "dest": {
                             String[] d = v.split(",");
                             if (d.length == 4) {

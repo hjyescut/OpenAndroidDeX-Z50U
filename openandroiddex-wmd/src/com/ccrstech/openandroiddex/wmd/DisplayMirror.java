@@ -73,9 +73,23 @@ final class DisplayMirror {
         String activity;
         int tries;
         boolean relaunched;
+        boolean boundsApplied;
+        final Rect bounds = new Rect();
+        int windowingMode;
     }
     private static final ArrayList<SavedApp> savedApps = new ArrayList<>();
     private static long savedUntil;
+    // v11: rolling snapshot of what currently lives on the TV. A physical HDMI unplug
+    // makes DisplayMirror.external() return null before the new display (often a brand
+    // new id) shows up, so there is no command to hook a snapshot onto. Keeping this
+    // list fresh every tick lets tick() promote it to savedApps on unplug / id change,
+    // and recoverSavedApps() moves or relaunches the apps on the rebuilt display.
+    private static final ArrayList<SavedApp> rolling = new ArrayList<>();
+    private static int lastExtId = -1;
+    private static long launcherWatchUntil;
+    private static long lastLauncherStartAt;
+    private static int mirrorStartedForId = -1;
+    private static int lastExtW, lastExtH, lastExtDpi;
 
     private DisplayMirror() {
     }
@@ -558,10 +572,9 @@ final class DisplayMirror {
 
     // ── v9: keep TV apps on the TV across a display re-create ───────────────
 
-    private static void snapshotExternalApps(int displayId) {
+    private static void collectExternalApps(int displayId, ArrayList<SavedApp> out) {
+        out.clear();
         try {
-            savedApps.clear();
-            savedUntil = SystemClock.uptimeMillis() + 20000;
             for (Wm.TaskRec t : Wm.tasksOnDisplay(displayId)) {
                 if (t == null || t.pkg == null) continue;
                 if (WmDaemon.LAUNCHER.equals(t.pkg)) continue;
@@ -571,13 +584,40 @@ final class DisplayMirror {
                 s.taskId = t.taskId;
                 s.pkg = t.pkg;
                 s.activity = t.activity;
-                savedApps.add(s);
-            }
-            if (!savedApps.isEmpty()) {
-                System.out.println("tv save apps=" + savedApps.size() + " on display " + displayId);
+                s.windowingMode = t.windowingMode;
+                if (t.bounds != null) s.bounds.set(t.bounds);
+                out.add(s);
             }
         } catch (Throwable t) {
-            System.out.println("tv save apps: " + t);
+            System.out.println("tv collect apps: " + t);
+        }
+    }
+
+    private static void refreshRolling(int displayId) {
+        collectExternalApps(displayId, rolling);
+    }
+
+    private static void promoteRolling(String why, long windowMs) {
+        if (rolling.isEmpty()) return;
+        savedApps.clear();
+        savedApps.addAll(rolling);
+        // Fresh SavedApp copies: entries promoted here may already carry bounds data
+        // from the rolling list; reset retry books so recovery starts clean.
+        for (SavedApp s : savedApps) {
+            s.tries = 0;
+            s.relaunched = false;
+            s.boundsApplied = false;
+        }
+        rolling.clear();
+        savedUntil = SystemClock.uptimeMillis() + windowMs;
+        System.out.println("tv hotplug " + why + ": pending apps=" + savedApps.size());
+    }
+
+    private static void snapshotExternalApps(int displayId) {
+        collectExternalApps(displayId, savedApps);
+        savedUntil = SystemClock.uptimeMillis() + 20000;
+        if (!savedApps.isEmpty()) {
+            System.out.println("tv save apps=" + savedApps.size() + " on display " + displayId);
         }
     }
 
@@ -605,6 +645,23 @@ final class DisplayMirror {
                 }
             }
             if (found != null && found.displayId == d.id) {
+                // Bounds may have been reset when the task was moved back from the
+                // phone after a display rebuild; re-apply the pre-unplug rectangle once.
+                if (!s.boundsApplied && found.windowingMode == 5
+                        && s.bounds.width() > 0 && s.bounds.height() > 0
+                        && !found.bounds.equals(s.bounds)) {
+                    try {
+                        Object wct = Wm.newTransaction();
+                        Wm.setBounds(wct, found.token, s.bounds);
+                        Wm.applyTransaction(wct);
+                        System.out.println("tv restore bounds task=" + found.taskId + " " + s.bounds);
+                        s.boundsApplied = true;
+                        moved = true;
+                        continue;
+                    } catch (Throwable t) {
+                        System.out.println("tv restore bounds task=" + found.taskId + ": " + t);
+                    }
+                }
                 savedApps.remove(i);
                 continue;
             }
@@ -649,15 +706,71 @@ final class DisplayMirror {
         try {
             synchronized (LOCK) {
                 Ext d = external();
+                long now = SystemClock.uptimeMillis();
                 if (d == null) {
+                    // HDMI physically gone: freeze what was on the TV right before the
+                    // display vanished. Android usually evacuates its tasks to display 0.
+                    if (lastExtId > 0) {
+                        promoteRolling("display " + lastExtId + " removed", 60000);
+                        System.out.println("tv hotplug waiting for a rebuilt display");
+                    }
+                    lastExtId = -1;
+                    launcherWatchUntil = 0;
+                    mirrorStartedForId = -1;
                     if (layer != null) releaseLayer();
                     activeExt = null;
+                    MouseRouter.stop();
                     return;
                 }
+                boolean freshDisplay = lastExtId > 0 && lastExtId != d.id;
+                if (freshDisplay) {
+                    promoteRolling("display " + lastExtId + " -> " + d.id, 25000);
+                }
+                if (lastExtId != d.id || lastExtW != d.w || lastExtH != d.h || lastExtDpi != d.density) {
+                    System.out.println("tv ext display=" + d + " (was id=" + lastExtId
+                            + " " + lastExtW + "x" + lastExtH + "@" + lastExtDpi + ")");
+                }
+                if (lastExtId != d.id) {
+                    // Let oadctl/Launcher bring the desktop up on the rebuilt display;
+                    // watch it here too in case the shell watcher misses the swap.
+                    launcherWatchUntil = now + 15000L;
+                    lastLauncherStartAt = 0;
+                    mirrorStartedForId = -1;
+                }
+                lastExtId = d.id;
+                lastExtW = d.w;
+                lastExtH = d.h;
+                lastExtDpi = d.density;
                 activeExt = d;
                 recoverSavedApps(d);
                 restoreDesktopIfNeeded(d);
+                // While the display is alive keep a fresh snapshot for the next unplug.
+                refreshRolling(d.id);
+                // Desktop safety net on a rebuilt display.
+                if (!"mirror".equals(mode) && now < launcherWatchUntil
+                        && now - lastLauncherStartAt > 3500L) {
+                    lastLauncherStartAt = now;
+                    int host = -1;
+                    try {
+                        host = Wm.displayHosting(WmDaemon.LAUNCHER);
+                    } catch (Throwable ignored) {
+                    }
+                    if (host != d.id) {
+                        System.out.println("tv hotplug relaunch desktop on display " + d.id);
+                        WmDaemon.sh("am start --user 0 --display " + d.id + " -n "
+                                + WmDaemon.LAUNCHER + "/" + WmDaemon.LAUNCHER + ".LauncherActivity");
+                    } else {
+                        launcherWatchUntil = 0;
+                    }
+                }
                 if (!"mirror".equals(mode)) return;
+                if (mirrorStartedForId != d.id) {
+                    mirrorStartedForId = d.id;
+                    // Mirror touch/key overlay is an activity on the external display;
+                    // the rebuilt display needs a fresh one.
+                    WmDaemon.sh("am start --user 0 --display " + d.id + " -n "
+                            + WmDaemon.LAUNCHER + "/" + WmDaemon.LAUNCHER + ".MirrorInputActivity");
+                }
                 PhoneScreen ps = PhoneScreen.now();
                 boolean need = layer == null || layerW != d.pw || layerH != d.ph
                         || layerStack != d.layerStack

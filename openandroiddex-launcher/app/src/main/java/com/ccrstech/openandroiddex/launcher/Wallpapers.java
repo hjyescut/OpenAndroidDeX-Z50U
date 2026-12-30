@@ -7,12 +7,14 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
+import android.media.ExifInterface;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -345,9 +347,61 @@ final class Wallpapers {
             BitmapFactory.Options opt = new BitmapFactory.Options();
             opt.inSampleSize = sample;
             opt.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            return BitmapFactory.decodeFile(f.getAbsolutePath(), opt);
+            Bitmap bmp = BitmapFactory.decodeFile(f.getAbsolutePath(), opt);
+            return applyExifOrientation(f, bmp);
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /**
+     * v11: phone camera apps usually store a portrait shot as landscape pixels plus
+     * an EXIF Orientation tag (6 = rotate 90° CW, 8 = 270°, 3 = 180°, plus the four
+     * mirrored variants). BitmapFactory ignores that tag, so a portrait photo chosen
+     * as custom wallpaper used to lie sideways. Apply the orientation to the decoded
+     * pixels instead of rewriting the user's file; this also repairs a wallpaper that
+     * was already imported before the fix on its next load/reopen.
+     */
+    private static Bitmap applyExifOrientation(File f, Bitmap src) {
+        if (src == null) return null;
+        try {
+            ExifInterface exif = new ExifInterface(f.getAbsolutePath());
+            int orientation = exif.getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+            Matrix m = new Matrix();
+            switch (orientation) {
+                case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
+                    m.setScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_180:
+                    m.setRotate(180f);
+                    break;
+                case ExifInterface.ORIENTATION_FLIP_VERTICAL:
+                    m.setRotate(180f);
+                    m.postScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_TRANSPOSE:
+                    m.setRotate(90f);
+                    m.postScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_90:
+                    m.setRotate(90f);
+                    break;
+                case ExifInterface.ORIENTATION_TRANSVERSE:
+                    m.setRotate(-90f);
+                    m.postScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_270:
+                    m.setRotate(-90f);
+                    break;
+                default:
+                    return src;
+            }
+            Bitmap out = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
+            if (out != src) src.recycle();
+            return out;
+        } catch (Throwable t) {
+            return src;
         }
     }
 

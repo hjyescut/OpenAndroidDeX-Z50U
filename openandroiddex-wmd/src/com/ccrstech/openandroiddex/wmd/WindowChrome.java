@@ -135,6 +135,13 @@ final class WindowChrome {
 
     private static final SparseArray<Entry> entries = new SparseArray<>();
     private static final Set<Integer> strippedIds = new HashSet<>();
+    // v11: tasks whose close button was just pressed. The close is an async binder call
+    // and MyOS can keep listing the task as visible for a poll or two; without this the
+    // poll re-created a title bar for the dying task, and if its strip transaction then
+    // failed (stale token) the id never reached strippedIds, so the vanished-task sweep
+    // missed it and the bar stayed until the app was force-stopped. Deadline lets a
+    // failed close fall back to normal tracking.
+    private static final java.util.HashMap<Integer, Long> closingUntil = new java.util.HashMap<>();
     private static final ArrayDeque<String> pendingEvents = new ArrayDeque<>();
     private static Interaction interaction;
     private static long lastOverlayErrorLog;
@@ -432,6 +439,7 @@ final class WindowChrome {
         interaction = null;
         entries.clear();
         strippedIds.clear();
+        closingUntil.clear();
         synchronized (pendingEvents) {
             pendingEvents.clear();
         }
@@ -451,6 +459,7 @@ final class WindowChrome {
         for (int i = 0; i < entries.size(); i++) removeViews(entries.valueAt(i));
         entries.clear();
         strippedIds.clear();
+        closingUntil.clear();
         display = null;
         displayContext = null;
         windowManager = null;
@@ -467,6 +476,7 @@ final class WindowChrome {
         for (int i = 0; i < entries.size(); i++) removeViews(entries.valueAt(i));
         entries.clear();
         strippedIds.clear();
+        closingUntil.clear();
     }
 
     private static void clearAllStrips() {
@@ -575,6 +585,13 @@ final class WindowChrome {
 
     private static void pollOnce() {
         if (display == null || windowManager == null) return;
+        long pollNow = SystemClock.uptimeMillis();
+        if (interaction != null && pollNow - interaction.lastTouchAt > 12000L) {
+            // A touch stream can end without ACTION_UP/CANCEL when MyOS moves or removes
+            // the window under the finger. Never let that freeze reconciliation forever.
+            log("dropping stale interaction task=" + (interaction.e != null ? interaction.e.taskId : -1));
+            interaction = null;
+        }
         if (interaction != null) return;
 
         if (display.getState() != Display.STATE_ON) {
@@ -610,21 +627,42 @@ final class WindowChrome {
         Set<Integer> present = new HashSet<>();
         for (Wm.TaskRec t : tasks) present.add(t.taskId);
 
-        // Forget tasks that vanished (really closed) so their strip bookkeeping does not grow.
-        if (!strippedIds.isEmpty()) {
-            ArrayList<Integer> gone = new ArrayList<>();
-            for (Integer id : strippedIds) if (!present.contains(id)) gone.add(id);
-            for (Integer id : gone) {
-                strippedIds.remove(id);
-                Entry e = entries.get(id);
-                if (e != null) {
-                    removeViews(e);
-                    entries.remove(id);
-                }
+        // v11: reconcile by the UNION of entries and strippedIds, not strippedIds alone.
+        // ensureViews() adds overlay windows before applyStrip() records an id; if the
+        // strip fails (stale token right after a close/hide race) or a task vanishes
+        // before the next poll, the old sweep never saw the entry and its title bar
+        // lingered over the desktop. entries is the authoritative owner of every view.
+        HashSet<Integer> tracked = new HashSet<>(strippedIds);
+        for (int i = 0; i < entries.size(); i++) tracked.add(entries.keyAt(i));
+        for (Integer id : tracked) {
+            if (present.contains(id)) continue;
+            strippedIds.remove(id);
+            closingUntil.remove(id);
+            Entry e = entries.get(id);
+            if (e != null) {
+                removeViews(e);
+                entries.remove(id);
+                log("chrome swept vanished task=" + id);
+            }
+        }
+        // Expire failed-close guards; while guarded, never re-add overlays for the dying task.
+        if (!closingUntil.isEmpty()) {
+            for (java.util.Iterator<java.util.Map.Entry<Integer, Long>> it =
+                    closingUntil.entrySet().iterator(); it.hasNext(); ) {
+                java.util.Map.Entry<Integer, Long> ce = it.next();
+                if (now > ce.getValue()) it.remove();
             }
         }
 
         for (Wm.TaskRec t : tasks) {
+            if (closingUntil.containsKey(t.taskId)) {
+                Entry oldClose = entries.get(t.taskId);
+                if (oldClose != null) {
+                    removeViews(oldClose);
+                    entries.remove(t.taskId);
+                }
+                continue;
+            }
             if (isMirrorInputTask(t)) {
                 // The transparent touch-capture activity must cover the whole external
                 // display; otherwise MyOS gives it a small default freeform window and
@@ -1021,6 +1059,7 @@ final class WindowChrome {
                 toggleFullscreen(e);
                 break;
             case 3: // close
+                closingUntil.put(e.taskId, SystemClock.uptimeMillis() + 3500L);
                 try {
                     Wm.removeTask(e.taskId);
                 } catch (Throwable t) {
@@ -1383,15 +1422,18 @@ final class WindowChrome {
         float downX, downY;
         final Rect start = new Rect();
         boolean started;
+        long lastTouchAt;
     }
 
     private static boolean barTouch(Entry e, TitleBarView bar, MotionEvent ev) {
         int action = ev.getActionMasked();
         float rawX = ev.getRawX(), rawY = ev.getRawY();
+        if (interaction != null) interaction.lastTouchAt = SystemClock.uptimeMillis();
         if (action == MotionEvent.ACTION_DOWN) {
             if (interaction != null) return false;
             Interaction d = new Interaction();
             d.e = e;
+            d.lastTouchAt = SystemClock.uptimeMillis();
             d.downX = rawX;
             d.downY = rawY;
             d.start.set(e.bounds);

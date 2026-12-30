@@ -61,6 +61,13 @@ start_wmd() {
         return 1
     fi
     chmod 644 "$DEX" 2>/dev/null
+    # v11: root mouse-capture helper (dynamic PIE, built from z50u/mouse/oad-mouse.c).
+    # wmd launches it only while keyboard/mouse focus is on the phone screen; copying
+    # it on every start keeps the runtime copy in step with the module after updates.
+    if [ -f "$MODDIR/bin/oad-mouse" ]; then
+        cp -f "$MODDIR/bin/oad-mouse" "$RUN/oad-mouse" 2>/dev/null
+        chmod 755 "$RUN/oad-mouse" 2>/dev/null
+    fi
     touch "$WMDLOG" 2>/dev/null
     chmod 666 "$WMDLOG" 2>/dev/null
     log "starting wmd as uid 2000"

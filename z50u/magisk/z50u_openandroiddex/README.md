@@ -145,6 +145,31 @@ unprivileged `shell` uid 2000; it could not read the dex or write its log from
   as root from `su -c` unless debugging: the launcher only accepts uid 2000 or
   root for the full command set; shell is what upstream expects.
 
+## v1.7 / APK v11 (2026-12-30)
+
+- `wmd` v11 (526092 bytes, sha256 499964e1acf424f8cb5e1a02d094b9ac5493f1e17f0d2d4d3436cffba560e675):
+  - physical mouse takeover while focus is on the phone screen: `FOCUSANY 0` now starts
+    `bin/oad-mouse` (copied to `/data/local/tmp/z50u_openandroiddex/` by `start_wmd`), a
+    dynamic-PIE helper that EVIOCGRABs every relative mouse, forwards `HID dx dy buttons
+    wheel hwheel` to wmd, and exits when its socket closes; `MouseRouter.java` draws a
+    virtual pointer at the top of phone display 0 and injects hover/click/wheel through
+    `AppInput(0)`; returning focus to the external display kills the helper and restores
+    the ROM's native mouse. `CASTSTATE` adds `mouse=0|1`.
+  - HDMI hot-plug: `DisplayMirror.tick()` keeps a rolling snapshot of apps living on the
+    external display, promotes it on display removal / id change, re-applies saved freeform
+    bounds, and re-launches the OAD desktop and mirror-input activity on the rebuilt display.
+  - `WindowChrome`: vanished-task sweep now covers the union of `entries` and `strippedIds`
+    (no orphan title bars after close/hide races), close button guards the dying task for
+    3.5 s so a poll cannot reattach its bar, and a touch interaction stale for 12 s is dropped.
+  - `Wallpapers`: custom wallpapers decode through `ExifInterface` and apply all 8 EXIF
+    orientation transforms before centre-cropping; imported files are not rewritten.
+- APK v11 (`0.3.41-z50u.11`, versionCode 347): phone-panel text/Toast for the physical
+  mouse takeover and `CastState.mouse`.
+- Verified on NX712J (2026-12-30): physical Logitech mouse pointer moved on phone and clicked
+  Notepad icon; wheel scrolled phone home pages; physical keyboard Home returned phone home;
+  physical mouse clicked the panel's 外接显示器 chip, stopped the helper, and restored focus
+  to display 6; EXIF Orientation=6 test image imported and rendered rotated 90° CW.
+
 ## v1.6 / APK v10 (2026-12-30)
 
 - Movable desktop taskbar: drag the grip (`⋮` on horizontal bars, `⋯` on vertical

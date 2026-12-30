@@ -1028,7 +1028,13 @@ public final class WmDaemon {
                         log("focusany phone press: " + t);
                     }
                     task = focusTopTask(0);
+                    // v11: the ROM binds physical mice to the external display; take
+                    // the hardware pointer over while focus is on the phone screen.
+                    MouseRouter.start(ext);
                 } else {
+                    // Give the physical mouse back to the ROM's native external
+                    // pointer before handing keyboard focus back to HDMI.
+                    MouseRouter.stop();
                     if (AppTasks.focusedDisplay() == 0) {
                         try {
                             AppTasks.Task top = AppTasks.topApp(ext, LAUNCHER);
@@ -1260,6 +1266,17 @@ public final class WmDaemon {
                 return;
             }
 
+            case "HID": {
+                // "HID dx dy buttons wheel hwheel" — v11 physical mouse capture
+                // helper (root, localhost): relative motion to the phone display.
+                if (a.length < 6) {
+                    out.println("ERR usage: HID dx dy buttons wheel hwheel");
+                    return;
+                }
+                out.println(MouseRouter.hid(i(a, 1), i(a, 2), i(a, 3), i(a, 4), i(a, 5)));
+                return;
+            }
+
             case "WHEEL": {
                 // "WHEEL <display> <x> <y> <h> <v>" — the wheel, in notches, which a
                 // touchpad sends in fractions. Up and right are positive.
@@ -1412,7 +1429,7 @@ public final class WmDaemon {
     /** Notches in one WHEEL line, at most: a flick sends a few, never this many. */
     private static final float WHEEL_MAX = 100f;
 
-    private static AppInput padInput(int displayId) {
+    static AppInput padInput(int displayId) {
         synchronized (PAD_INPUT) {
             AppInput in = PAD_INPUT.get(displayId);
             if (in == null) {
@@ -1483,6 +1500,7 @@ public final class WmDaemon {
     /** v9: focused display + external top app, appended to CASTSTATE. */
     private static String castInputState() {
         int ext = DisplayMirror.externalId();
+        if (ext <= 0 && MouseRouter.active()) MouseRouter.stop();
         int focus = AppTasks.focusedDisplay();
         String pkg = "-";
         int task = -1;
@@ -1496,7 +1514,8 @@ public final class WmDaemon {
             } catch (Throwable ignored) {
             }
         }
-        return " focus=" + focus + " extPkg=" + pkg + " extTask=" + task;
+        return " focus=" + focus + " extPkg=" + pkg + " extTask=" + task
+                + " mouse=" + (MouseRouter.active() ? 1 : 0);
     }
 
     /** Raise the top visible task of a display even if ATM already calls it focused. */

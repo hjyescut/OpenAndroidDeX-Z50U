@@ -91,6 +91,34 @@ fork contributors and are licensed under GPL-3.0-or-later.
      `TVFIT`, `TVSIZE`, `TVDPI`, `FOCUS`, `AUDIOOUT`, `CHROME`), audio output
      switching and stream volume control, external-display Toast for the cast
      confirmation, and standalone bridge setup.
+7. v11 physical-mouse / display-rebuild / title-bar / EXIF work (all under
+   GPL-3.0-or-later):
+   - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/MouseRouter.java`
+     (new): while focus is on the phone screen, starts the root helper
+     `oad-mouse`, draws a SurfaceFlinger-top arrow on the phone display, turns
+     relative mouse reports into touch hover/click/wheel on display 0 through
+     `AppInput`, and tears the helper down when focus returns to the external
+     display or the display goes away.
+   - `z50u/mouse/oad-mouse.c` and its built dynamic-PIE binary `oad-mouse`
+     (new): evdev capture of every relative mouse (EVIOCGRAB), forwarding
+     `HID dx dy buttons wheel hwheel` lines to wmd over a local socket; exits
+     and releases the grab when the socket closes.
+   - `WmDaemon.java` (modified): starts/stops `MouseRouter` on `FOCUSANY`,
+     handles `HID`, exposes `padInput` and reports `mouse=0|1` in `CASTSTATE`.
+   - `DisplayMirror.java` (modified): rolling TV-app snapshot refreshed every
+     tick, promoted to the recovery list on display removal / id change,
+     re-applies pre-unplug freeform bounds, re-launches the desktop and mirror
+     input activity on the rebuilt display.
+   - `WindowChrome.java` (modified): sweeps overlays for entries and stripped
+     ids union on vanished tasks, guards the async close with `closingUntil`,
+     and drops a stale touch interaction after 12 s without events.
+   - `PhoneCastBar.java` (modified): phone-panel text/Toast and `CastState`
+     mouse-takeover flag.
+   - `Wallpapers.java` (modified): applies EXIF orientation (all 8 variants)
+     when decoding a custom wallpaper instead of rewriting the user's file.
+   - `z50u/magisk/z50u_openandroiddex/bin/oadctl.sh` and `module.prop`
+     (modified): copy `bin/oad-mouse` to the runtime directory on start;
+     module v1.7 / versionCode 8.
 
 ## Distribution compliance
 
