@@ -307,6 +307,8 @@ public final class CaptionService extends AccessibilityService {
      * which has no caption and so is in neither of them. What Show desktop clears.
      */
     private List<WmClient.Task> lastShown = new ArrayList<>();
+    /** Last visible app CSV sent to the taskbar (standalone Z50U has no PC heartbeat). */
+    private String lastRunningCsv;
 
     /** WindowConfiguration.WINDOWING_MODE_FULLSCREEN, as the daemon's LIST reports it. */
     private static final int MODE_FULLSCREEN = 1;
@@ -824,6 +826,27 @@ public final class CaptionService extends AccessibilityService {
         // them.
         lastStack = stack;
         lastShown = shown;
+
+        // v14: keep the standalone taskbar in sync with what is really open.
+        // On Z50U there is no PC side sending ACTION_RUNNING, so an app closed
+        // from its title bar stayed pinned as a stale taskbar icon forever.
+        StringBuilder runningCsv = new StringBuilder();
+        for (WmClient.Task t : shown) {
+            if (getPackageName().equals(t.pkg)) continue;
+            String p = t.pkg == null ? "" : t.pkg;
+            if (p.isEmpty()) continue;
+            String cur = "," + runningCsv + ",";
+            if (cur.contains("," + p + ",")) continue;
+            if (runningCsv.length() > 0) runningCsv.append(',');
+            runningCsv.append(p);
+        }
+        String nowRunning = runningCsv.toString();
+        if (!nowRunning.equals(lastRunningCsv)) {
+            lastRunningCsv = nowRunning;
+            sendBroadcast(new android.content.Intent(LauncherActivity.ACTION_RUNNING)
+                    .setPackage(getPackageName())
+                    .putExtra("pkgs", nowRunning));
+        }
         closeMenuIfMoved();
 
         // A minimised task stops being minimised when it comes back, and stops existing

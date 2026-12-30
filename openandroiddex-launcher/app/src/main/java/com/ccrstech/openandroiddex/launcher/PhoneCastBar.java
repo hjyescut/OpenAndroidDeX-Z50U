@@ -91,6 +91,7 @@ final class PhoneCastBar {
     /** -2 = auto (follow external while menu is closed), 0 = pinned to phone. */
     private int focusWanted = -2;
     private int lastExt = -1;
+    private int castFails;
 
     private TextView stateView;
     private TextView modeTv;
@@ -571,7 +572,21 @@ final class PhoneCastBar {
                 refreshing = false;
                 if (!attached) return;
                 CastState s = CastState.parse(cast);
-                if (s != null) applyState(s);
+                if (s != null) {
+                    castFails = 0;
+                    applyState(s);
+                } else {
+                    // v12: wmd unreachable (stopped after HDMI removal, crashed, ...):
+                    // do not leave a stale handle behind. Three missed polls (~3s)
+                    // are treated as "no external display shown".
+                    castFails++;
+                    if (castFails >= 3 && lastExt != -1) {
+                        lastExt = -1;
+                        focusWanted = -2;
+                        hideMenu();
+                        removeHandle();
+                    }
+                }
                 updateForeground(top);
                 if (s != null && s.ext > 0 && menuRoot == null && focusWanted != 0
                         && s.focus != s.ext) {

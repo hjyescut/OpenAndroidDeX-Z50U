@@ -5285,6 +5285,17 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 getWindowManager().addView(drawer, lp);
                 drawerOverlay = true;
                 drawerShown = true;
+                // v13: an overlay drawer floats above the app that was in front, but
+                // opening it over that app and then launching another one left the
+                // old task visible underneath the desktop (its system chrome bar
+                // stayed on top as a ghost after the new app closed). Put the
+                // windows away as Show desktop does; hideDrawer() restores them if
+                // nothing was opened, and launching keeps them on the taskbar.
+                if (!onPhone() && !drawerClearedDesktop) {
+                    sendBroadcast(new Intent(ACTION_SHOW_DESKTOP).setPackage(getPackageName())
+                            .putExtra(EXTRA_DESKTOP_WAY, DESKTOP_CLEAR_FOR_DRAWER));
+                    drawerClearedDesktop = true;
+                }
             } catch (Exception e) {
                 drawerOverlay = false;
             }
@@ -5298,7 +5309,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             // the Gallery window over it (Galaxy A13, 2026-11-24). So the windows on
             // screen are put away while it is open, as Show desktop puts them, and come
             // back when it closes with nothing opened from it (hideDrawer).
-            if (!onPhone() && overlaysBuried()) {
+            // v13: always put the visible app windows away while the drawer is
+            // open, also when overlays are not buried. Otherwise the desktop is
+            // raised over the app and the app's system chrome bar stays on top
+            // as a ghost once the drawer/new app closes (seen with Douyin max).
+            if (!onPhone() && !drawerClearedDesktop) {
                 sendBroadcast(new Intent(ACTION_SHOW_DESKTOP).setPackage(getPackageName())
                         .putExtra(EXTRA_DESKTOP_WAY, DESKTOP_CLEAR_FOR_DRAWER));
                 drawerClearedDesktop = true;

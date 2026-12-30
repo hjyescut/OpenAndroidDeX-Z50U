@@ -1329,7 +1329,10 @@ final class WindowChrome {
             if (w <= 0 || h <= 0) return;
             float r = Math.max(6f, h * 0.22f);
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0xE61A1F29);
+            // v12: opaque caption bar — a 90% alpha bar let bright app content
+            // (e.g. Hongguo player top row / video) bleed through and sit behind
+            // the window buttons, which read as overlapping ghost text.
+            paint.setColor(0xFF1A1F29);
             Path path = new Path();
             path.addRoundRect(0, 0, w, h,
                     new float[]{r, r, r, r, 0, 0, 0, 0}, Path.Direction.CW);

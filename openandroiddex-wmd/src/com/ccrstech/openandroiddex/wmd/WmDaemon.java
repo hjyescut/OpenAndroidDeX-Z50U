@@ -1069,6 +1069,23 @@ public final class WmDaemon {
                     return;
                 }
                 Wm.moveTaskToDisplay(app.id, 0);
+                // v12: moving an external freeform root task to the phone leaves its
+                // bounds at the external display's logical geometry (e.g. 2560x1371 on
+                // the 1116x2480 phone), so the app renders as a clipped landscape slab
+                // at the top of the screen. Reset the task to the full phone bounds.
+                try {
+                    PhoneScreen ps = PhoneScreen.now();
+                    sleep(350);
+                    Wm.TaskRec moved = Wm.taskById(0, app.id);
+                    Rect full = new Rect(0, 0, ps.width, ps.height);
+                    Object wct = Wm.newTransaction();
+                    Wm.setBounds(wct, moved.token, full);
+                    Wm.setAppBounds(wct, moved.token, full);
+                    Wm.transition(wct);
+                    log("pullapp: " + app.id + " -> display 0 bounds=" + full);
+                } catch (Throwable t) {
+                    log("pullapp resize: " + t);
+                }
                 AppTasks.focus(app.id);
                 out.println("OK " + app.pkg + " " + app.id);
                 return;
