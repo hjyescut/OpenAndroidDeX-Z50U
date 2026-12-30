@@ -586,6 +586,12 @@ final class WmClient {
         return r != null && r.startsWith("OK") ? r : null;
     }
 
+    /** v10: tell wmd which screen edge the desktop taskbar docks to. */
+    String taskbarDock(String edge) {
+        String r = requestLong("TASKBAR " + edge);
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
     /**
      * The task in front of {@code displayId}, as {@code {taskId, package}} — taskId -1 for
      * none — or null when the daemon did not answer. What the touchpad watches the phone's

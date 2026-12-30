@@ -369,6 +369,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private FrameLayout rootFrame;
     /** Desktop icon grid — the drop target for drags out of the drawer. */
     private DesktopGrid desktopGrid;
+    /** Desktop corner title; shifted below the taskbar when it docks at the top. */
+    private TextView deskTitleView;
     /** App being dragged out of the drawer; non-null only during that drag. */
     private AppEntry dragApp;
     /** Cell the drag is currently over, or null when it is off the grid. */
@@ -377,6 +379,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** Latest pointer position seen by the drawer window, in screen pixels. */
     private float drawerRawX, drawerRawY;
     private View taskbarView;
+    /** Desktop taskbar edge (DexPrefs.EDGE_*); the phone dock always stays at the bottom. */
+    private int taskbarEdge = DexPrefs.EDGE_BOTTOM;
+    /** True while the desktop taskbar is a side rail (left/right). */
+    private boolean taskbarVertical;
+    /** Taskbar drag-to-dock gesture state (raw screen coordinates). */
+    private float tbDragDownX, tbDragDownY;
+    private boolean tbDragMoved;
     private boolean taskbarOverlay = false;
     /** What added the taskbar's window, and so what moves and removes it. */
     private WindowManager taskbarWm;
@@ -795,6 +804,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         @Override
         public void run() {
             updatePerfGauge();
+            // wmd can be restarted independently (watchdog, adb, boot order). Re-push the
+            // saved dock edge while the external desktop is alive so a fresh daemon does
+            // not rewind a top/left/right taskbar to its built-in bottom default.
+            if (!onPhone()) applyCaptionBarPref();
             handler.postDelayed(this, 2_000);
         }
     };
@@ -1375,12 +1388,20 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         applyCaptionBarPref();
     }
 
-    /** v9: push the user's caption/title-bar height to wmd (also re-sent on resume/rebuild). */
+    /** v9/v10: push the user's caption/title-bar height and taskbar edge to wmd. */
     private void applyCaptionBarPref() {
         final int dp = DexPrefs.captionBarDp(this);
+        final boolean external = !onPhone();
+        final String edge = external
+                ? DexPrefs.taskbarEdgeName(DexPrefs.taskbarEdge(this)) : null;
         if (qsWm == null) qsWm = new WmClient();
         final WmClient client = qsWm;
-        client.post(() -> client.captionBar(dp));
+        client.post(() -> {
+            client.captionBar(dp);
+            // Only the external desktop owns the dock edge. The phone activity
+            // runs at boot too and must not overwrite the saved desktop dock.
+            if (edge != null) client.taskbarDock(edge);
+        });
     }
 
     @Override
@@ -1871,6 +1892,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // Survives a density rebuild: the CPU figure is a delta between two
         // readings, and a fresh sampler would have to throw the first one away.
         if (sysStats == null) sysStats = new SysStats(this);
+        taskbarEdge = onPhone() ? DexPrefs.EDGE_BOTTOM : DexPrefs.taskbarEdge(this);
+        taskbarVertical = !onPhone()
+                && (taskbarEdge == DexPrefs.EDGE_LEFT || taskbarEdge == DexPrefs.EDGE_RIGHT);
         // Frames are counted for a desktop display only: the phone's own screen is
         // not streamed anywhere, so it has no FPS to show.
         sysStats.setFpsDisplay(displayId() > 0 ? displayId() : -1);
@@ -1894,15 +1918,48 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     }
 
     private void addTaskbarToActivity() {
-        boolean dock = onPhone();
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                dock ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(dock ? DOCK_DP : TASKBAR_DP),
-                dock ? (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL) : Gravity.BOTTOM);
-        // targetSdk 35 runs the activity window edge to edge, so on the phone's
-        // own screen this would otherwise land under the gesture pill.
-        lp.bottomMargin = bottomSystemInset() + dockLift();
+        if (onPhone()) {
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(DOCK_DP),
+                    Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            // targetSdk 35 runs the activity window edge to edge, so on the phone's
+            // own screen this would otherwise land under the gesture pill.
+            lp.bottomMargin = bottomSystemInset() + dockLift();
+            rootFrame.addView(taskbarView, lp);
+            return;
+        }
+        // Desktop: pin to the physical edge with zero margin. The old code used
+        // bottomSystemInset() here too; on MyOS that inset can briefly be stale
+        // (or report a nav bar after display recreation), which lifted the bar
+        // off the bottom edge. A desktop taskbar belongs flush to its chosen edge.
+        FrameLayout.LayoutParams lp = desktopTaskbarParams();
         rootFrame.addView(taskbarView, lp);
+    }
+
+    /** In-activity desktop taskbar params for the current dock edge. */
+    private FrameLayout.LayoutParams desktopTaskbarParams() {
+        int bar = dp(TASKBAR_DP);
+        FrameLayout.LayoutParams lp;
+        switch (taskbarEdge) {
+            case DexPrefs.EDGE_TOP:
+                lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, bar,
+                        Gravity.TOP);
+                break;
+            case DexPrefs.EDGE_LEFT:
+                lp = new FrameLayout.LayoutParams(bar, ViewGroup.LayoutParams.MATCH_PARENT,
+                        Gravity.START);
+                break;
+            case DexPrefs.EDGE_RIGHT:
+                lp = new FrameLayout.LayoutParams(bar, ViewGroup.LayoutParams.MATCH_PARENT,
+                        Gravity.END);
+                break;
+            default:
+                lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, bar,
+                        Gravity.BOTTOM);
+                break;
+        }
+        lp.leftMargin = lp.topMargin = lp.rightMargin = lp.bottomMargin = 0;
+        return lp;
     }
 
     /** {@code Display.FLAG_TRUSTED}, hidden in the SDK; this value since Android 11. */
@@ -2065,19 +2122,30 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** The taskbar's window: the full-width strip on a desktop, the floating dock on the phone. */
     private WindowManager.LayoutParams taskbarParams(int type) {
         boolean dock = onPhone();
+        int bar = dp(TASKBAR_DP);
+        int w = ViewGroup.LayoutParams.MATCH_PARENT;
+        int h = bar;
+        int gravity = Gravity.BOTTOM;
+        if (dock) {
+            w = ViewGroup.LayoutParams.WRAP_CONTENT;
+            h = dp(DOCK_DP);
+            gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        } else if (taskbarVertical) {
+            w = bar;
+            h = ViewGroup.LayoutParams.MATCH_PARENT;
+            gravity = taskbarEdge == DexPrefs.EDGE_LEFT
+                    ? (Gravity.START | Gravity.TOP) : (Gravity.END | Gravity.TOP);
+        } else if (taskbarEdge == DexPrefs.EDGE_TOP) {
+            gravity = Gravity.TOP;
+        }
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                dock ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(dock ? DOCK_DP : TASKBAR_DP),
-                type,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                w, h, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
         // No y offset for the gesture pill here, unlike addTaskbarToActivity:
         // an overlay window is already laid out inside the safe area (see
-        // bottomSystemInset), and offsetting it again lifts the bar off the
-        // bottom edge by the height of the pill. The dock's own offset is a
-        // different thing — it is the touchpad underneath it, not an inset.
-        lp.gravity = dock ? (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL) : Gravity.BOTTOM;
-        lp.y = dockLift();
+        // bottomSystemInset). The dock's own offset is the touchpad above it.
+        lp.gravity = gravity;
+        lp.y = dock ? dockLift() : 0;
         return lp;
     }
 
@@ -2175,7 +2243,24 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      * safe area) do not.
      */
     private int bottomChrome() {
-        return onPhone() ? dockLift() + dp(DOCK_DP) : dp(TASKBAR_DP);
+        if (onPhone()) return dockLift() + dp(DOCK_DP);
+        // Desktop: only a bottom-docked taskbar eats bottom space. A top or
+        // side rail is accounted for by the dedicated dock insets below and by
+        // wmd's work rectangle.
+        return taskbarEdge == DexPrefs.EDGE_BOTTOM ? dp(TASKBAR_DP) : 0;
+    }
+
+    /** Horizontal/vertical space a desktop side/top taskbar takes, in px. */
+    private int dockInsetLeft() {
+        return !onPhone() && taskbarEdge == DexPrefs.EDGE_LEFT ? dp(TASKBAR_DP) : 0;
+    }
+
+    private int dockInsetRight() {
+        return !onPhone() && taskbarEdge == DexPrefs.EDGE_RIGHT ? dp(TASKBAR_DP) : 0;
+    }
+
+    private int dockInsetTop() {
+        return !onPhone() && taskbarEdge == DexPrefs.EDGE_TOP ? dp(TASKBAR_DP) : 0;
     }
 
     /**
@@ -2199,6 +2284,34 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** What the icon grid owes the chrome below it, in px. */
     private int deskBottomInset() {
         return bottomReserve() + dp(onPhone() ? 8 : 14);
+    }
+
+    /** Re-seat the desktop grid and corner title around the current taskbar edge. */
+    private void applyDesktopInsets() {
+        int topStripDp = DexPrefs.desktopTopDp(this);
+        int left = dp(compact ? 10 : 18) + dockInsetLeft();
+        int top = topSystemInset() + dockInsetTop()
+                + dp(compact ? Math.min(34, topStripDp) : topStripDp);
+        int right = dp(compact ? 10 : 18) + dockInsetRight();
+        if (desktopGrid != null) desktopGrid.setPadding(left, top, right, deskBottomInset());
+        if (deskTitleView != null) {
+            deskTitleView.setPadding(dp(compact ? 14 : 28) + dockInsetLeft(),
+                    topSystemInset() + dockInsetTop()
+                            + dp(compact ? 10 : Math.max(6, Math.round(topStripDp * 0.32f))),
+                    0, 0);
+        }
+    }
+
+    /** App-drawer panel padding for its host and the current taskbar edge. */
+    private void styleDrawerPanel(LinearLayout panel, int pad, boolean overlayHost) {
+        if (panel == null) return;
+        if (overlayHost) {
+            panel.setPadding(pad, drawerTopPad(), pad, dp(12));
+            return;
+        }
+        panel.setPadding(pad + dockInsetLeft(),
+                topSystemInset() + drawerTopPad() + dockInsetTop(),
+                pad + dockInsetRight(), bottomReserve() + dp(12));
     }
 
     /** Re-seat the dock and the icon grid after the touchpad came or went. */
@@ -2251,8 +2364,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
         int topStripDp = DexPrefs.desktopTopDp(this);
-        lp.topMargin = topSystemInset() + dp(Math.max(4, Math.round(topStripDp * 0.21f)));
-        lp.rightMargin = dp(12);
+        lp.topMargin = topSystemInset() + dockInsetTop()
+                + dp(Math.max(4, Math.round(topStripDp * 0.21f)));
+        lp.rightMargin = dp(12) + dockInsetRight();
         // Added last, so it draws over the icon grid rather than under it.
         rootFrame.addView(perfGaugeView, lp);
     }
@@ -2294,29 +2408,27 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
         // ── desktop layer: the icon grid fills the canvas, inset above the
         // taskbar strip and below the title / the grid's own "Remove" pill ──
+        taskbarEdge = onPhone() ? DexPrefs.EDGE_BOTTOM : DexPrefs.taskbarEdge(this);
+        taskbarVertical = !onPhone()
+                && (taskbarEdge == DexPrefs.EDGE_LEFT || taskbarEdge == DexPrefs.EDGE_RIGHT);
         desktopGrid = new DesktopGrid(this);
         // The insets are 0 on a desktop display, which has no system bars of
         // its own; on the phone's screen they are what keeps the first row of
         // icons out from under the status bar and the gesture pill.
-        int topStripDp = DexPrefs.desktopTopDp(this);
-        desktopGrid.setPadding(dp(compact ? 10 : 18),
-                topSystemInset() + dp(compact ? Math.min(34, topStripDp) : topStripDp),
-                dp(compact ? 10 : 18),
-                deskBottomInset());
         root.addView(desktopGrid, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // drawn over the grid but never clickable, so taps fall through to it
         TextView title = new TextView(this);
+        deskTitleView = title;
         title.setText(getString(R.string.app_name));
         // over the wallpaper, not over a panel — ink follows the backdrop
         title.setTextColor(deskLightInk() ? 0x88e7ecf3 : 0x99101828);
         title.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(13));
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        title.setPadding(dp(compact ? 14 : 28),
-                topSystemInset() + dp(compact ? 10 : Math.max(6, Math.round(topStripDp * 0.32f))), 0, 0);
         root.addView(title, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        applyDesktopInsets();
 
         // The drawer is built here but attached on demand — as its own
         // always-on-top overlay window when permitted (see showDrawer), so it
@@ -2503,8 +2615,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         int pad = dp(compact ? 14 : 48);
         // The in-activity flavour; showDrawer sets it again for whichever host
         // the drawer actually gets.
-        panel.setPadding(pad, topSystemInset() + drawerTopPad(), pad,
-                bottomReserve() + dp(12));
+        styleDrawerPanel(panel, pad, false);
         panel.setClickable(true);
 
         panel.addView(buildPinnedRow(), new LinearLayout.LayoutParams(
@@ -4154,9 +4265,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      */
     private View buildTaskbar() {
         if (onPhone()) return buildPhoneDock();
+        if (taskbarVertical) return buildVerticalTaskbar();
         View nav = theme.win11 ? buildWin11NavCluster() : buildNavCluster();
         View apps = theme.win11 ? buildWin11Cluster() : buildAppsCluster();
         View tray = buildTrayCluster();
+        View grip = buildTaskbarGrip(false);
 
         ViewGroup bar;
         if (compact) {
@@ -4164,6 +4277,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setBaselineAligned(false);
+            row.addView(grip, new LinearLayout.LayoutParams(dp(16),
+                    ViewGroup.LayoutParams.MATCH_PARENT));
             row.addView(nav, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
@@ -4176,9 +4291,14 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             bar = row;
         } else {
             FrameLayout frame = new FrameLayout(this);
-            frame.addView(nav, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            frame.addView(grip, new FrameLayout.LayoutParams(dp(14),
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                     Gravity.START | Gravity.CENTER_VERTICAL));
+            FrameLayout.LayoutParams navLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.START | Gravity.CENTER_VERTICAL);
+            navLp.leftMargin = dp(14);
+            frame.addView(nav, navLp);
             frame.addView(apps, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
                     Gravity.CENTER));
@@ -4194,9 +4314,283 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // elevation in the shell belongs to something transient (a menu, a
         // dragged icon). Reduce quality drops it and leaves the rest alone.
         bar.setElevation(theme.perf ? 0f : dp(8));
+        attachTaskbarDrag(bar);
 
         updateClock();
         return bar;
+    }
+
+    // ── Movable taskbar (v10): gripping / dragging to any screen edge ────────
+
+    /** Small grip at the leading edge of the desktop taskbar. */
+    private View buildTaskbarGrip(boolean vertical) {
+        TextView grip = new TextView(this);
+        grip.setText(vertical ? "⋯" : "⋮");
+        grip.setTextColor(theme.textFaint);
+        grip.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        grip.setGravity(Gravity.CENTER);
+        grip.setPadding(0, 0, 0, 0);
+        grip.setContentDescription("拖动任务栏到屏幕其他边缘");
+        grip.setBackground(tapBackground(0x00000000, theme.hover, 8));
+        attachTaskbarDrag(grip);
+        return grip;
+    }
+
+    /** Drag a grip or empty taskbar area; release near the closest edge to dock there. */
+    private void attachTaskbarDrag(View handle) {
+        handle.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    tbDragDownX = ev.getRawX();
+                    tbDragDownY = ev.getRawY();
+                    tbDragMoved = false;
+                    return true;
+                case android.view.MotionEvent.ACTION_MOVE:
+                    if (!tbDragMoved && Math.hypot(ev.getRawX() - tbDragDownX,
+                            ev.getRawY() - tbDragDownY) > dp(18)) {
+                        tbDragMoved = true;
+                        if (taskbarView != null) taskbarView.setAlpha(0.82f);
+                    }
+                    return true;
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    if (taskbarView != null) taskbarView.setAlpha(1f);
+                    if (ev.getActionMasked() == android.view.MotionEvent.ACTION_UP
+                            && tbDragMoved) {
+                        dockTaskbarAt(nearestTaskbarEdge(ev.getRawX(), ev.getRawY()));
+                    }
+                    tbDragMoved = false;
+                    return true;
+                default:
+                    return false;
+            }
+        });
+    }
+
+    /** Screen edge nearest to the pointer release, from the desktop root's bounds. */
+    private int nearestTaskbarEdge(float rawX, float rawY) {
+        if (rootFrame == null) return taskbarEdge;
+        int[] loc = new int[2];
+        rootFrame.getLocationOnScreen(loc);
+        float x = rawX - loc[0];
+        float y = rawY - loc[1];
+        int w = Math.max(1, rootFrame.getWidth());
+        int h = Math.max(1, rootFrame.getHeight());
+        float dLeft = Math.abs(x);
+        float dRight = Math.abs(w - x);
+        float dTop = Math.abs(y);
+        float dBottom = Math.abs(h - y);
+        float min = Math.min(Math.min(dLeft, dRight), Math.min(dTop, dBottom));
+        if (min == dLeft) return DexPrefs.EDGE_LEFT;
+        if (min == dRight) return DexPrefs.EDGE_RIGHT;
+        if (min == dTop) return DexPrefs.EDGE_TOP;
+        return DexPrefs.EDGE_BOTTOM;
+    }
+
+    private void dockTaskbarAt(int edge) {
+        if (edge == taskbarEdge) return;
+        String name = DexPrefs.taskbarEdgeName(edge);
+        DexPrefs.put(this, DexPrefs.KEY_TASKBAR_EDGE, name);
+        String label;
+        switch (edge) {
+            case DexPrefs.EDGE_TOP: label = "顶部"; break;
+            case DexPrefs.EDGE_LEFT: label = "左侧"; break;
+            case DexPrefs.EDGE_RIGHT: label = "右侧"; break;
+            default: label = "底部"; break;
+        }
+        Toast.makeText(this, "任务栏已停靠到" + label, Toast.LENGTH_SHORT).show();
+    }
+
+    /**
+     * Left/right docked desktop taskbar: same controls as the horizontal bar,
+     * stacked in a 52dp rail. The open-apps strip keeps the elastic height and
+     * scrolls vertically so a long app list never pushes the tray off-screen.
+     */
+    private View buildVerticalTaskbar() {
+        int square = dp(36);
+        int gap = dp(4);
+        LinearLayout rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
+        rail.setGravity(Gravity.CENTER_HORIZONTAL);
+        rail.setPadding(0, 0, 0, 0);
+
+        rail.addView(buildTaskbarGrip(true), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(18)));
+
+        // Navigation (top)
+        LinearLayout nav = new LinearLayout(this);
+        nav.setOrientation(LinearLayout.VERTICAL);
+        nav.setGravity(Gravity.CENTER_HORIZONTAL);
+        nav.setPadding(0, dp(2), 0, dp(2));
+        if (theme.win11) {
+            nav.addView(win11BarButton(barGlyph("◁"), getString(R.string.lx_back),
+                    v -> taskbarBack()));
+        } else {
+            LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(dp(38), dp(36));
+            navLp.setMargins(0, dp(1), 0, dp(1));
+            nav.addView(navButton("◁", getString(R.string.lx_back), v -> taskbarBack()),
+                    new LinearLayout.LayoutParams(navLp));
+            nav.addView(navButton("○", getString(R.string.lx_home), v -> goHome()),
+                    new LinearLayout.LayoutParams(navLp));
+            nav.addView(navButton("▢", getString(R.string.lx_recent_apps),
+                    v -> recentApps()), new LinearLayout.LayoutParams(navLp));
+        }
+        rail.addView(nav, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        addVerticalDivider(rail);
+
+        // Apps launcher + vertical open-apps strip (elastic middle)
+        LinearLayout appsCol = new LinearLayout(this);
+        appsCol.setOrientation(LinearLayout.VERTICAL);
+        appsCol.setGravity(Gravity.CENTER_HORIZONTAL);
+        View appsButton;
+        if (theme.win11) {
+            ImageView start = new ImageView(this);
+            start.setImageDrawable(Win11.logo(theme.accent));
+            appsButton = win11BarButton(start,
+                    getString(R.string.w11_start), v -> toggleDrawer());
+        } else {
+            TextView apps = new TextView(this);
+            apps.setText("⊞");
+            apps.setContentDescription(getString(R.string.lx_apps));
+            apps.setTextColor(theme.text);
+            apps.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(15));
+            apps.setGravity(Gravity.CENTER);
+            apps.setBackground(tapBackground(theme.field, theme.hover, 10));
+            apps.setOnClickListener(v -> toggleDrawer());
+            appsButton = apps;
+        }
+        LinearLayout.LayoutParams appsBtnLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        appsBtnLp.topMargin = dp(3);
+        appsCol.addView(appsButton, appsBtnLp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        openAppsRow = new LinearLayout(this);
+        openAppsRow.setOrientation(LinearLayout.VERTICAL);
+        openAppsRow.setGravity(Gravity.CENTER_HORIZONTAL);
+        openAppsRow.setPadding(0, dp(2), 0, dp(2));
+        scroll.addView(openAppsRow, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        scrollLp.topMargin = dp(3);
+        appsCol.addView(scroll, scrollLp);
+        rail.addView(appsCol, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        addVerticalDivider(rail);
+
+        // Tray (bottom): clock, battery, sound, settings, fullscreen, exit, bell
+        LinearLayout tray = new LinearLayout(this);
+        tray.setOrientation(LinearLayout.VERTICAL);
+        tray.setGravity(Gravity.CENTER_HORIZONTAL);
+        tray.setPadding(0, dp(2), 0, dp(6));
+
+        LinearLayout clockWrap = new LinearLayout(this);
+        clockWrap.setOrientation(LinearLayout.VERTICAL);
+        clockWrap.setGravity(Gravity.CENTER);
+        clockWrap.setPadding(dp(2), dp(3), dp(2), dp(3));
+        clockWrap.setBackground(tapBackground(0x00000000, theme.hover, 10));
+        clockView = new TextView(this);
+        clockView.setTextColor(theme.text);
+        clockView.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        clockView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        clockView.setGravity(Gravity.CENTER);
+        clockWrap.addView(clockView);
+        dateView = new TextView(this); // built but not shown on the narrow rail
+        dateView.setTextColor(theme.textFaint);
+        dateView.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+        dateView.setGravity(Gravity.CENTER);
+        clockWrap.setOnClickListener(v -> toggleCalendarPopup());
+        LinearLayout.LayoutParams clockLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clockLp.bottomMargin = gap;
+        tray.addView(clockWrap, clockLp);
+
+        batteryPill = new TextView(this);
+        batteryPill.setTextColor(theme.text);
+        batteryPill.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        batteryPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        batteryPill.setGravity(Gravity.CENTER);
+        batteryPill.setPadding(dp(5), dp(4), dp(5), dp(4));
+        batteryPill.setBackground(tapBackground(theme.field, theme.hover, 10));
+        batteryPill.setContentDescription(getString(R.string.lx_battery_info));
+        batteryPill.setOnClickListener(v -> toggleBatteryPopup());
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.bottomMargin = gap;
+        tray.addView(batteryPill, pillLp);
+        updateBatteryPill();
+
+        TextView sound = new TextView(this);
+        sound.setText("🔊");
+        sound.setTextColor(theme.textDim);
+        sound.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(14));
+        sound.setGravity(Gravity.CENTER);
+        sound.setBackground(tapBackground(0x00000000, theme.hover, 10));
+        sound.setContentDescription("声音输出与音量");
+        sound.setOnClickListener(v -> toggleAudioPopup());
+        LinearLayout.LayoutParams soundLp = new LinearLayout.LayoutParams(square, square);
+        soundLp.bottomMargin = gap;
+        tray.addView(sound, soundLp);
+
+        ImageView gear = new ImageView(this);
+        gear.setImageResource(android.R.drawable.ic_menu_preferences);
+        gear.setColorFilter(theme.textDim);
+        int gearPad = dp(8);
+        gear.setPadding(gearPad, gearPad, gearPad, gearPad);
+        gear.setBackground(tapBackground(0x00000000, theme.hover, 10));
+        gear.setContentDescription(getString(R.string.lx_quick_settings));
+        gear.setOnClickListener(v -> toggleQuickSettingsPopup());
+        LinearLayout.LayoutParams gearLp = new LinearLayout.LayoutParams(square, square);
+        gearLp.bottomMargin = gap;
+        tray.addView(gear, gearLp);
+
+        fsButton = navButton("⛶", getString(R.string.lx_fullscreen), v -> {
+            RequestProvider.enqueue("fullscreen", "toggle");
+            setPcFullscreen(!pcFullscreen);
+        });
+        LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(square, square);
+        fsLp.bottomMargin = gap;
+        tray.addView(fsButton, fsLp);
+        setPcFullscreen(pcFullscreen);
+
+        ImageView exit = new ImageView(this);
+        exit.setImageResource(android.R.drawable.ic_lock_power_off);
+        exit.setColorFilter(theme.danger);
+        int exitPad = dp(8);
+        exit.setPadding(exitPad, exitPad, exitPad, exitPad);
+        exit.setBackground(tapBackground(0x00000000, theme.hover, 10));
+        exit.setContentDescription(getString(R.string.lx_exit_dex));
+        exit.setOnClickListener(v -> toggleExitPopup());
+        LinearLayout.LayoutParams exitLp = new LinearLayout.LayoutParams(square, square);
+        exitLp.bottomMargin = gap;
+        tray.addView(exit, exitLp);
+
+        bellButton = null;
+        bellBadge = null;
+        if (DexNotifications.enabled(this)) {
+            LinearLayout.LayoutParams bellLp = new LinearLayout.LayoutParams(square, square);
+            tray.addView(buildBell(square), bellLp);
+        }
+        rail.addView(tray, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        rail.setBackground(theme.surface(theme.bar(), 0f));
+        rail.setElevation(theme.perf ? 0f : dp(8));
+        attachTaskbarDrag(rail);
+        updateClock();
+        return rail;
+    }
+
+    private void addVerticalDivider(LinearLayout parent) {
+        View divider = new View(this);
+        divider.setBackgroundColor(theme.divider);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(28), dp(1));
+        lp.setMargins(0, dp(4), 0, dp(4));
+        parent.addView(divider, lp);
     }
 
     /**
@@ -4886,7 +5280,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 // already stops short of the taskbar, so the menu owes it
                 // nothing but the gap Windows leaves under the panel.
                 if (theme.win11) startPanelBottomMargin(dp(8));
-                else drawerPanel.setPadding(pad, drawerTopPad(), pad, dp(12));
+                else styleDrawerPanel(drawerPanel, pad, true);
                 drawer.setVisibility(View.VISIBLE);
                 getWindowManager().addView(drawer, lp);
                 drawerOverlay = true;
@@ -4915,8 +5309,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             if (theme.win11) {
                 startPanelBottomMargin(bottomReserve() + dp(8));
             } else {
-                drawerPanel.setPadding(pad, topSystemInset() + drawerTopPad(), pad,
-                        bottomReserve() + dp(12));
+                styleDrawerPanel(drawerPanel, pad, false);
             }
             if (drawer.getParent() == null) {
                 rootFrame.addView(drawer, new FrameLayout.LayoutParams(
@@ -5057,9 +5450,38 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // The phone dock is a centred pill, not a full-width bar: an END-
         // anchored flyout would hang off a corner the dock does not reach.
         boolean dock = onPhone();
-        popup.showAtLocation(taskbarView,
-                Gravity.BOTTOM | (dock ? Gravity.CENTER_HORIZONTAL : horizontalGravity),
-                dock ? 0 : dp(8), bottomChrome() + dp(8));
+        int gravity;
+        int x, y;
+        int gap = dp(8);
+        if (dock) {
+            gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            x = 0;
+            y = bottomChrome() + gap;
+        } else {
+            switch (taskbarEdge) {
+                case DexPrefs.EDGE_TOP:
+                    gravity = Gravity.TOP | horizontalGravity;
+                    x = gap;
+                    y = dp(TASKBAR_DP) + gap;
+                    break;
+                case DexPrefs.EDGE_LEFT:
+                    gravity = Gravity.START | Gravity.BOTTOM;
+                    x = dp(TASKBAR_DP) + gap;
+                    y = gap;
+                    break;
+                case DexPrefs.EDGE_RIGHT:
+                    gravity = Gravity.END | Gravity.BOTTOM;
+                    x = dp(TASKBAR_DP) + gap;
+                    y = gap;
+                    break;
+                default:
+                    gravity = Gravity.BOTTOM | horizontalGravity;
+                    x = gap;
+                    y = dp(TASKBAR_DP) + gap;
+                    break;
+            }
+        }
+        popup.showAtLocation(taskbarView, gravity, x, y);
         Glass.apply(this, popup, uiDensity);
     }
 
@@ -5246,7 +5668,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         }
         // Narrow tray: the battery glyph is the first thing to go. The number
         // is what the pill is for, and charging still shows as ⚡.
-        batteryPill.setText(compact
+        batteryPill.setText((compact || taskbarVertical)
                 ? (isCharging() ? "⚡" : "") + batteryPercent() + "%"
                 : (isCharging() ? "⚡ " : "🔋 ") + batteryPercent() + "%");
     }

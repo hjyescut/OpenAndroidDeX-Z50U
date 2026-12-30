@@ -142,6 +142,34 @@ final class DexPrefs {
     static final String KEY_CAPTION_BAR_DP = "caption_bar_dp";
     static final int DEF_CAPTION_BAR_DP = 44;
 
+    // ── Z50U v10: movable desktop taskbar ──
+    /** "bottom" | "top" | "left" | "right" — screen edge the desktop taskbar docks to. */
+    static final String KEY_TASKBAR_EDGE = "taskbar_edge";
+    static final int EDGE_BOTTOM = 0;
+    static final int EDGE_TOP = 1;
+    static final int EDGE_LEFT = 2;
+    static final int EDGE_RIGHT = 3;
+
+    static int taskbarEdge(Context ctx) {
+        return parseTaskbarEdge(getString(ctx, KEY_TASKBAR_EDGE, "bottom"));
+    }
+
+    static int parseTaskbarEdge(String edge) {
+        if ("top".equals(edge)) return EDGE_TOP;
+        if ("left".equals(edge)) return EDGE_LEFT;
+        if ("right".equals(edge)) return EDGE_RIGHT;
+        return EDGE_BOTTOM;
+    }
+
+    static String taskbarEdgeName(int edge) {
+        switch (edge) {
+            case EDGE_TOP: return "top";
+            case EDGE_LEFT: return "left";
+            case EDGE_RIGHT: return "right";
+            default: return "bottom";
+        }
+    }
+
     // ── Windows & apps ──
     /** "cascade" | "center" | "maximized" */
     static final String KEY_LAUNCH_MODE = "window_launch_mode";

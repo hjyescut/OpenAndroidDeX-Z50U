@@ -1079,6 +1079,17 @@ public final class WmDaemon {
                 return;
             }
 
+            case "TASKBAR": {
+                // TASKBAR bottom|top|left|right — desktop taskbar dock edge (v10).
+                if (a.length < 2) {
+                    out.println("ERR usage: TASKBAR bottom|top|left|right");
+                    return;
+                }
+                WindowChrome.setTaskbarEdge(a[1]);
+                out.println("OK " + a[1]);
+                return;
+            }
+
             case "CASTMODE": {
                 // CASTMODE TV | MIRROR
                 if (a.length < 2) {

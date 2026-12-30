@@ -77,6 +77,12 @@ final class WindowChrome {
     /** v9: live caption-bar height, adjustable from the launcher's Settings (28..64 dp). */
     private static volatile float captionDp = CAPTION_DP;
     private static final int TASKBAR_DP = 52;      // LauncherActivity.TASKBAR_DP
+    // v10: where the launcher docked its desktop taskbar
+    private static final int EDGE_BOTTOM = 0;
+    private static final int EDGE_TOP = 1;
+    private static final int EDGE_LEFT = 2;
+    private static final int EDGE_RIGHT = 3;
+    private static volatile int taskbarEdge = EDGE_BOTTOM;
     private static final int EDGE_DP = 20;         // touch strip straddling a window edge
     private static final int TOP_EDGE_DP = 9;      // top-edge resize zone inside the title bar
     private static final int CORNER_DP = 24;
@@ -106,7 +112,7 @@ final class WindowChrome {
     private static int mirrorTaskId = -1;
     private static int mirrorTaskW, mirrorTaskH;
     private static int barPx, edgePx, topEdgePx, cornerPx;
-    private static int workRight, workBottom;
+    private static int workLeft, workTop, workRight, workBottom;
     private static float density;
     private static Display display;
     private static DisplayManager displayManager;
@@ -161,6 +167,96 @@ final class WindowChrome {
         return initError;
     }
 
+    /** v10: socket thread — launcher reports which screen edge holds its taskbar. */
+    static void setTaskbarEdge(String edge) {
+        final int v;
+        if ("top".equals(edge)) v = EDGE_TOP;
+        else if ("left".equals(edge)) v = EDGE_LEFT;
+        else if ("right".equals(edge)) v = EDGE_RIGHT;
+        else v = EDGE_BOTTOM;
+        if (main == null) return;
+        main.post(() -> setTaskbarEdgeLocked(v));
+    }
+
+    /** Bottom navigation-bar inset of the active display (0 on a TV/monitor without one). */
+    private static int navBottomInsetLocked() {
+        try {
+            WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
+            WindowInsets insets = metrics.getWindowInsets();
+            return insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /**
+     * Recompute the usable work rectangle after a resize/density/caption/edge change.
+     * A bottom or top taskbar shrinks height; a left/right rail shrinks width. Fullscreen
+     * windows deliberately ignore this rectangle and cover the whole physical display.
+     */
+    private static void computeWorkLocked(int navBottom) {
+        int taskbarPx = Math.round(TASKBAR_DP * density);
+        int usableH = Math.max(barPx * 2, realHeight - navBottom);
+        workLeft = 0;
+        workTop = 0;
+        workRight = realWidth;
+        workBottom = usableH;
+        switch (taskbarEdge) {
+            case EDGE_TOP:
+                workTop = Math.min(taskbarPx, Math.max(0, usableH - barPx * 2));
+                workBottom = usableH;
+                break;
+            case EDGE_LEFT:
+                workLeft = Math.min(taskbarPx, Math.max(0, realWidth - 200));
+                workRight = realWidth;
+                break;
+            case EDGE_RIGHT:
+                workLeft = 0;
+                workRight = Math.max(200, realWidth - taskbarPx);
+                break;
+            default:
+                workBottom = Math.max(barPx * 2, usableH - taskbarPx);
+                break;
+        }
+    }
+
+    private static Rect maxRect() {
+        return new Rect(workLeft, workTop, workRight, workBottom);
+    }
+
+    /** Dock edge changed from Settings or a taskbar drag: move maximized windows immediately. */
+    private static void setTaskbarEdgeLocked(int v) {
+        if (v == taskbarEdge) return;
+        taskbarEdge = v;
+        if (!enabled || display == null || windowManager == null) return;
+        DisplayMetrics dm = new DisplayMetrics();
+        display.getRealMetrics(dm);
+        density = dm.density > 0 ? dm.density : 1f;
+        computeWorkLocked(navBottomInsetLocked());
+        long now = SystemClock.uptimeMillis();
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (e.fullscreen) {
+                layoutOverlays(e);
+                continue;
+            }
+            Rect want = new Rect(e.bounds);
+            boolean changed = fitIntoWorkArea(e, want);
+            if (e.maximized) {
+                want = maxRect();
+                changed = true;
+            }
+            if (changed && !want.equals(e.bounds)) {
+                e.ignorePollUntil = now + IGNORE_MS;
+                applyAnimated(e, want);
+            }
+            applyStrip(e, want, false);
+            layoutOverlays(e);
+        }
+        log("taskbar edge=" + taskbarEdge + " work=" + workLeft + "," + workTop
+                + "-" + workRight + "," + workBottom);
+    }
+
     /** Socket thread: enable chrome on the desktop display. */
     static boolean enable(int display) {
         if (main == null || shellContext == null) return false;
@@ -197,17 +293,7 @@ final class WindowChrome {
         display.getRealMetrics(dm);
         density = dm.density > 0 ? dm.density : 1f;
         barPx = Math.max(28, Math.round(captionDp * density));
-        int navBottom = 0;
-        try {
-            WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
-            WindowInsets insets = metrics.getWindowInsets();
-            navBottom = insets.getInsetsIgnoringVisibility(
-                    WindowInsets.Type.navigationBars()).bottom;
-        } catch (Throwable ignored) {
-        }
-        int taskbarPx = Math.round(TASKBAR_DP * density);
-        workRight = realWidth;
-        workBottom = Math.max(barPx * 2, realHeight - navBottom - taskbarPx);
+        computeWorkLocked(navBottomInsetLocked());
         long now = SystemClock.uptimeMillis();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
@@ -218,7 +304,7 @@ final class WindowChrome {
             Rect want = new Rect(e.bounds);
             boolean changed = fitIntoWorkArea(e, want);
             if (e.maximized) {
-                want.set(0, 0, workRight, workBottom);
+                want = maxRect();
                 changed = true;
             }
             if (changed && !want.equals(e.bounds)) {
@@ -228,7 +314,8 @@ final class WindowChrome {
             applyStrip(e, want, false);
             layoutOverlays(e);
         }
-        log("caption dp=" + v + " barPx=" + barPx + " workBottom=" + workBottom);
+        log("caption dp=" + v + " barPx=" + barPx + " work=" + workLeft + "," + workTop
+                + "-" + workRight + "," + workBottom);
     }
 
     /**
@@ -323,19 +410,7 @@ final class WindowChrome {
         edgePx = Math.max(10, Math.round(EDGE_DP * density));
         topEdgePx = Math.max(8, Math.round(TOP_EDGE_DP * density));
         cornerPx = Math.max(edgePx, Math.round(CORNER_DP * density));
-
-        int navBottom = 0;
-        try {
-            WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
-            WindowInsets insets = metrics.getWindowInsets();
-            navBottom = insets.getInsetsIgnoringVisibility(
-                    WindowInsets.Type.navigationBars()).bottom;
-        } catch (Throwable t) {
-            // Older/odd displays: fall back to 0; the taskbar reserve still keeps the bar visible.
-        }
-        int taskbarPx = Math.round(TASKBAR_DP * density);
-        workRight = realWidth;
-        workBottom = Math.max(barPx * 2, realHeight - navBottom - taskbarPx);
+        computeWorkLocked(navBottomInsetLocked());
 
         // Only the external/built-in displays wear the system keyguard. An overlay/virtual
         // display (used by tests and scrcpy) does not, so do not suppress chrome there
@@ -361,7 +436,8 @@ final class WindowChrome {
             pendingEvents.clear();
         }
         log("enabled display=" + wanted + " size=" + realWidth + "x" + realHeight
-                + " density=" + density + " bar=" + barPx + " workBottom=" + workBottom
+                + " density=" + density + " bar=" + barPx + " taskbarEdge=" + taskbarEdge
+                + " work=" + workLeft + "," + workTop + "-" + workRight + "," + workBottom
                 + " keyguardGuard=" + guardKeyguard + " type=" + type);
         main.removeCallbacks(POLL);
         main.post(POLL);
@@ -436,12 +512,14 @@ final class WindowChrome {
         float dens = dm.density > 0 ? dm.density : 1f;
         if (w <= 0 || h <= 0) return;
         if (w == realWidth && h == realHeight && Math.abs(dens - density) < 0.001f) return;
+        int oldWorkLeft = workLeft, oldWorkTop = workTop;
         int oldWorkRight = workRight, oldWorkBottom = workBottom;
         HashSet<Integer> wasFull = new HashSet<>();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
             if (e.fullscreen) continue;
-            if (e.maximized || (e.bounds.left <= 2 && e.bounds.top <= 2
+            if (e.maximized || (e.bounds.left <= oldWorkLeft + 2
+                    && e.bounds.top <= oldWorkTop + 2
                     && e.bounds.right >= oldWorkRight - 2
                     && e.bounds.bottom >= oldWorkBottom - 2)) {
                 wasFull.add(e.taskId);
@@ -454,19 +532,10 @@ final class WindowChrome {
         edgePx = Math.max(10, Math.round(EDGE_DP * density));
         topEdgePx = Math.max(8, Math.round(TOP_EDGE_DP * density));
         cornerPx = Math.max(edgePx, Math.round(CORNER_DP * density));
-        int navBottom = 0;
-        try {
-            WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
-            WindowInsets insets = metrics.getWindowInsets();
-            navBottom = insets.getInsetsIgnoringVisibility(
-                    WindowInsets.Type.navigationBars()).bottom;
-        } catch (Throwable ignored) {
-        }
-        int taskbarPx = Math.round(TASKBAR_DP * density);
-        workRight = realWidth;
-        workBottom = Math.max(barPx * 2, realHeight - navBottom - taskbarPx);
+        computeWorkLocked(navBottomInsetLocked());
         log("resized display=" + displayId + " size=" + realWidth + "x" + realHeight
-                + " density=" + density + " bar=" + barPx + " workBottom=" + workBottom);
+                + " density=" + density + " bar=" + barPx + " work=" + workLeft + "," + workTop
+                + "-" + workRight + "," + workBottom);
         long now = SystemClock.uptimeMillis();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
@@ -478,7 +547,7 @@ final class WindowChrome {
             Rect want = new Rect(e.bounds);
             boolean changed = fitIntoWorkArea(e, want);
             if (e.maximized) {
-                want.set(0, 0, workRight, workBottom);
+                want = maxRect();
                 changed = true;
             }
             if (changed && !want.equals(e.bounds)) {
@@ -626,7 +695,7 @@ final class WindowChrome {
             boolean wantMax = e.maximized || (reflowFit && isVideoPkg(e.pkg));
             if (!wantMax) continue;
             e.maximized = true;
-            Rect want = new Rect(0, 0, workRight, workBottom);
+            Rect want = maxRect();
             if (!want.equals(e.bounds)) {
                 e.ignorePollUntil = now + IGNORE_MS;
                 applyAnimated(e, want);
@@ -710,8 +779,10 @@ final class WindowChrome {
                 : Math.round((t.defaultMinDp > 0 ? t.defaultMinDp : 200) * density);
         e.minH = t.minHeight > 0 ? t.minHeight
                 : Math.round((t.defaultMinDp > 0 ? t.defaultMinDp : 140) * density);
-        e.minW = Math.min(e.minW, Math.max(64, workRight));
-        e.minH = Math.min(e.minH, Math.max(barPx + 64, workBottom));
+        int workW = Math.max(1, workRight - workLeft);
+        int workH = Math.max(1, workBottom - workTop);
+        e.minW = Math.min(e.minW, Math.max(64, workW));
+        e.minH = Math.min(e.minH, Math.max(barPx + 64, workH));
 
         // A window already covering the whole display with no caption strip is one
         // of our fullscreen windows surviving a daemon restart: restore the exit pill
@@ -733,7 +804,7 @@ final class WindowChrome {
         boolean changed = fitIntoWorkArea(e, e.bounds);
         // A window restored at the full work area after a daemon restart is still a
         // maximised window: keep its restore button / drag-to-restore working.
-        if (e.bounds.left == 0 && e.bounds.top == 0
+        if (e.bounds.left == workLeft && e.bounds.top == workTop
                 && e.bounds.right == workRight && e.bounds.bottom == workBottom) {
             e.maximized = true;
             e.maxRestore = defaultRestore(e);
@@ -751,19 +822,33 @@ final class WindowChrome {
         return e;
     }
 
-    /** Clamp an existing/new window inside the work area, keeping at least min size. */
+    /** Clamp an existing/new window inside the work rectangle, keeping at least min size. */
     private static boolean fitIntoWorkArea(Entry e, Rect r) {
         Rect original = new Rect(r);
-        if (r.right - r.left > workRight) r.right = r.left + workRight;
-        if (r.bottom - r.top > workBottom) r.bottom = r.top + workBottom;
-        if (r.left < 0) r.offsetTo(0, r.top);
-        if (r.top < 0) r.offsetTo(r.left, 0);
+        int ww = Math.max(1, workRight - workLeft);
+        int wh = Math.max(1, workBottom - workTop);
+        int minW = Math.min(e.minW, ww);
+        int minH = Math.min(e.minH, wh);
+        if (r.width() > ww) r.right = r.left + ww;
+        if (r.height() > wh) r.bottom = r.top + wh;
+        if (r.left < workLeft) r.offsetTo(workLeft, r.top);
+        if (r.top < workTop) r.offsetTo(r.left, workTop);
         if (r.right > workRight) r.offsetTo(workRight - r.width(), r.top);
         if (r.bottom > workBottom) r.offsetTo(r.left, workBottom - r.height());
-        if (r.width() < e.minW) r.right = Math.min(workRight, r.left + e.minW);
-        if (r.height() < e.minH) r.bottom = Math.min(workBottom, r.top + e.minH);
-        if (r.left < 0) r.offsetTo(0, r.top);
-        if (r.top < 0) r.offsetTo(r.left, 0);
+        if (r.width() < minW) {
+            r.right = r.left + minW;
+            if (r.right > workRight) {
+                r.right = workRight;
+                r.left = Math.max(workLeft, workRight - minW);
+            }
+        }
+        if (r.height() < minH) {
+            r.bottom = r.top + minH;
+            if (r.bottom > workBottom) {
+                r.bottom = workBottom;
+                r.top = Math.max(workTop, workBottom - minH);
+            }
+        }
         return !r.equals(original);
     }
 
@@ -852,7 +937,7 @@ final class WindowChrome {
             applyAnimated(e, target);
         } else {
             e.maxRestore = new Rect(e.bounds);
-            Rect target = new Rect(0, 0, workRight, workBottom);
+            Rect target = maxRect();
             e.maximized = true;
             applyAnimated(e, target);
         }
@@ -915,10 +1000,12 @@ final class WindowChrome {
     }
 
     private static Rect defaultRestore(Entry e) {
-        int w = Math.min(workRight * 3 / 4, Math.max(e.minW, e.bounds.width()));
-        int h = Math.min(workBottom * 3 / 4, Math.max(e.minH, e.bounds.height()));
-        int left = Math.max(0, (workRight - w) / 2);
-        int top = Math.max(0, (workBottom - h) / 2);
+        int ww = Math.max(1, workRight - workLeft);
+        int wh = Math.max(1, workBottom - workTop);
+        int w = Math.min(ww * 3 / 4, Math.max(e.minW, e.bounds.width()));
+        int h = Math.min(wh * 3 / 4, Math.max(e.minH, e.bounds.height()));
+        int left = workLeft + Math.max(0, (ww - w) / 2);
+        int top = workTop + Math.max(0, (wh - h) / 2);
         return new Rect(left, top, left + w, top + h);
     }
 
@@ -1464,9 +1551,9 @@ final class WindowChrome {
         boolean right = mode == M_RIGHT || mode == M_TOP_RIGHT || mode == M_BOTTOM_RIGHT;
         boolean top = mode == M_TOP || mode == M_TOP_LEFT || mode == M_TOP_RIGHT;
         boolean bottom = mode == M_BOTTOM || mode == M_BOTTOM_LEFT || mode == M_BOTTOM_RIGHT;
-        if (left) r.left = Math.min(Math.max(r.left, 0), r.right - e.minW);
+        if (left) r.left = Math.min(Math.max(r.left, workLeft), r.right - e.minW);
         if (right) r.right = Math.max(Math.min(r.right, workRight), r.left + e.minW);
-        if (top) r.top = Math.min(Math.max(r.top, 0), r.bottom - e.minH);
+        if (top) r.top = Math.min(Math.max(r.top, workTop), r.bottom - e.minH);
         if (bottom) r.bottom = Math.max(Math.min(r.bottom, workBottom), r.top + e.minH);
         // Whatever happens, never hand WindowManager an empty / inverted rect.
         if (r.right <= r.left) r.right = r.left + e.minW;

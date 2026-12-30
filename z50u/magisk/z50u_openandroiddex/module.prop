@@ -1,6 +1,6 @@
 id=z50u_openandroiddex
 name=Z50U OpenAndroidDeX Bridge
-version=v1.5
-versionCode=6
+version=v1.6
+versionCode=7
 author=Z50U OAD fork (GPL-3.0-or-later)
-description=Standalone OpenAndroidDeX bootstrap for nubia Z50 Ultra / MyOS 13: hidden_api_policy=1, wmd daemon as uid 2000 with WindowChrome 4-button title bar (min/max/fullscreen/close), visible resize borders, fullscreen exit pill, live workspace refresh on TV size/DPI changes, full-display mirror touch capture, FORCESTOP for singleTask apps, v9: TV/mirror switching with grouped resolution/DPI dropdowns, video-fit reflow/recover after display re-create, virtual keyboard/pointer focus switching (FOCUSANY), TV->phone pull (PULLAPP), configurable desktop top bar and caption-bar heights (BARS), overlay/a11y/notification permissions, and auto-launch on external displays. GPL-3.0-or-later; source is in the OpenAndroidDeX-Z50U fork.
+description=Standalone OpenAndroidDeX bootstrap for nubia Z50 Ultra / MyOS 13: hidden_api_policy=1, wmd daemon as uid 2000 with WindowChrome 4-button title bar (min/max/fullscreen/close), visible resize borders, fullscreen exit pill, live workspace refresh on TV size/DPI changes, full-display mirror touch capture, FORCESTOP for singleTask apps, v9: TV/mirror switching with grouped resolution/DPI dropdowns, video-fit reflow/recover after display re-create, virtual keyboard/pointer focus switching (FOCUSANY), TV->phone pull (PULLAPP), configurable desktop top bar and caption-bar heights (BARS), overlay/a11y/notification permissions, auto-launch on external displays, and v10: movable taskbar dockable to bottom/top/left/right with drag grip, persisted edge + live wmd work-area reflow, perf-gauge/inset avoidance and launcher heartbeat re-push after wmd restart. GPL-3.0-or-later; source is in the OpenAndroidDeX-Z50U fork.

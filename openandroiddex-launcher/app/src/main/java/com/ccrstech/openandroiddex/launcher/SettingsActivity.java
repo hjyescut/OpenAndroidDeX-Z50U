@@ -2138,6 +2138,32 @@ public class SettingsActivity extends Activity {
                 });
         note(barCard, "桌面顶栏高度控制外接屏桌面左上角标题、性能浮窗和图标网格的起始位置；窗口标题栏高度实时作用于外接屏上的所有 OAD 自由窗口。数值越小越紧凑，默认 56 / 44 dp。");
 
+        // v10: movable taskbar — dock to any screen edge like the Windows taskbar
+        LinearLayout dockCard = card(body);
+        cardHeader(dockCard, "任务栏位置");
+        int edge = DexPrefs.taskbarEdge(this);
+        choiceRow(dockCard, "▁", "底部（Windows 经典）", "任务栏横跨屏幕底边",
+                edge == DexPrefs.EDGE_BOTTOM, () -> {
+                    DexPrefs.put(this, DexPrefs.KEY_TASKBAR_EDGE, "bottom");
+                    showSection(SEC_WINDOWS, false);
+                });
+        choiceRow(dockCard, "▔", "顶部", "任务栏横跨屏幕顶边，桌面标题和图标下移",
+                edge == DexPrefs.EDGE_TOP, () -> {
+                    DexPrefs.put(this, DexPrefs.KEY_TASKBAR_EDGE, "top");
+                    showSection(SEC_WINDOWS, false);
+                });
+        choiceRow(dockCard, "◧", "左侧", "任务栏竖排停靠屏幕左边，最大化窗口自动让出左侧",
+                edge == DexPrefs.EDGE_LEFT, () -> {
+                    DexPrefs.put(this, DexPrefs.KEY_TASKBAR_EDGE, "left");
+                    showSection(SEC_WINDOWS, false);
+                });
+        choiceRow(dockCard, "◨", "右侧", "任务栏竖排停靠屏幕右边，最大化窗口自动让出右侧",
+                edge == DexPrefs.EDGE_RIGHT, () -> {
+                    DexPrefs.put(this, DexPrefs.KEY_TASKBAR_EDGE, "right");
+                    showSection(SEC_WINDOWS, false);
+                });
+        note(dockCard, "也可以直接在外接屏桌面上拖动任务栏左端（底部/顶部）或顶端（左/右）的「⋮ / ⋯」握把，或按住任务栏空白处拖动，松手后自动吸附到最近的屏幕边缘。位置会持久保存，切换分辨率、悬停和重启桌面后保持；最大化、全屏、还原和拖拽窗口都以当前位置为可用工作区。");
+
         note(body, s(R.string.st_windows_note));
     }
 
