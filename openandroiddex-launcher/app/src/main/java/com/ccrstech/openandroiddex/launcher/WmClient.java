@@ -227,6 +227,29 @@ final class WmClient {
         }
     }
 
+    /**
+     * Z50U / MyOS 13 (Android 13) fallback chrome. Below API 34 the accessibility caption
+     * path is off; wmd draws shell-uid status-bar-panel title bars and resize edges instead.
+     */
+    boolean chrome(int displayId) {
+        return ok(request("CHROME " + displayId));
+    }
+
+    boolean chromeOff() {
+        return ok(request("CHROME OFF"));
+    }
+
+    /**
+     * Next chrome action queued by wmd: "" when none, e.g. "MIN 313" for a title-bar
+     * minimise press, or null when the daemon could not be reached.
+     */
+    String chromeEvent() {
+        String reply = request("CHROME_EVENTS");
+        if (reply == null || !reply.startsWith("OK")) return null;
+        String s = reply.length() > 3 ? reply.substring(3).trim() : "";
+        return "NONE".equals(s) ? "" : s;
+    }
+
     boolean strip(int displayId, int taskId, int px) {
         return ok(request("STRIP " + displayId + " " + taskId + " " + px));
     }

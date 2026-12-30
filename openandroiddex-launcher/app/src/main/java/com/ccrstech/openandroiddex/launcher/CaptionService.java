@@ -267,6 +267,13 @@ public final class CaptionService extends AccessibilityService {
     /** Cadence while windows are moving. One LIST round trip measures ~2.5 ms. */
     private static final long RECONCILE_BUSY_MS = 60L;
 
+    /**
+     * Cadence while the wmd Z50U chrome (Android 13 fallback) is armed. The daemon's own
+     * title-bar buttons must feel immediate, and a minimise press travels launcher-ward
+     * through CHROME_EVENTS on the next poll; 120 ms keeps that under the notice threshold.
+     */
+    private static final long RECONCILE_CHROME_MS = 120L;
+
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private WmClient wm;
@@ -337,6 +344,8 @@ public final class CaptionService extends AccessibilityService {
 
     /** Volatile: written on the service's main thread, read by the Web server's. */
     private volatile int desktopDisplayId = -1;
+    /** Display id on which wmd's Android-13 WindowChrome is currently armed, or -1. IO thread only (volatile for the main thread's poll cadence). */
+    private volatile int chromeDisplay = -1;
     private boolean running;
     /**
      * Below API 34: no bars, strips, curtains or edges — only the windows as the daemon
@@ -608,7 +617,9 @@ public final class CaptionService extends AccessibilityService {
             // every reconnect makes — stays invisible wherever it goes next, the phone's own
             // screen after Exit DeX included, with nothing left that knows to show it.
             final List<Integer> hidden = new ArrayList<>(minimised.keySet());
+            chromeDisplay = -1;
             client.post(() -> {
+                client.chromeOff();
                 for (int id : hidden) client.show(display, id);
                 for (WmClient.Task t : snapshot.values()) client.unstrip(display, t.taskId);
                 client.shutdown();
@@ -640,6 +651,34 @@ public final class CaptionService extends AccessibilityService {
             wm.post(() -> {
                 final int display = wm.desktopDisplay();
                 final List<WmClient.Task> live = display < 0 ? null : wm.list(display);
+                // Z50U / MyOS 13 fallback: below API 34 the accessibility caption path is
+                // off, so let wmd draw touchable title bars / resize edges and send it our
+                // minimise events. Only for the real external desktop (display > 0) on ZTE.
+                final boolean wantChrome = display > 0 && captionsOff && Z50UCompat.isZteMyOs();
+                final List<String> chromeEvents = new ArrayList<>();
+                if (!wantChrome) {
+                    if (chromeDisplay != -1) {
+                        wm.chromeOff();
+                        chromeDisplay = -1;
+                    }
+                } else {
+                    if (chromeDisplay != display) {
+                        if (wm.chrome(display)) chromeDisplay = display;
+                    }
+                    if (chromeDisplay == display) {
+                        // One-line protocol: pull queued MIN events until empty (bounded).
+                        for (int i = 0; i < 8; i++) {
+                            String ev = wm.chromeEvent();
+                            if (ev == null || ev.isEmpty()) break;
+                            chromeEvents.add(ev);
+                        }
+                    }
+                }
+                if (live == null && chromeDisplay != -1) {
+                    // wmd went away / restarted: re-arm on the next successful pass.
+                    chromeDisplay = -1;
+                }
+                final boolean chromeArmed = wantChrome && chromeDisplay == display;
                 main.post(() -> {
                     if (!running) return;
                     if (display != desktopDisplayId) {
@@ -662,20 +701,27 @@ public final class CaptionService extends AccessibilityService {
                     if (ticks++ % 25 == 0) {
                         trace("tick display=" + display + " tasks="
                                 + (live == null ? "?" : live.size())
-                                + " captions=" + captions.size());
+                                + " captions=" + captions.size()
+                                + " chrome=" + (chromeArmed ? "armed" : "off"));
                     }
                     // A null list is "the daemon did not answer", not "nothing is open" —
                     // see WmClient#list. Skipping the pass costs one tick; acting on it
                     // would release every caption and un-pin every minimised window.
                     boolean busy = live != null && applyTasks(display, live);
+                    if (live != null && !chromeEvents.isEmpty()) {
+                        for (String ev : chromeEvents) handleChromeEvent(ev);
+                    }
                     main.removeCallbacks(reconcile);
                     // Poll fast while geometry is actually changing, idle slowly otherwise.
                     // A fixed 400ms tick means a window moved by anything other than our own
                     // title bar — a platform edge-resize, an app moving itself — drags its
                     // caption behind it for up to a full tick. Chasing that with a
                     // permanently fast tick would spend a round trip to the daemon 16x a
-                    // second forever, for windows that are usually still.
-                    main.postDelayed(reconcile, busy ? RECONCILE_BUSY_MS : RECONCILE_MS);
+                    // second forever, for windows that are usually still. Chrome-armed
+                    // sessions poll at 120ms because wmd's minimise button waits for it.
+                    long next = chromeArmed ? RECONCILE_CHROME_MS
+                            : (busy ? RECONCILE_BUSY_MS : RECONCILE_MS);
+                    main.postDelayed(reconcile, next);
                 });
             });
         }
@@ -729,6 +775,27 @@ public final class CaptionService extends AccessibilityService {
                 && !LinuxSettingsActivity.class.getName().equals(t.activity)
                 && !LinuxWindowActivity.class.getName().equals(t.activity)
                 && !WebActivity.class.getName().equals(t.activity);
+    }
+
+    /**
+     * Handle an action queued by wmd's WindowChrome title bars. Only MIN is round-tripped
+     * through the launcher: the minimised map / taskbar pin lives here, so a later taskbar
+     * click restores the same task. Runs on the main thread right after applyTasks() has
+     * refreshed {@link #tasks}.
+     */
+    private void handleChromeEvent(String ev) {
+        String[] p = ev.trim().split("\\s+");
+        if (p.length >= 2 && "MIN".equalsIgnoreCase(p[0])) {
+            try {
+                int id = Integer.parseInt(p[1]);
+                WmClient.Task t = tasks.get(id);
+                if (t != null && !minimised.containsKey(id)) {
+                    trace("chrome MIN task=" + id);
+                    onMinimise(t);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
     }
 
     /** @return true if any caption geometry changed, i.e. windows are on the move. */

@@ -1,0 +1,1018 @@
+package com.ccrstech.openandroiddex.wmd;
+
+import android.app.KeyguardManager;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Point;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.util.DisplayMetrics;
+import android.util.SparseArray;
+import android.util.Log;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.view.WindowMetrics;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * Z50U / MyOS 13 (Android 13) window chrome.
+ *
+ * <p>Android 14 added {@code AccessibilityService.attachAccessibilityOverlayToWindow}, which is
+ * what OpenAndroidDeX's normal CaptionService needs in order to attach its title bars to app
+ * windows. Android 13 has no such API, so the upstream code deliberately sets
+ * {@code captionsOff = true}: freeform windows open on the external display with no usable
+ * title bar, resize edge, maximize or minimize control (MyOS paints two tiny decorative glyphs
+ * into its own DecorCaptionView, but they do not take touch).
+ *
+ * <p>This class is the Z50U fallback. It runs inside the shell-uid (2000) window daemon, which
+ * holds {@code INTERNAL_SYSTEM_WINDOW} and {@code STATUS_BAR_SERVICE}. It draws its own title
+ * bar and resize edges with {@code TYPE_STATUS_BAR_PANEL} (2024) overlay windows — a system
+ * window type that MyOS composes above the app layer on the secondary display, unlike
+ * {@code TYPE_ACCESSIBILITY_OVERLAY} / {@code TYPE_APPLICATION_OVERLAY}, which MyOS buries
+ * under the desktop Activity. The daemon reserves the same caption strip via
+ * {@code Wm.setAppBounds} (the STRIP mechanism), tracks freeform tasks every ~150 ms, and
+ * drives window geometry through WindowManager transactions.
+ *
+ * <p>Minimize is deliberately NOT done directly here: the launcher's CaptionService owns the
+ * minimised-task map that keeps the taskbar icon alive and makes a later click restore the
+ * same task. Pressing minimize queues a {@code MIN <taskId>} event; the launcher drains it
+ * over the existing wmd socket and calls {@code CaptionService.minimiseTask()}. Everything
+ * else (move, resize, maximize/restore, close) is self-contained in this daemon.
+ *
+ * <p>This class draws shapes only, never text: an app_process without the launcher's resources
+ * aborts in Typeface when Canvas.drawText() is first called (verified on Z50U). All glyphs are
+ * lines / rectangles / arcs.
+ *
+ * <p>Main-thread only for view work; the socket threads only post enable/stop and read the
+ * event queue.
+ */
+final class WindowChrome {
+
+    private static final String TAG = "OADChrome";
+    private static final String LAUNCHER_PKG = "com.ccrstech.openandroiddex.launcher";
+    private static final String LAUNCHER_ACTIVITY =
+            "com.ccrstech.openandroiddex.launcher.LauncherActivity";
+
+    /** Must be one of the public/final system bar window types accessible to shell. */
+    private static final int TYPE_STATUS_BAR_PANEL = 2024;
+
+    private static final int CAPTION_DP = 44;
+    private static final int TASKBAR_DP = 52;      // LauncherActivity.TASKBAR_DP
+    private static final int EDGE_DP = 16;         // touch strip straddling a window edge
+    private static final int TOP_EDGE_DP = 9;      // top-edge resize zone inside the title bar
+    private static final int CORNER_DP = 24;
+    private static final long POLL_MS = 150L;
+    private static final long IGNORE_MS = 240L;
+
+    private static final int M_DRAG = 0;
+    private static final int M_LEFT = 1;
+    private static final int M_RIGHT = 2;
+    private static final int M_BOTTOM = 3;
+    private static final int M_BOTTOM_LEFT = 4;
+    private static final int M_BOTTOM_RIGHT = 5;
+    private static final int M_TOP = 6;
+    private static final int M_TOP_LEFT = 7;
+    private static final int M_TOP_RIGHT = 8;
+
+    private static Handler main;
+    private static Context shellContext;
+    private static String initError;
+
+    private static boolean enabled;
+    private static int displayId = -1;
+    private static int realWidth, realHeight;
+    private static int barPx, edgePx, topEdgePx, cornerPx;
+    private static int workRight, workBottom;
+    private static float density;
+    private static Display display;
+    private static DisplayManager displayManager;
+    private static WindowManager windowManager;
+    private static Context displayContext;
+    private static boolean guardKeyguard;
+    /** Developer overlay display (2560x1440/213): WMS reports its tasks invisible while the phone is locked; still useful for automated tests. */
+    private static boolean overlayTestDisplay;
+    private static boolean paused;
+
+    private static final SparseArray<Entry> entries = new SparseArray<>();
+    private static final Set<Integer> strippedIds = new HashSet<>();
+    private static final ArrayDeque<String> pendingEvents = new ArrayDeque<>();
+    private static Interaction interaction;
+    private static long lastOverlayErrorLog;
+
+    private WindowChrome() {
+    }
+
+    /** Called once on the wmd main thread, after Looper.prepareMainLooper(). */
+    static void init() {
+        try {
+            main = new Handler(Looper.getMainLooper());
+            // ActivityThread.systemMain() in an app_process started as uid 2000 gives us
+            // a system Context; com.android.shell's package context is what makes
+            // WindowManager/AppOps treat the overlay as shell's (probe verified visible).
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Object at = atCls.getMethod("systemMain").invoke(null);
+            Context sys = (Context) atCls.getMethod("getSystemContext").invoke(at);
+            shellContext = sys.createPackageContext("com.android.shell",
+                    Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
+            displayManager = (DisplayManager) shellContext.getSystemService(
+                    Context.DISPLAY_SERVICE);
+            log("init ok");
+        } catch (Throwable t) {
+            initError = String.valueOf(t);
+            log("init failed: " + initError);
+        }
+    }
+
+    static String initError() {
+        return initError;
+    }
+
+    /** Socket thread: enable chrome on the desktop display. */
+    static boolean enable(int display) {
+        if (main == null || shellContext == null) return false;
+        main.post(() -> enableLocked(display));
+        return true;
+    }
+
+    /** Socket thread: tear chrome down and release every strip / overlay. */
+    static void stop() {
+        if (main == null) {
+            synchronized (pendingEvents) {
+                pendingEvents.clear();
+            }
+            return;
+        }
+        main.post(WindowChrome::stopLocked);
+    }
+
+    /** Socket thread: one queued event (e.g. "MIN 313") or null when empty. */
+    static String nextEvent() {
+        synchronized (pendingEvents) {
+            return pendingEvents.pollFirst();
+        }
+    }
+
+    private static void enqueueEvent(String ev) {
+        synchronized (pendingEvents) {
+            pendingEvents.addLast(ev);
+            while (pendingEvents.size() > 32) pendingEvents.removeFirst();
+        }
+    }
+
+    // ── lifecycle (main thread) ──────────────────────────────────────────────
+
+    private static void enableLocked(int wanted) {
+        if (wanted < 0 || shellContext == null) return;
+        if (enabled && displayId == wanted) return;
+        stopLocked();
+        Display d = displayManager.getDisplay(wanted);
+        if (d == null) {
+            log("no display " + wanted);
+            return;
+        }
+        display = d;
+        displayId = wanted;
+        displayContext = shellContext.createDisplayContext(d);
+        windowManager = (WindowManager) displayContext.getSystemService(Context.WINDOW_SERVICE);
+        if (windowManager == null) {
+            log("no WindowManager for display " + wanted);
+            display = null;
+            displayId = -1;
+            return;
+        }
+        DisplayMetrics dm = new DisplayMetrics();
+        d.getRealMetrics(dm);
+        density = dm.density > 0 ? dm.density : 1f;
+        realWidth = dm.widthPixels;
+        realHeight = dm.heightPixels;
+        // Display.getRealMetrics often reports 0 on a freshly created virtual display.
+        if (realWidth <= 0 || realHeight <= 0) {
+            Point p = new Point();
+            d.getRealSize(p);
+            realWidth = p.x;
+            realHeight = p.y;
+        }
+        if (realWidth <= 0 || realHeight <= 0) {
+            log("display " + wanted + " has no size");
+            display = null;
+            displayId = -1;
+            return;
+        }
+        barPx = Math.max(28, Math.round(CAPTION_DP * density));
+        edgePx = Math.max(10, Math.round(EDGE_DP * density));
+        topEdgePx = Math.max(8, Math.round(TOP_EDGE_DP * density));
+        cornerPx = Math.max(edgePx, Math.round(CORNER_DP * density));
+
+        int navBottom = 0;
+        try {
+            WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
+            WindowInsets insets = metrics.getWindowInsets();
+            navBottom = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.navigationBars()).bottom;
+        } catch (Throwable t) {
+            // Older/odd displays: fall back to 0; the taskbar reserve still keeps the bar visible.
+        }
+        int taskbarPx = Math.round(TASKBAR_DP * density);
+        workRight = realWidth;
+        workBottom = Math.max(barPx * 2, realHeight - navBottom - taskbarPx);
+
+        // Only the external/built-in displays wear the system keyguard. An overlay/virtual
+        // display (used by tests and scrcpy) does not, so do not suppress chrome there
+        // just because the phone itself is locked.
+        // Display.getType() is @hide; reflect it (TYPE_INTERNAL=1, TYPE_EXTERNAL=2).
+        int type = -1;
+        try {
+            Object v = Display.class.getMethod("getType").invoke(d);
+            if (v instanceof Integer) type = (Integer) v;
+        } catch (Throwable ignored) {
+        }
+        // Default to guarding when the type cannot be read: hiding chrome on the lock
+        // screen matters more than showing it on an unusual display.
+        guardKeyguard = type < 0 || type == 1 || type == 2;
+        overlayTestDisplay = type == 4;
+
+        enabled = true;
+        paused = false;
+        interaction = null;
+        entries.clear();
+        strippedIds.clear();
+        synchronized (pendingEvents) {
+            pendingEvents.clear();
+        }
+        log("enabled display=" + wanted + " size=" + realWidth + "x" + realHeight
+                + " density=" + density + " bar=" + barPx + " workBottom=" + workBottom
+                + " keyguardGuard=" + guardKeyguard + " type=" + type);
+        main.removeCallbacks(POLL);
+        main.post(POLL);
+    }
+
+    private static void stopLocked() {
+        enabled = false;
+        main.removeCallbacks(POLL);
+        interaction = null;
+        clearAllStrips();
+        for (int i = 0; i < entries.size(); i++) removeViews(entries.valueAt(i));
+        entries.clear();
+        strippedIds.clear();
+        display = null;
+        displayContext = null;
+        windowManager = null;
+        displayId = -1;
+        paused = false;
+    }
+
+    /** Remove all chrome while the display is off or the phone is on its keyguard. */
+    private static void pauseLocked() {
+        if (!paused) log("pausing (display off or keyguard)");
+        paused = true;
+        interaction = null;
+        clearAllStrips();
+        for (int i = 0; i < entries.size(); i++) removeViews(entries.valueAt(i));
+        entries.clear();
+        strippedIds.clear();
+    }
+
+    private static void clearAllStrips() {
+        if (strippedIds.isEmpty() || displayId < 0 || display == null) return;
+        int d = displayId;
+        for (Integer id : new ArrayList<>(strippedIds)) {
+            try {
+                Wm.TaskRec t = Wm.taskById(d, id);
+                if (t == null || t.token == null) continue;
+                Object wct = Wm.newTransaction();
+                Wm.setAppBounds(wct, t.token, new Rect(t.bounds));
+                Wm.applyTransaction(wct);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void clearStrip(Wm.TaskRec t) {
+        if (t == null || t.token == null) return;
+        try {
+            Object wct = Wm.newTransaction();
+            Wm.setAppBounds(wct, t.token, new Rect(t.bounds));
+            Wm.applyTransaction(wct);
+        } catch (Throwable ignored) {
+        }
+        strippedIds.remove(t.taskId);
+    }
+
+    // ── task polling (main thread) ───────────────────────────────────────────
+
+    private static final Runnable POLL = new Runnable() {
+        @Override
+        public void run() {
+            if (!enabled) return;
+            try {
+                pollOnce();
+            } catch (Throwable t) {
+                logThrottled("poll: " + t);
+            }
+            if (enabled) main.postDelayed(this, POLL_MS);
+        }
+    };
+
+    private static void pollOnce() {
+        if (display == null || windowManager == null) return;
+        if (interaction != null) return;
+
+        if (display.getState() != Display.STATE_ON) {
+            pauseLocked();
+            return;
+        }
+        if (guardKeyguard) {
+            try {
+                KeyguardManager km = (KeyguardManager) shellContext.getSystemService(
+                        Context.KEYGUARD_SERVICE);
+                if (km != null && (km.isKeyguardLocked() || km.isDeviceLocked())) {
+                    pauseLocked();
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (paused) {
+            paused = false;
+            log("resuming chrome");
+        }
+
+        List<Wm.TaskRec> tasks;
+        try {
+            tasks = Wm.tasksOnDisplay(displayId);
+        } catch (Throwable t) {
+            logThrottled("tasksOnDisplay: " + t);
+            return;
+        }
+        if (tasks == null) return;
+        long now = SystemClock.uptimeMillis();
+        Set<Integer> present = new HashSet<>();
+        for (Wm.TaskRec t : tasks) present.add(t.taskId);
+
+        // Forget tasks that vanished (really closed) so their strip bookkeeping does not grow.
+        if (!strippedIds.isEmpty()) {
+            ArrayList<Integer> gone = new ArrayList<>();
+            for (Integer id : strippedIds) if (!present.contains(id)) gone.add(id);
+            for (Integer id : gone) {
+                strippedIds.remove(id);
+                Entry e = entries.get(id);
+                if (e != null) {
+                    removeViews(e);
+                    entries.remove(id);
+                }
+            }
+        }
+
+        for (Wm.TaskRec t : tasks) {
+            boolean eligible = (t.visible || overlayTestDisplay) && t.windowingMode == 5 && !isDesktopTask(t);
+            if (!eligible) {
+                Entry old = entries.get(t.taskId);
+                if (old != null) {
+                    removeViews(old);
+                    entries.remove(t.taskId);
+                }
+                // A task that is merely minimised (hidden) keeps its strip while hidden; a
+                // task that changed to fullscreen/non-freeform should be restored cleanly.
+                if (t.visible && t.windowingMode != 5 && strippedIds.contains(t.taskId)) {
+                    clearStrip(t);
+                }
+                continue;
+            }
+            Entry e = entries.get(t.taskId);
+            if (e == null) {
+                e = newEntry(t, now);
+                entries.put(t.taskId, e);
+            } else if (now >= e.ignorePollUntil) {
+                if (!e.bounds.equals(t.bounds)) {
+                    e.bounds.set(t.bounds);
+                    layoutOverlays(e);
+                }
+                e.token = t.token;
+            } else {
+                continue;
+            }
+            if (!ensureViews(e)) continue;
+            // Reserve the caption strip, and repair it after moves / external resizes.
+            if (!hasStrip(t, e.bounds)) {
+                applyStrip(e, e.bounds, false);
+            }
+            layoutOverlays(e);
+        }
+    }
+
+    private static boolean isDesktopTask(Wm.TaskRec t) {
+        return LAUNCHER_PKG.equals(t.pkg) && LAUNCHER_ACTIVITY.equals(t.activity);
+    }
+
+    private static final class Entry {
+        int taskId;
+        Object token;
+        String pkg = "";
+        String activity = "";
+        final Rect bounds = new Rect();
+        Rect maxRestore;
+        boolean maximized;
+        int minW, minH;
+        long ignorePollUntil;
+        long lastTapAt;
+        int lastTapTask = -1;
+
+        TitleBarView bar;
+        EdgeView leftEdge, rightEdge, bottomEdge;
+        WindowManager.LayoutParams barLp, leftLp, rightLp, bottomLp;
+        int lpBarX, lpBarY, lpBarW, lpBarH;
+        int lpLeftX, lpLeftY, lpLeftW, lpLeftH;
+        int lpRightX, lpRightY, lpRightW, lpRightH;
+        int lpBottomX, lpBottomY, lpBottomW, lpBottomH;
+    }
+
+    private static Entry newEntry(Wm.TaskRec t, long now) {
+        Entry e = new Entry();
+        e.taskId = t.taskId;
+        e.token = t.token;
+        e.pkg = t.pkg;
+        e.activity = t.activity;
+        e.bounds.set(t.bounds);
+        e.minW = t.minWidth > 0 ? t.minWidth
+                : Math.round((t.defaultMinDp > 0 ? t.defaultMinDp : 200) * density);
+        e.minH = t.minHeight > 0 ? t.minHeight
+                : Math.round((t.defaultMinDp > 0 ? t.defaultMinDp : 140) * density);
+        e.minW = Math.min(e.minW, Math.max(64, workRight));
+        e.minH = Math.min(e.minH, Math.max(barPx + 64, workBottom));
+
+        boolean changed = fitIntoWorkArea(e, e.bounds);
+        // A window restored at the full work area after a daemon restart is still a
+        // maximised window: keep its restore button / drag-to-restore working.
+        if (e.bounds.left == 0 && e.bounds.top == 0
+                && e.bounds.right == workRight && e.bounds.bottom == workBottom) {
+            e.maximized = true;
+            e.maxRestore = defaultRestore(e);
+        }
+        ensureViews(e);
+        if (changed) {
+            applyAnimated(e, e.bounds);
+            e.ignorePollUntil = now + IGNORE_MS;
+        } else {
+            applyStrip(e, e.bounds, false);
+        }
+        layoutOverlays(e);
+        log("attached task=" + t.taskId + " " + t.pkg + "/" + t.activity
+                + " bounds=" + e.bounds.toShortString() + (changed ? " (clamped)" : ""));
+        return e;
+    }
+
+    /** Clamp an existing/new window inside the work area, keeping at least min size. */
+    private static boolean fitIntoWorkArea(Entry e, Rect r) {
+        Rect original = new Rect(r);
+        if (r.right - r.left > workRight) r.right = r.left + workRight;
+        if (r.bottom - r.top > workBottom) r.bottom = r.top + workBottom;
+        if (r.left < 0) r.offsetTo(0, r.top);
+        if (r.top < 0) r.offsetTo(r.left, 0);
+        if (r.right > workRight) r.offsetTo(workRight - r.width(), r.top);
+        if (r.bottom > workBottom) r.offsetTo(r.left, workBottom - r.height());
+        if (r.width() < e.minW) r.right = Math.min(workRight, r.left + e.minW);
+        if (r.height() < e.minH) r.bottom = Math.min(workBottom, r.top + e.minH);
+        if (r.left < 0) r.offsetTo(0, r.top);
+        if (r.top < 0) r.offsetTo(r.left, 0);
+        return !r.equals(original);
+    }
+
+    // ── strip / geometry ─────────────────────────────────────────────────────
+
+    private static boolean hasStrip(Wm.TaskRec t, Rect b) {
+        return t.appBounds.left == b.left && t.appBounds.right == b.right
+                && t.appBounds.bottom == b.bottom && t.appBounds.top == b.top + barPx;
+    }
+
+    private static Rect stripApp(Rect b) {
+        Rect app = new Rect(b);
+        app.top += barPx;
+        return app;
+    }
+
+    /** Reserve (or re-reserve) the caption strip for an entry. */
+    private static void applyStrip(Entry e, Rect b, boolean transition) {
+        if (e.token == null) return;
+        try {
+            Object wct = Wm.newTransaction();
+            Wm.setAppBounds(wct, e.token, stripApp(b));
+            if (transition) Wm.transition(wct);
+            else Wm.applyTransaction(wct);
+            strippedIds.add(e.taskId);
+        } catch (Throwable t) {
+            logThrottled("strip " + e.taskId + ": " + t);
+        }
+    }
+
+    /** Per-frame move/resize: bounds + strip in one transaction. */
+    private static void applyLive(Entry e, Rect r) {
+        if (e.token == null) return;
+        try {
+            Object wct = Wm.newTransaction();
+            Wm.setBounds(wct, e.token, r);
+            Wm.setAppBounds(wct, e.token, stripApp(r));
+            Wm.applyTransaction(wct);
+            strippedIds.add(e.taskId);
+            e.bounds.set(r);
+            layoutOverlays(e);
+        } catch (Throwable t) {
+            logThrottled("live " + e.taskId + ": " + t);
+        }
+    }
+
+    /** One-shot resize/move with a transition (maximize / restore / initial clamp). */
+    private static void applyAnimated(Entry e, Rect r) {
+        if (e.token == null) return;
+        try {
+            Object wct = Wm.newTransaction();
+            Wm.setBounds(wct, e.token, r);
+            Wm.setAppBounds(wct, e.token, stripApp(r));
+            Wm.transition(wct);
+            strippedIds.add(e.taskId);
+            e.bounds.set(r);
+            layoutOverlays(e);
+        } catch (Throwable t) {
+            logThrottled("animated " + e.taskId + ": " + t);
+        }
+    }
+
+    /** End of a drag/resize: transition re-crops the surface on the final geometry. */
+    private static void finishGeometry(Entry e) {
+        e.ignorePollUntil = SystemClock.uptimeMillis() + IGNORE_MS;
+        if (e.token == null) return;
+        try {
+            Object wct = Wm.newTransaction();
+            Wm.setBounds(wct, e.token, e.bounds);
+            Wm.setAppBounds(wct, e.token, stripApp(e.bounds));
+            Wm.transition(wct);
+            strippedIds.add(e.taskId);
+        } catch (Throwable t) {
+            logThrottled("finish " + e.taskId + ": " + t);
+        }
+    }
+
+    private static void toggleMaximize(Entry e) {
+        if (e.token == null) return;
+        Rect r = new Rect(e.bounds);
+        if (e.maximized) {
+            Rect target = e.maxRestore != null ? new Rect(e.maxRestore) : defaultRestore(e);
+            fitIntoWorkArea(e, target);
+            e.maximized = false;
+            e.maxRestore = null;
+            applyAnimated(e, target);
+        } else {
+            e.maxRestore = new Rect(e.bounds);
+            Rect target = new Rect(0, 0, workRight, workBottom);
+            e.maximized = true;
+            applyAnimated(e, target);
+        }
+        e.ignorePollUntil = SystemClock.uptimeMillis() + IGNORE_MS;
+        if (e.bar != null) e.bar.invalidate();
+    }
+
+    private static Rect defaultRestore(Entry e) {
+        int w = Math.min(workRight * 3 / 4, Math.max(e.minW, e.bounds.width()));
+        int h = Math.min(workBottom * 3 / 4, Math.max(e.minH, e.bounds.height()));
+        int left = Math.max(0, (workRight - w) / 2);
+        int top = Math.max(0, (workBottom - h) / 2);
+        return new Rect(left, top, left + w, top + h);
+    }
+
+    private static void performButton(Entry e, int idx) {
+        switch (idx) {
+            case 0: // minimize — let CaptionService keep its minimised map / taskbar pin
+                enqueueEvent("MIN " + e.taskId);
+                break;
+            case 1: // maximize / restore
+                toggleMaximize(e);
+                break;
+            case 2: // close
+                try {
+                    Wm.removeTask(e.taskId);
+                } catch (Throwable t) {
+                    log("close " + e.taskId + ": " + t);
+                }
+                removeViews(e);
+                entries.remove(e.taskId);
+                strippedIds.remove(e.taskId);
+                break;
+        }
+    }
+
+    // ── overlay windows ─────────────────────────────────────────────────────
+
+    private static WindowManager.LayoutParams makeLp(int w, int h, int x, int y, String title) {
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                Math.max(1, w), Math.max(1, h),
+                TYPE_STATUS_BAR_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.LEFT;
+        lp.x = x;
+        lp.y = y;
+        lp.packageName = "com.android.shell";
+        lp.setTitle(title);
+        return lp;
+    }
+
+    private static boolean ensureViews(Entry e) {
+        if (e.bar != null) return true;
+        if (windowManager == null || displayContext == null) return false;
+        try {
+            int w = Math.max(1, e.bounds.width());
+            int x = e.bounds.left, y = e.bounds.top;
+            e.bar = new TitleBarView(displayContext, e);
+            e.barLp = makeLp(w, barPx, x, y, "OADChromeBar-" + e.taskId);
+            windowManager.addView(e.bar, e.barLp);
+            e.lpBarW = w; e.lpBarH = barPx; e.lpBarX = x; e.lpBarY = y;
+
+            e.leftEdge = new EdgeView(displayContext, e, M_LEFT);
+            e.rightEdge = new EdgeView(displayContext, e, M_RIGHT);
+            e.bottomEdge = new EdgeView(displayContext, e, M_BOTTOM);
+            e.leftLp = makeLp(1, 1, 0, 0, "OADChromeL-" + e.taskId);
+            e.rightLp = makeLp(1, 1, 0, 0, "OADChromeR-" + e.taskId);
+            e.bottomLp = makeLp(1, 1, 0, 0, "OADChromeB-" + e.taskId);
+            windowManager.addView(e.leftEdge, e.leftLp);
+            windowManager.addView(e.rightEdge, e.rightLp);
+            windowManager.addView(e.bottomEdge, e.bottomLp);
+            return true;
+        } catch (Throwable t) {
+            logThrottled("add overlay: " + t);
+            removeViews(e);
+            return false;
+        }
+    }
+
+    private static void removeViews(Entry e) {
+        if (windowManager != null) {
+            for (View v : new View[]{e.bar, e.leftEdge, e.rightEdge, e.bottomEdge}) {
+                if (v == null) continue;
+                try {
+                    windowManager.removeViewImmediate(v);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        e.bar = null; e.leftEdge = null; e.rightEdge = null; e.bottomEdge = null;
+        e.barLp = null; e.leftLp = null; e.rightLp = null; e.bottomLp = null;
+    }
+
+    private static void layoutOverlays(Entry e) {
+        if (e.bar == null || windowManager == null) return;
+        Rect b = e.bounds;
+        int w = Math.max(1, b.width());
+        // Title bar.
+        if (e.barLp.width != w || e.barLp.height != barPx
+                || e.barLp.x != b.left || e.barLp.y != b.top) {
+            e.barLp.width = w; e.barLp.height = barPx;
+            e.barLp.x = b.left; e.barLp.y = b.top;
+            try { windowManager.updateViewLayout(e.bar, e.barLp); } catch (Throwable ignored) {}
+        }
+        // Resize strips: straddle the task boundary so a mouse/touch has a comfortable grip.
+        int half = edgePx / 2;
+        int topY = b.top + barPx;
+        int sideH = Math.max(1, b.bottom - topY);
+        layoutEdge(e.leftEdge, e.leftLp, b.left - half, topY, edgePx, sideH);
+        layoutEdge(e.rightEdge, e.rightLp, b.right - half, topY, edgePx, sideH);
+        layoutEdge(e.bottomEdge, e.bottomLp, b.left, b.bottom - half, w, edgePx);
+    }
+
+    private static void layoutEdge(View v, WindowManager.LayoutParams lp,
+                                   int x, int y, int w, int h) {
+        if (v == null || lp == null) return;
+        w = Math.max(1, w); h = Math.max(1, h);
+        if (lp.width != w || lp.height != h || lp.x != x || lp.y != y) {
+            lp.width = w; lp.height = h; lp.x = x; lp.y = y;
+            try { windowManager.updateViewLayout(v, lp); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Transparent, touchable resize edge. */
+    private static final class EdgeView extends View {
+        final Entry entry;
+        final int mode;
+
+        EdgeView(Context c, Entry e, int mode) {
+            super(c);
+            this.entry = e;
+            this.mode = mode;
+            setClickable(true);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            return edgeTouch(entry, mode, ev);
+        }
+    }
+
+    /**
+     * One title bar. 44dp tall; rightmost 3 button slots (minimise, maximise/restore, close);
+     * the rest is a drag area, with a thin top zone / top corners acting as resize handles.
+     * No text is drawn — glyphs are strokes and rectangles.
+     */
+    private static final class TitleBarView extends View {
+        final Entry entry;
+        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int pressedButton;
+
+        TitleBarView(Context c, Entry e) {
+            super(c);
+            this.entry = e;
+            setWillNotDraw(false);
+            setClickable(true);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float r = Math.max(6f, h * 0.22f);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xE61A1F29);
+            Path path = new Path();
+            path.addRoundRect(0, 0, w, h,
+                    new float[]{r, r, r, r, 0, 0, 0, 0}, Path.Direction.CW);
+            canvas.drawPath(path, paint);
+
+            // hairline bottom border
+            paint.setColor(0x33FFFFFF);
+            canvas.drawRect(0, h - 1, w, h, paint);
+
+            // drag grip on the left
+            paint.setColor(0xB8FFFFFF);
+            float gap = Math.max(2f, density * 2.2f);
+            float gx = Math.max(10f, density * 12f);
+            float gy = h / 2f;
+            float seg = Math.max(6f, density * 8f);
+            paint.setStrokeWidth(Math.max(1.5f, density * 1.5f));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            for (int i = -1; i <= 1; i++) {
+                float yy = gy + i * gap * 1.4f;
+                canvas.drawLine(gx, yy, gx + seg, yy, paint);
+                canvas.drawLine(gx + seg + gap, yy, gx + seg * 2 + gap, yy, paint);
+            }
+
+            float bw = buttonWidth(w, h);
+            float bx0 = w - 3 * bw;
+            // subtle separators / pressed background
+            for (int i = 0; i < 3; i++) {
+                float left = bx0 + i * bw;
+                if (pressedButton == i + 1) {
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(0x33FFFFFF);
+                    canvas.drawRoundRect(left + 3, 4, left + bw - 3, h - 4,
+                            Math.max(4f, density * 5f), Math.max(4f, density * 5f), paint);
+                }
+                float cy = h / 2f, cx = left + bw / 2f;
+                paint.setColor(0xF2FFFFFF);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(2f, density * 1.8f));
+                paint.setStrokeCap(Paint.Cap.SQUARE);
+                float s = Math.max(5f, h * 0.13f);
+                if (i == 0) { // minimise: a short horizontal line
+                    canvas.drawLine(cx - s, cy, cx + s, cy, paint);
+                } else if (i == 1) { // maximise / restore
+                    if (entry.maximized) {
+                        canvas.drawRect(cx - s + 2, cy - s - 2, cx + s - 1, cy + s - 2, paint);
+                        canvas.drawRect(cx - s - 1, cy - s + 2, cx + s - 3, cy + s, paint);
+                    } else {
+                        canvas.drawRect(cx - s, cy - s, cx + s, cy + s, paint);
+                    }
+                } else { // close: X
+                    canvas.drawLine(cx - s, cy - s, cx + s, cy + s, paint);
+                    canvas.drawLine(cx + s, cy - s, cx - s, cy + s, paint);
+                }
+            }
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            return barTouch(entry, this, ev);
+        }
+    }
+
+    private static float buttonWidth(int w, int h) {
+        return Math.max(1f, Math.min(h, w / 4f));
+    }
+
+    // ── touch handling ──────────────────────────────────────────────────────
+
+    private static final class Interaction {
+        Entry e;
+        int mode = M_DRAG;
+        int button;           // 1=min, 2=max, 3=close; 0=not a button
+        float downX, downY;
+        final Rect start = new Rect();
+        boolean started;
+    }
+
+    private static boolean barTouch(Entry e, TitleBarView bar, MotionEvent ev) {
+        int action = ev.getActionMasked();
+        float rawX = ev.getRawX(), rawY = ev.getRawY();
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (interaction != null) return false;
+            Interaction d = new Interaction();
+            d.e = e;
+            d.downX = rawX;
+            d.downY = rawY;
+            d.start.set(e.bounds);
+            float vx = ev.getX(), vy = ev.getY();
+            int w = Math.max(1, bar.getWidth());
+            int h = Math.max(1, bar.getHeight());
+            float bw = buttonWidth(w, h);
+            float bx0 = w - 3 * bw;
+            if (vx >= bx0) {
+                int idx = (int) ((vx - bx0) / bw);
+                if (idx < 0) idx = 0;
+                if (idx > 2) idx = 2;
+                d.button = idx + 1;
+            } else if (vy <= topEdgePx) {
+                if (vx <= cornerPx) d.mode = M_TOP_LEFT;
+                else if (vx >= w - cornerPx) d.mode = M_TOP_RIGHT;
+                else d.mode = M_TOP;
+            } else {
+                d.mode = M_DRAG;
+            }
+            interaction = d;
+            bar.pressedButton = d.button;
+            bar.invalidate();
+            return true;
+        }
+        Interaction d = interaction;
+        if (d == null || d.e != e) return false;
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (d.button != 0) return true;
+            if (!d.started) {
+                float dx = rawX - d.downX, dy = rawY - d.downY;
+                float slop = Math.max(8f, density * 7f);
+                if (Math.hypot(dx, dy) < slop) return true;
+                d.started = true;
+                if (d.mode == M_DRAG && e.maximized) {
+                    // Dragging a maximised window restores it under the pointer first.
+                    Rect r = e.maxRestore != null ? new Rect(e.maxRestore) : defaultRestore(e);
+                    fitIntoWorkArea(e, r);
+                    int left = Math.round(rawX - r.width() / 2f);
+                    int top = Math.round(rawY - barPx / 2f);
+                    r.offsetTo(left, top);
+                    fitIntoWorkArea(e, r);
+                    e.maximized = false;
+                    e.maxRestore = null;
+                    d.start.set(r);
+                    d.downX = rawX;
+                    d.downY = rawY;
+                    applyLive(e, r);
+                    return true;
+                }
+            }
+            Rect r = new Rect(d.start);
+            if (d.mode == M_DRAG) {
+                r.offset(Math.round(rawX - d.downX), Math.round(rawY - d.downY));
+                fitIntoWorkArea(e, r);
+            } else {
+                resizeDelta(r, d.mode, rawX - d.downX, rawY - d.downY);
+                clampResize(e, r, d.mode);
+            }
+            applyLive(e, r);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            interaction = null;
+            if (d.button != 0) {
+                bar.pressedButton = 0;
+                bar.invalidate();
+                if (action == MotionEvent.ACTION_UP) {
+                    float vx = ev.getX();
+                    int w = Math.max(1, bar.getWidth());
+                    int h = Math.max(1, bar.getHeight());
+                    float bw = buttonWidth(w, h);
+                    float bx0 = w - 3 * bw;
+                    int idx = (int) ((vx - bx0) / bw);
+                    int want = d.button - 1;
+                    if (vx >= bx0 && idx == want) performButton(e, want);
+                }
+                return true;
+            }
+            if (d.started) {
+                e.maximized = false;
+                e.maxRestore = null;
+                finishGeometry(e);
+            } else if (action == MotionEvent.ACTION_UP && d.mode == M_DRAG) {
+                long now = SystemClock.uptimeMillis();
+                if (now - e.lastTapAt < 320 && e.lastTapTask == e.taskId) {
+                    e.lastTapAt = 0;
+                    toggleMaximize(e);
+                } else {
+                    e.lastTapAt = now;
+                    e.lastTapTask = e.taskId;
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+
+    private static boolean edgeTouch(Entry e, int mode, MotionEvent ev) {
+        int action = ev.getActionMasked();
+        float rawX = ev.getRawX(), rawY = ev.getRawY();
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (interaction != null) return false;
+            // Bottom strip doubles as bottom-left / bottom-right corner when near the ends.
+            int actualMode = mode;
+            if (mode == M_BOTTOM) {
+                float vx = ev.getX();
+                int w = Math.max(1, e.bottomEdge != null ? e.bottomEdge.getWidth() : e.bounds.width());
+                if (vx <= cornerPx) actualMode = M_BOTTOM_LEFT;
+                else if (vx >= w - cornerPx) actualMode = M_BOTTOM_RIGHT;
+            }
+            Interaction d = new Interaction();
+            d.e = e;
+            d.mode = actualMode;
+            d.downX = rawX;
+            d.downY = rawY;
+            d.start.set(e.bounds);
+            interaction = d;
+            return true;
+        }
+        Interaction d = interaction;
+        if (d == null || d.e != e) return false;
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (!d.started) {
+                float dx = rawX - d.downX, dy = rawY - d.downY;
+                if (Math.hypot(dx, dy) < Math.max(6f, density * 4f)) return true;
+                d.started = true;
+            }
+            Rect r = new Rect(d.start);
+            resizeDelta(r, d.mode, rawX - d.downX, rawY - d.downY);
+            clampResize(e, r, d.mode);
+            applyLive(e, r);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            interaction = null;
+            if (d.started) {
+                e.maximized = false;
+                e.maxRestore = null;
+                finishGeometry(e);
+            }
+            return true;
+        }
+        return true;
+    }
+
+    private static void resizeDelta(Rect r, int mode, float dx, float dy) {
+        int ddx = Math.round(dx), ddy = Math.round(dy);
+        if (mode == M_LEFT || mode == M_TOP_LEFT || mode == M_BOTTOM_LEFT) r.left += ddx;
+        if (mode == M_RIGHT || mode == M_TOP_RIGHT || mode == M_BOTTOM_RIGHT) r.right += ddx;
+        if (mode == M_TOP || mode == M_TOP_LEFT || mode == M_TOP_RIGHT) r.top += ddy;
+        if (mode == M_BOTTOM || mode == M_BOTTOM_LEFT || mode == M_BOTTOM_RIGHT) r.bottom += ddy;
+    }
+
+    private static void clampResize(Entry e, Rect r, int mode) {
+        boolean left = mode == M_LEFT || mode == M_TOP_LEFT || mode == M_BOTTOM_LEFT;
+        boolean right = mode == M_RIGHT || mode == M_TOP_RIGHT || mode == M_BOTTOM_RIGHT;
+        boolean top = mode == M_TOP || mode == M_TOP_LEFT || mode == M_TOP_RIGHT;
+        boolean bottom = mode == M_BOTTOM || mode == M_BOTTOM_LEFT || mode == M_BOTTOM_RIGHT;
+        if (left) r.left = Math.min(Math.max(r.left, 0), r.right - e.minW);
+        if (right) r.right = Math.max(Math.min(r.right, workRight), r.left + e.minW);
+        if (top) r.top = Math.min(Math.max(r.top, 0), r.bottom - e.minH);
+        if (bottom) r.bottom = Math.max(Math.min(r.bottom, workBottom), r.top + e.minH);
+        // Whatever happens, never hand WindowManager an empty / inverted rect.
+        if (r.right <= r.left) r.right = r.left + e.minW;
+        if (r.bottom <= r.top) r.bottom = r.top + e.minH;
+    }
+
+    // ── logging ─────────────────────────────────────────────────────────────
+
+    private static void log(String msg) {
+        Log.i(TAG, msg);
+        System.out.println("chrome: " + msg);
+    }
+
+    private static void logThrottled(String msg) {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastOverlayErrorLog < 3000L) return;
+        lastOverlayErrorLog = now;
+        log(msg);
+    }
+}

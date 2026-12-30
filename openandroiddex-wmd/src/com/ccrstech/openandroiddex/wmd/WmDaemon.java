@@ -1,6 +1,7 @@
 package com.ccrstech.openandroiddex.wmd;
 
 import android.graphics.Rect;
+import android.os.Looper;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -68,6 +69,9 @@ import java.util.List;
  *   TOP <display>                             -> OK <task> <pkg> | OK -1 -   what is in front
  *   SHAPE <display> <name>                    -> OK <seq>    the pointer's shape there (CSS name)
  *   SHAPEWAIT <display> <seq> <ms>            -> OK <seq> <name>  …once it is not <seq> (PC)
+ *   CHROME <display>                          -> OK <display> Z50U Android-13 title bars/resize
+ *   CHROME OFF                                -> OK          tear chrome down, release strips
+ *   CHROME_EVENTS                             -> OK NONE | OK MIN <task>  queued chrome actions
  *   BYE                                       -> (closes)
  *   ERR <reason>                              on any failure
  *
@@ -124,6 +128,12 @@ public final class WmDaemon {
 
     public static void main(String[] args) {
         int port = args.length > 0 ? Integer.parseInt(args[0]) : PORT;
+        // The main thread must own a Looper for the Android-13 WindowChrome overlays
+        // (WindowManager views are bound to the calling thread's Looper). The socket
+        // accept loop runs on its own daemon thread; every connected client already gets
+        // a fresh thread, so no handler changes there.
+        Looper.prepareMainLooper();
+        WindowChrome.init();
         try {
             ServerSocket server = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
             System.out.println("wmd listening on 127.0.0.1:" + port + " uid=" + Wm.uid());
@@ -131,11 +141,22 @@ public final class WmDaemon {
             Thread watchdog = new Thread(WmDaemon::watchdog, "wmd-watchdog");
             watchdog.setDaemon(true);
             watchdog.start();
-            while (true) {
-                Socket client = server.accept();
-                client.setTcpNoDelay(true);   // a drag is many tiny writes; Nagle would batch them
-                new Thread(() -> serve(client), "wmd-client").start();
-            }
+            Thread accept = new Thread(() -> {
+                try {
+                    while (true) {
+                        Socket client = server.accept();
+                        client.setTcpNoDelay(true);   // a drag is many tiny writes; Nagle would batch them
+                        new Thread(() -> serve(client), "wmd-client").start();
+                    }
+                } catch (Throwable t) {
+                    System.out.println("FATAL accept " + t);
+                    t.printStackTrace(System.out);
+                    System.exit(1);
+                }
+            }, "wmd-accept");
+            accept.setDaemon(true);
+            accept.start();
+            Looper.loop();
         } catch (Throwable t) {
             System.out.println("FATAL " + t);
             t.printStackTrace(System.out);
@@ -266,6 +287,29 @@ public final class WmDaemon {
             case "PING":
                 out.println("OK " + Wm.uid());
                 return;
+
+            case "CHROME": {
+                if (a.length > 1 && "OFF".equalsIgnoreCase(a[1])) {
+                    WindowChrome.stop();
+                    out.println("OK");
+                    return;
+                }
+                int cd = a.length > 1 ? i(a, 1) : -1;
+                if (cd < 0) {
+                    out.println("ERR usage: CHROME <display> | CHROME OFF");
+                    return;
+                }
+                out.println(WindowChrome.enable(cd)
+                        ? "OK " + cd
+                        : "ERR chrome unavailable: " + WindowChrome.initError());
+                return;
+            }
+
+            case "CHROME_EVENTS": {
+                String ev = WindowChrome.nextEvent();
+                out.println(ev == null ? "OK NONE" : "OK " + ev);
+                return;
+            }
 
             case "DESKTOP": {
                 // Which display is the desktop? Answered from the task tree, not from

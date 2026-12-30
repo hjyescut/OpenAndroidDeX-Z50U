@@ -41,7 +41,21 @@ fork contributors and are licensed under GPL-3.0-or-later.
    `/dev/null` stdin for `am`/`settings`/`pm`/`appops`, accessibility rebinding,
    and keeping the uid-2000 wmd dex/log in `/data/local/tmp/z50u_openandroiddex`
    because `/data/adb` is root-only).
-4. `z50u/` helper scripts and test logs (new).
+4. `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/WindowChrome.java`
+   (new, v6): Android 13 / MyOS 13 window decorations drawn by the shell-uid
+   wmd daemon as `TYPE_NAVIGATION_BAR_PANEL` overlays — 44dp title bar (drag
+   handle, minimize, maximize/restore, close, double-tap maximize), 16dp
+   left/right/bottom resize edges, top-edge resize zone, work-area clamping,
+   caption-strip reservation via `setAppBounds`, and `MIN <taskId>` events
+   round-tripped to `CaptionService` so minimized windows stay pinned on the
+   taskbar. `WmDaemon.java` runs a main Looper for the overlay views, moves the
+   socket accept loop to a daemon thread and adds `CHROME <display>`,
+   `CHROME OFF`, `CHROME_EVENTS`; `WmClient.java` exposes those calls;
+   `CaptionService.java` arms chrome on ZTE/MyOS API 33 displays, drains
+   `CHROME_EVENTS` and calls `onMinimise()` from its existing minimised-task
+   map. No text is drawn with `Canvas.drawText` because app_process aborts on
+   Typeface there.
+5. `z50u/` helper scripts and test logs (new).
 
 ## Distribution compliance
 

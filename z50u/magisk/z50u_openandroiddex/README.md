@@ -24,8 +24,22 @@ to set several things over adb. This module applies them at boot:
    `com.ccrstech.openandroiddex.launcher/.LauncherActivity` on that display
    with root `am start --display <id>`.
 
-## MyOS 13 behaviour verified on NX712J (v1.1)
+## MyOS 13 behaviour verified on NX712J (v1.2)
 
+- **Android 13 window chrome (`WindowChrome`, v1.2).** Android 13 lacks
+  `AccessibilityService.attachAccessibilityOverlayToWindow` (API 34), and
+  MyOS 13's native freeform caption bar is dark/non-interactive on the
+  secondary display. `openandroiddex-wmd` now draws its own 44dp title bar
+  and 16dp resize edges as `TYPE_NAVIGATION_BAR_PANEL` overlay windows above
+  each freeform task: drag to move, drag left/right/bottom edges or top edge
+  to resize, right-hand buttons minimize / maximize-or-restore / close, and
+  double-tap the title bar to maximize/restore. The window manager reserves
+  the title-bar strip via `setAppBounds` so app content starts below it.
+  Verified on an Android 13 overlay display (2560×1440, 213dpi) with
+  Settings: move +100/+100, left/right/top/bottom/corner resize, maximize to
+  0,0–2560,1371, restore to exact prior rect, minimize → `MIN` event →
+  CaptionService hide, close → task removed, and daemon restart keeps the
+  maximized/restore state.
 - **App overlays are force-hidden on the secondary display.** MyOS marks
   `TYPE_APPLICATION_OVERLAY` windows on a secondary display
   `mForceHideNonSystemOverlayWindow=true`; the OAD drawer and taskbar therefore
@@ -48,8 +62,8 @@ to set several things over adb. This module applies them at boot:
 
 ## Install
 
-1. Install the fork APK (`OpenAndroidDeX-Z50U-debug-v4.apk`) normally or silently.
-2. Flash `z50u_openandroiddex_v1.1.zip` in Magisk (or copy the folder to
+1. Install the fork APK (`OpenAndroidDeX-Z50U-debug-v6.apk`) normally or silently.
+2. Flash `z50u_openandroiddex_v1.2.zip` in Magisk (or copy the folder to
    `/data/adb/modules/z50u_openandroiddex` and reboot).
 3. Reboot. Check logs:
    - `/data/adb/z50u_openandroiddex/oad.log`
@@ -89,10 +103,11 @@ unprivileged `shell` uid 2000; it could not read the dex or write its log from
 
 ## Notes / limits on Z50U MyOS 13
 
-- Android 13 cannot draw OpenAndroidDeX's custom window title bars
-  (`attachAccessibilityOverlayToWindow` is API 34); apps on the external
-  display use the platform's freeform caption bar. Resizing/moving works via
-  the system caption and/or taskbar `wmd` bounds commands.
+- Android 13 lacks OpenAndroidDeX's upstream accessibility-attached captions
+  (API 34); on Z50U MyOS 13 the fork's wmd `WindowChrome` title bar and resize
+  edges replace them for freeform tasks on displays > 0. The strip is
+  suppressed while the phone is on its keyguard (external display shows the
+  lock screen); unlock to use the window controls.
 - `hidden_api_policy` is read when an app process starts; the boot script sets
   it before the watcher launches the desktop. If the setting was missing when
   the Launcher process started, relaunch the desktop after the boot script
