@@ -24,6 +24,48 @@ to set several things over adb. This module applies them at boot:
    `com.ccrstech.openandroiddex.launcher/.LauncherActivity` on that display
    with root `am start --display <id>`.
 
+## MyOS 13 behaviour verified on NX712J (v16 / module v1.9, 2026-12-31)
+
+- **Ghost title bar after returning to the desktop — root cause fixed.** When
+  the OAD desktop task is raised above a freeform app, MyOS can leave that
+  app's `TaskInfo` visible (`LIST` showed `TASK 1 506 2 5 1 1 ...` below the
+  desktop task `TASK 0 500 ...`). The old `WindowChrome.pollOnce()` therefore
+  treated the covered app as still eligible and kept `OADChromeBar-<taskId>`
+  above the launcher. The same race happened after closing a foreground app
+  when another freeform app remained `visible=1` underneath the desktop.
+  `WindowChrome` now computes `desktopOnTop` from the first visible root task
+  (task list order is top-to-bottom, verified against `dumpsys activity
+  activities` and `LIST`) and takes down every app chrome window while the
+  desktop is on top, regardless of a stale `visible=true`.
+- **State-preserving suppression.** The `Entry` stays in the map with
+  `suppressed=true` while its overlay views are detached. Fullscreen exit-pill
+  state, maximized/restore bounds, window bounds and task token survive a trip
+  to the desktop and reattach correctly when the app is brought back (verified:
+  freeform → desktop → restore, fullscreen → desktop → restore keeps only
+  `OADChromeFullExit`, maximized `0,0-2560,1371` survives both directions).
+- **Immediate task-stack callback (Android-Dex `TaskStackMonitor` idea).**
+  `Wm.registerTaskStackListener()` registers an `ITaskStackListener` bridge
+  through `ActivityTaskManager`; every AIDL callback wakes `WindowChrome` on its
+  main looper instead of waiting for the next 150 ms poll (the poll remains as
+  fallback). Logs show `task observer registered` / `task observer wakeup active`.
+- **No more orphan overlay handles.** `removeViews()` returns success/failure
+  and keeps failed handles; poll sweeps, close-button cleanup, ineligible
+  cleanup, desktop suppression and fullscreen transitions retry instead of
+  dropping the `Entry`. Pause/stop failures move to an orphan retry list.
+  `ensureViews()` detects partially built overlay sets and clears them before
+  rebuilding, so a failed detach cannot turn into an unreachable ghost bar.
+- **Real-device verification (Z50U MyOS 13, HDMI 2560×1440@213).** 红果 and
+  X浏览器 opened freeform: both title bars present. Raising desktop with
+  `FRONT 2 500` while both tasks stayed `visible=1`: log
+  `chrome desktop-on-top suppressed views=2 pending=0 kept=2`, `OADChrome*`
+  window count 0, screenshot shows a clean desktop with no ghost bars.
+  Restoring each app reattached exactly its four chrome windows. Closing
+  foreground 红果 left background X浏览器 `visible=1` below the desktop: its
+  chrome stayed suppressed until the taskbar icon raised it. Actual mouse
+  clicks on title-bar close and fullscreen/exit pills worked; closing the
+  maximized 红果 left the desktop task top and zero `OADChrome` windows.
+  The phone-side APK is unchanged (APK v15), only the bundled wmd dex is v16.
+
 ## MyOS 13 behaviour verified on NX712J (v1.4 / APK v8)
 
 - **TV <-> mirror, resolution/DPI, current-App cast and audio/keyboard (v1.4).**

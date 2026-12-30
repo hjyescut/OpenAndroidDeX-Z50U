@@ -2,8 +2,14 @@ package com.ccrstech.openandroiddex.wmd;
 
 import android.content.ComponentName;
 import android.graphics.Rect;
+import android.os.Binder;
 import android.os.IBinder;
+import android.os.Parcel;
+import android.os.RemoteException;
 
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -54,6 +60,51 @@ final class Wm {
                     "getService", new Class<?>[]{});
         }
         return atm;
+    }
+
+    /**
+     * v16: register an immediate task-stack change callback (Android-Dex TaskStackMonitor
+     * inspiration). ActivityTaskManager expects an ITaskStackListener binder; a plain
+     * dynamic proxy only implements the Java interface and its asBinder() has to return a
+     * real Binder. We hand it a tiny bridge whose onTransact treats every AIDL callback
+     * transaction as a wake-up signal. The actual reconciliation still runs on wmd's main
+     * thread; WindowChrome keeps its 150 ms poll as the fallback if registration is refused.
+     */
+    static Object registerTaskStackListener(final Runnable onChange) {
+        try {
+            final Object service = atm();
+            final Class<?> iface = Class.forName("android.app.ITaskStackListener");
+            final Binder bridge = new Binder() {
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                        throws RemoteException {
+                    if (code >= IBinder.FIRST_CALL_TRANSACTION
+                            && code <= IBinder.LAST_CALL_TRANSACTION) {
+                        if (onChange != null) onChange.run();
+                        return true;
+                    }
+                    return super.onTransact(code, data, reply, flags);
+                }
+            };
+            InvocationHandler handler = new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("asBinder".equals(method.getName())) return bridge;
+                    Class<?> rt = method.getReturnType();
+                    if (rt == boolean.class) return false;
+                    if (rt == int.class) return 0;
+                    if (rt == long.class) return 0L;
+                    return null;
+                }
+            };
+            Object listener = Proxy.newProxyInstance(iface.getClassLoader(),
+                    new Class<?>[]{iface}, handler);
+            Refl.callSig(service, "registerTaskStackListener",
+                    new Class<?>[]{iface}, listener);
+            return listener;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     static Object organizer() {

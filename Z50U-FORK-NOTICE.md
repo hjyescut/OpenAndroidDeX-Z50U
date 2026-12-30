@@ -119,6 +119,34 @@ fork contributors and are licensed under GPL-3.0-or-later.
    - `z50u/magisk/z50u_openandroiddex/bin/oadctl.sh` and `module.prop`
      (modified): copy `bin/oad-mouse` to the runtime directory on start;
      module v1.7 / versionCode 8.
+8. v12–v16 regression fixes (all under GPL-3.0-or-later):
+   - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/WindowChrome.java`
+     (modified): v12 opaque caption background (`0xFF1A1F29`); v16 desktop-on-top
+     ground-truth detection that suppresses app chrome while keeping each
+     suppressed `Entry`'s fullscreen/maximized/bounds state, retryable
+     `removeViews()` with orphan-entry retirement, partial-overlay cleanup in
+     `ensureViews()`, guarded fullscreen transitions, and registration of an
+     immediate task-stack wakeup observer.
+   - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/Wm.java`
+     (modified): v16 `registerTaskStackListener()` — an `ITaskStackListener`
+     dynamic proxy whose `asBinder()` returns a Binder bridge, so
+     `ActivityTaskManager` task-stack callbacks wake `WindowChrome` immediately
+     (the 150 ms poll remains as fallback).
+   - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/WmDaemon.java`
+     (modified): v12 `PULLAPP` resets bounds/appBounds to the phone display
+     (vertical `Rect(0,0-1116,2480)`) after pulling an app back; other v12–v15
+     daemon changes are in the history of this file.
+   - `openandroiddex-launcher/app/src/main/java/com/ccrstech/openandroiddex/launcher/PhoneCastBar.java`
+     (modified): v12 cast-tab fail-hide after 3 failed wmd polls.
+   - `openandroiddex-launcher/app/src/main/java/com/ccrstech/openandroiddex/launcher/CaptionService.java`
+     and `LauncherActivity.java` (modified): v13/v14 drawer clear-old-desktop
+     flow (`DESKTOP_CLEAR_FOR_DRAWER`) to avoid old-task ghost chrome, and v15
+     standalone `ACTION_RUNNING` taskbar icon sync.
+   - `openandroiddex-launcher/app/build.gradle` (modified): Z50U fork version
+     `0.3.41-z50u.15` / versionCode 351 (APK v15; unchanged by v16).
+   - `z50u/magisk/z50u_openandroiddex/` (modified): `module.prop` v1.9 /
+     versionCode 10, `openandroiddex-wmd.dex` rebuilt from the v16 wmd sources
+     (537892 bytes), module README updated. APK v15 remains the current APK.
 
 ## Distribution compliance
 

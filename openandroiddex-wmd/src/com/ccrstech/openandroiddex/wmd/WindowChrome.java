@@ -142,17 +142,55 @@ final class WindowChrome {
     // missed it and the bar stayed until the app was force-stopped. Deadline lets a
     // failed close fall back to normal tracking.
     private static final java.util.HashMap<Integer, Long> closingUntil = new java.util.HashMap<>();
+    /** v16: entries whose removal failed during pause/stop; retried until all handles are gone. */
+    private static final ArrayList<Entry> orphanEntries = new ArrayList<>();
     private static final ArrayDeque<String> pendingEvents = new ArrayDeque<>();
     private static Interaction interaction;
     private static long lastOverlayErrorLog;
+    // v16: immediate reconcile on task-stack changes (fallback is still the 150 ms POLL).
+    private static Object taskObserver;
+    private static boolean taskObserverTried;
+    private static int taskKickCount;
+    /** v16: whether the desktop launcher is the topmost visible root task on the display. */
+    private static boolean desktopWasOnTop;
 
     private WindowChrome() {
     }
+
+    /** v16: ask ATM for task-stack callbacks once; polling keeps working if it is refused. */
+    private static void registerTaskObserverLocked() {
+        if (taskObserver != null || taskObserverTried || main == null) return;
+        taskObserverTried = true;
+        taskObserver = Wm.registerTaskStackListener(new Runnable() {
+            @Override
+            public void run() {
+                if (main == null) return;
+                main.removeCallbacks(TASK_KICK);
+                main.post(TASK_KICK);
+            }
+        });
+        if (taskObserver != null) log("task observer registered");
+        else log("task observer unavailable; polling only");
+    }
+
+    private static final Runnable TASK_KICK = new Runnable() {
+        @Override
+        public void run() {
+            if (!enabled) return;
+            if (taskKickCount++ == 0) log("task observer wakeup active");
+            try {
+                pollOnce();
+            } catch (Throwable t) {
+                logThrottled("task kick: " + t);
+            }
+        }
+    };
 
     /** Called once on the wmd main thread, after Looper.prepareMainLooper(). */
     static void init() {
         try {
             main = new Handler(Looper.getMainLooper());
+            registerTaskObserverLocked();
             // ActivityThread.systemMain() in an app_process started as uid 2000 gives us
             // a system Context; com.android.shell's package context is what makes
             // WindowManager/AppOps treat the overlay as shell's (probe verified visible).
@@ -243,6 +281,7 @@ final class WindowChrome {
         long now = SystemClock.uptimeMillis();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
+            if (e.suppressed) continue;
             if (e.fullscreen) {
                 layoutOverlays(e);
                 continue;
@@ -304,6 +343,7 @@ final class WindowChrome {
         long now = SystemClock.uptimeMillis();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
+            if (e.suppressed) continue;
             if (e.fullscreen) {
                 layoutOverlays(e);
                 continue;
@@ -418,6 +458,7 @@ final class WindowChrome {
         topEdgePx = Math.max(8, Math.round(TOP_EDGE_DP * density));
         cornerPx = Math.max(edgePx, Math.round(CORNER_DP * density));
         computeWorkLocked(navBottomInsetLocked());
+        retireOrphanEntriesLocked();
 
         // Only the external/built-in displays wear the system keyguard. An overlay/virtual
         // display (used by tests and scrcpy) does not, so do not suppress chrome there
@@ -437,6 +478,7 @@ final class WindowChrome {
         enabled = true;
         paused = false;
         interaction = null;
+        desktopWasOnTop = false;
         entries.clear();
         strippedIds.clear();
         closingUntil.clear();
@@ -454,9 +496,13 @@ final class WindowChrome {
     private static void stopLocked() {
         enabled = false;
         main.removeCallbacks(POLL);
+        main.removeCallbacks(TASK_KICK);
         interaction = null;
         clearAllStrips();
-        for (int i = 0; i < entries.size(); i++) removeViews(entries.valueAt(i));
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (!removeViews(e)) orphanEntries.add(e);
+        }
         entries.clear();
         strippedIds.clear();
         closingUntil.clear();
@@ -465,6 +511,7 @@ final class WindowChrome {
         windowManager = null;
         displayId = -1;
         paused = false;
+        desktopWasOnTop = false;
     }
 
     /** Remove all chrome while the display is off or the phone is on its keyguard. */
@@ -473,10 +520,26 @@ final class WindowChrome {
         paused = true;
         interaction = null;
         clearAllStrips();
-        for (int i = 0; i < entries.size(); i++) removeViews(entries.valueAt(i));
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (!removeViews(e)) orphanEntries.add(e);
+        }
         entries.clear();
         strippedIds.clear();
         closingUntil.clear();
+        desktopWasOnTop = false;
+    }
+
+    /** v16: retry overlays that WindowManager refused to detach earlier (never leak handles). */
+    private static void retireOrphanEntriesLocked() {
+        if (orphanEntries.isEmpty()) return;
+        for (int i = orphanEntries.size() - 1; i >= 0; i--) {
+            Entry e = orphanEntries.get(i);
+            if (removeViews(e)) {
+                orphanEntries.remove(i);
+                log("chrome retired orphan task=" + e.taskId);
+            }
+        }
     }
 
     private static void clearAllStrips() {
@@ -527,7 +590,7 @@ final class WindowChrome {
         HashSet<Integer> wasFull = new HashSet<>();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
-            if (e.fullscreen) continue;
+            if (e.suppressed || e.fullscreen) continue;
             if (e.maximized || (e.bounds.left <= oldWorkLeft + 2
                     && e.bounds.top <= oldWorkTop + 2
                     && e.bounds.right >= oldWorkRight - 2
@@ -549,6 +612,7 @@ final class WindowChrome {
         long now = SystemClock.uptimeMillis();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
+            if (e.suppressed) continue;
             if (e.fullscreen) {
                 layoutOverlays(e);
                 continue;
@@ -585,6 +649,7 @@ final class WindowChrome {
 
     private static void pollOnce() {
         if (display == null || windowManager == null) return;
+        retireOrphanEntriesLocked();
         long pollNow = SystemClock.uptimeMillis();
         if (interaction != null && pollNow - interaction.lastTouchAt > 12000L) {
             // A touch stream can end without ACTION_UP/CANCEL when MyOS moves or removes
@@ -627,6 +692,23 @@ final class WindowChrome {
         Set<Integer> present = new HashSet<>();
         for (Wm.TaskRec t : tasks) present.add(t.taskId);
 
+        // v16: the launcher task is an opaque, full-display window. When it is the first
+        // visible root task (top-to-bottom order verified by LIST/dumpsys), any still-listed
+        // background app is behind it: its caption bar must be down even if MyOS leaves the
+        // app's TaskInfo visible for a transition or a stale drawer state. This is the
+        // ground-truth guard that removes the OADChrome overlay left above the desktop.
+        boolean desktopOnTop = false;
+        for (Wm.TaskRec t : tasks) {
+            if (!t.visible) continue;
+            desktopOnTop = isDesktopTask(t);
+            break;
+        }
+        if (desktopOnTop != desktopWasOnTop) {
+            desktopWasOnTop = desktopOnTop;
+            if (desktopOnTop) log("chrome suppressed: desktop on top");
+            else log("chrome active: desktop behind");
+        }
+
         // v11: reconcile by the UNION of entries and strippedIds, not strippedIds alone.
         // ensureViews() adds overlay windows before applyStrip() records an id; if the
         // strip fails (stale token right after a close/hide race) or a task vanishes
@@ -636,14 +718,19 @@ final class WindowChrome {
         for (int i = 0; i < entries.size(); i++) tracked.add(entries.keyAt(i));
         for (Integer id : tracked) {
             if (present.contains(id)) continue;
-            strippedIds.remove(id);
-            closingUntil.remove(id);
             Entry e = entries.get(id);
             if (e != null) {
-                removeViews(e);
+                // v16: keep the entry while any overlay removal fails; dropping it here
+                // after swallowing the exception was the one-way leak to a ghost bar.
+                if (!removeViews(e)) {
+                    logThrottled("sweep retry task=" + id);
+                    continue;
+                }
                 entries.remove(id);
                 log("chrome swept vanished task=" + id);
             }
+            strippedIds.remove(id);
+            closingUntil.remove(id);
         }
         // Expire failed-close guards; while guarded, never re-add overlays for the dying task.
         if (!closingUntil.isEmpty()) {
@@ -654,12 +741,41 @@ final class WindowChrome {
             }
         }
 
+        // v16: desktop is on top. Take down every app-chrome window while keeping its
+        // Entry as a suppressed state holder (fullscreen/maximized/bounds/token survive
+        // a trip to the desktop). Even if a task still claims visible=true, its chrome
+        // stays down until it is the top visible task again; that makes home/drawer/
+        // close transitions idempotent and stops OADChromeBar lingering over the desktop.
+        if (desktopOnTop) {
+            int hidden = 0, pending = 0;
+            for (int i = 0; i < entries.size(); i++) {
+                Entry e = entries.valueAt(i);
+                boolean hadViews = e.bar != null || e.leftEdge != null || e.rightEdge != null
+                        || e.bottomEdge != null || e.fullExit != null;
+                if (!hadViews) {
+                    e.suppressed = true;
+                    continue;
+                }
+                if (!removeViews(e)) {
+                    pending++;
+                    logThrottled("desktop cleanup retry task=" + e.taskId);
+                    continue;
+                }
+                e.suppressed = true;
+                hidden++;
+            }
+            if (hidden > 0 || pending > 0) {
+                log("chrome desktop-on-top suppressed views=" + hidden
+                        + " pending=" + pending + " kept=" + entries.size());
+            }
+        }
+
         for (Wm.TaskRec t : tasks) {
             if (closingUntil.containsKey(t.taskId)) {
                 Entry oldClose = entries.get(t.taskId);
                 if (oldClose != null) {
-                    removeViews(oldClose);
-                    entries.remove(t.taskId);
+                    if (removeViews(oldClose)) entries.remove(t.taskId);
+                    else logThrottled("close cleanup retry task=" + t.taskId);
                 }
                 continue;
             }
@@ -670,18 +786,23 @@ final class WindowChrome {
                 // not a user window: no caption strip, clamp or exit pill.
                 Entry oldMirror = entries.get(t.taskId);
                 if (oldMirror != null) {
-                    removeViews(oldMirror);
-                    entries.remove(t.taskId);
+                    if (removeViews(oldMirror)) entries.remove(t.taskId);
                 }
                 enforceMirrorInputFull(t);
                 continue;
             }
-            boolean eligible = (t.visible || overlayTestDisplay) && t.windowingMode == 5 && !isDesktopTask(t);
+            if (isDesktopTask(t)) {
+                Entry oldDesktop = entries.get(t.taskId);
+                if (oldDesktop != null && removeViews(oldDesktop)) entries.remove(t.taskId);
+                continue;
+            }
+            if (desktopOnTop) continue;     // covered by the desktop: no app chrome at all
+            boolean eligible = (t.visible || overlayTestDisplay) && t.windowingMode == 5;
             if (!eligible) {
                 Entry old = entries.get(t.taskId);
                 if (old != null) {
-                    removeViews(old);
-                    entries.remove(t.taskId);
+                    if (removeViews(old)) entries.remove(t.taskId);
+                    else logThrottled("ineligible cleanup retry task=" + t.taskId);
                 }
                 // A task that is merely minimised (hidden) keeps its strip while hidden; a
                 // task that changed to fullscreen/non-freeform should be restored cleanly.
@@ -694,7 +815,10 @@ final class WindowChrome {
             if (e == null) {
                 e = newEntry(t, now);
                 entries.put(t.taskId, e);
-            } else if (e.fullscreen) {
+            } else {
+                e.suppressed = false;
+            }
+            if (e.fullscreen) {
                 // Full screen: the task owns the whole display and has no caption strip.
                 // Keep tracking its bounds/token, but never let the freeform clamp or the
                 // strip machinery pull it back above the taskbar.
@@ -729,7 +853,7 @@ final class WindowChrome {
         if (now > reflowUntil || interaction != null) return;
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
-            if (e.fullscreen) continue;
+            if (e.suppressed || e.fullscreen) continue;
             boolean wantMax = e.maximized || (reflowFit && isVideoPkg(e.pkg));
             if (!wantMax) continue;
             e.maximized = true;
@@ -782,12 +906,14 @@ final class WindowChrome {
     private static final class Entry {
         int taskId;
         Object token;
+        WindowManager wm;               // WindowManager the overlay views were added through
         String pkg = "";
         String activity = "";
         final Rect bounds = new Rect();
         Rect maxRestore;
         boolean maximized;
         boolean fullscreen;
+        boolean suppressed;                // chrome views detached while desktop is on top; state kept
         Rect fullRestore;                 // bounds to return to after full screen
         boolean fullRestoreMaximized;     // whether it was maximized before full screen
         int minW, minH;
@@ -1000,12 +1126,16 @@ final class WindowChrome {
 
     private static void enterFullscreen(Entry e) {
         if (e.fullscreen || e.token == null) return;
+        // Normal chrome would cover the app's own top strip; take it down first. If a
+        // handle refuses to detach, abort now and let the next poll retry, instead of
+        // adding the exit pill on top of a half-removed title bar.
+        if (!removeViews(e)) {
+            logThrottled("fullscreen cleanup retry task=" + e.taskId);
+            return;
+        }
         e.fullRestore = new Rect(e.bounds);
         e.fullRestoreMaximized = e.maximized;
         e.fullscreen = true;
-        // Normal chrome would cover the app's own top strip; take it down and show the
-        // floating exit pill instead.
-        removeViews(e);
         ensureExitChip(e);
         Rect full = new Rect(0, 0, realWidth, realHeight);
         try {
@@ -1065,9 +1195,14 @@ final class WindowChrome {
                 } catch (Throwable t) {
                     log("close " + e.taskId + ": " + t);
                 }
-                removeViews(e);
-                entries.remove(e.taskId);
-                strippedIds.remove(e.taskId);
+                if (removeViews(e)) {
+                    entries.remove(e.taskId);
+                    strippedIds.remove(e.taskId);
+                } else {
+                    // Keep the Entry so pollOnce retries the detach under the closing guard;
+                    // the old code dropped it here and left an unreachable ghost bar.
+                    logThrottled("close cleanup retry task=" + e.taskId);
+                }
                 break;
         }
     }
@@ -1094,8 +1229,19 @@ final class WindowChrome {
 
     private static boolean ensureViews(Entry e) {
         if (e.fullscreen) return ensureExitChip(e);
-        if (e.bar != null) return true;
+        if (e.bar != null && e.leftEdge != null && e.rightEdge != null && e.bottomEdge != null
+                && e.fullExit == null) {
+            return true;
+        }
+        // A previous add/remove partially failed: clear the surviving handles first, and
+        // if WindowManager still refuses, retry on the next poll rather than building a
+        // second set of overlays with stale views left behind.
+        if (e.bar != null || e.leftEdge != null || e.rightEdge != null || e.bottomEdge != null
+                || e.fullExit != null) {
+            if (!removeViews(e)) return false;
+        }
         if (windowManager == null || displayContext == null) return false;
+        e.wm = windowManager;
         try {
             int w = Math.max(1, e.bounds.width());
             int x = e.bounds.left, y = e.bounds.top;
@@ -1124,6 +1270,7 @@ final class WindowChrome {
     private static boolean ensureExitChip(Entry e) {
         if (e.fullExit != null) return true;
         if (windowManager == null || displayContext == null) return false;
+        e.wm = windowManager;
         try {
             e.fullExit = new FullscreenExitView(displayContext, e);
             e.fullExitLp = makeLp(1, 1, 0, 0, "OADChromeFullExit-" + e.taskId);
@@ -1137,19 +1284,50 @@ final class WindowChrome {
         }
     }
 
-    private static void removeViews(Entry e) {
-        if (windowManager != null) {
-            for (View v : new View[]{e.bar, e.leftEdge, e.rightEdge, e.bottomEdge, e.fullExit}) {
+    /**
+     * Remove all five overlay windows. Returns true only when every non-null view was
+     * detached (or was already detached, IllegalArgumentException). v16: callers keep the
+     * Entry and retry when a real removal failure leaves a handle alive; previously this
+     * method swallowed the failure, nulled every field and the caller dropped the Entry,
+     * making the surviving OADChromeBar impossible to sweep.
+     */
+    private static boolean removeViews(Entry e) {
+        WindowManager wm = e.wm != null ? e.wm : windowManager;
+        if (wm != null) {
+            View[] views = {e.bar, e.leftEdge, e.rightEdge, e.bottomEdge, e.fullExit};
+            View[] kept = new View[views.length];
+            boolean ok = true;
+            for (int i = 0; i < views.length; i++) {
+                View v = views[i];
                 if (v == null) continue;
                 try {
-                    windowManager.removeViewImmediate(v);
-                } catch (Throwable ignored) {
+                    wm.removeViewImmediate(v);
+                } catch (IllegalArgumentException gone) {
+                    // Already detached (e.g. WindowManager tore it down with its display).
+                } catch (Throwable t) {
+                    logThrottled("remove overlay: " + t);
+                    kept[i] = v;
+                    ok = false;
                 }
             }
+            e.bar = (TitleBarView) kept[0];
+            e.leftEdge = (EdgeView) kept[1];
+            e.rightEdge = (EdgeView) kept[2];
+            e.bottomEdge = (EdgeView) kept[3];
+            e.fullExit = (FullscreenExitView) kept[4];
+            if (e.bar == null) { e.barLp = null; e.lpBarW = 0; e.lpBarH = 0; e.lpBarX = 0; e.lpBarY = 0; }
+            if (e.leftEdge == null) e.leftLp = null;
+            if (e.rightEdge == null) e.rightLp = null;
+            if (e.bottomEdge == null) e.bottomLp = null;
+            if (e.fullExit == null) e.fullExitLp = null;
+            if (ok) e.wm = null;
+            return ok;
         }
-        e.bar = null; e.leftEdge = null; e.rightEdge = null; e.bottomEdge = null;
-        e.barLp = null; e.leftLp = null; e.rightLp = null; e.bottomLp = null;
-        e.fullExit = null; e.fullExitLp = null;
+        if (e.bar != null || e.leftEdge != null || e.rightEdge != null
+                || e.bottomEdge != null || e.fullExit != null) {
+            return false;       // no WindowManager to detach through; keep retrying later
+        }
+        return true;
     }
 
     private static void layoutOverlays(Entry e) {
