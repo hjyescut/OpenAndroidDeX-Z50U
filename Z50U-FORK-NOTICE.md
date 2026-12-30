@@ -24,9 +24,11 @@ fork contributors and are licensed under GPL-3.0-or-later.
 2. `openandroiddex-launcher/app/src/main/java/com/ccrstech/openandroiddex/launcher/LauncherActivity.java`
    (modified): calls `Z50UCompat.prepareStandalone(this)` in `onCreate`,
    delegates the freeform-mode reflection in `shapeForDesktop` to
-   `Z50UCompat.applyFreeformWindowingMode`, hides/rejects app overlays on a
-   MyOS secondary display and routes the taskbar through `CaptionService`'s
-   accessibility overlay (with in-activity fallback), and restores the desktop
+   `Z50UCompat.applyFreeformWindowingMode`, keeps the taskbar inside the desktop
+   Activity on a MyOS secondary display (MyOS composites every overlay —
+   including `TYPE_ACCESSIBILITY_OVERLAY` — under the opaque desktop there, so
+   the taskbar sent to CaptionService was invisible; freeform apps still reserve
+   `bottomChrome()` and leave the in-activity strip visible), and restores the desktop
    task to full display bounds via `wmd` (`ensureMyOsDesktopBounds`) after
    MyOS shrinks it when the first freeform window opens.
 3. `z50u/magisk/z50u_openandroiddex/` (new): Magisk module

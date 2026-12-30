@@ -1868,16 +1868,22 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                     + "untrusted) — the taskbar goes inside the desktop instead");
             return false;
         }
-        if (!onPhone() && addTaskbarToCaptionService()) return true;
-        // MyOS 13 marks app-overlay windows on a secondary display as
-        // force-hidden; the accessibility overlay tried above is the only
-        // window that stays visible there. Fall back to the in-activity bar
-        // and let captionServiceChanged() re-seat it when the service binds.
-        if (!onPhone() && Z50UCompat.isMyOsSecondaryDisplay(getDisplay())) {
-            DexLog.warn("taskbar", "[z50u] app overlay hidden on this MyOS display — "
-                    + "taskbar falls back to the activity until CaptionService is up");
+        // MyOS 13 on the Z50U also composites overlays under the desktop on a
+        // secondary display: WindowManager reports the TYPE_ACCESSIBILITY_OVERLAY
+        // as visible at layer 311000, but SurfaceFlinger parents its WindowToken
+        // under WindowedMagnification (z 0) while the desktop task sits in the
+        // FullscreenMagnification/DefaultTaskDisplayArea branch above it. The
+        // buffer is drawn and then covered by the opaque LauncherActivity, which
+        // is exactly the missing taskbar seen on the external monitor. Keep the
+        // bar inside the activity; apps launched here reserve bottomChrome(), so
+        // the strip stays visible below freeform windows. CaptionService remains
+        // enabled for window tracking/minimise, but must not host the taskbar.
+        if (Z50UCompat.isMyOsSecondaryDisplay(getDisplay())) {
+            DexLog.warn("taskbar", "[z50u] overlay is composited under the desktop on this MyOS display — "
+                    + "taskbar stays inside the activity");
             return false;
         }
+        if (!onPhone() && addTaskbarToCaptionService()) return true;
         if (!android.provider.Settings.canDrawOverlays(this)) {
             DexLog.warn("taskbar", "no overlay permission yet — app windows will cover the bar");
             return false;
@@ -1983,6 +1989,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
     private void retakeTaskbarWindow() {
         if (isFinishing() || isDestroyed() || taskbarView == null || onPhone()) return;
+        // On the Z50U's MyOS secondary display the taskbar deliberately stays
+        // inside the activity (overlays are composited under the desktop), so
+        // CaptionService coming up or going away must not move it.
+        if (Z50UCompat.isMyOsSecondaryDisplay(getDisplay())) return;
         CaptionService service = CaptionService.live();
         // Settled on the service that is up now — by instance: a restart can
         // land both of its ends before this runs — or, with none up, on no
