@@ -218,3 +218,26 @@ unprivileged `shell` uid 2000; it could not read the dex or write its log from
   focus chips switch the keyboard/input focus and are honoured by wmd's phone
   key injection. Physical mouse pointer behaviour depends on MyOS's multi-display
   policy.
+
+## v1.8 / APK v12–v15 / commit dc07ba9 (2026-12-30)
+
+- `wmd` dex 533580 bytes, SHA256 `8a2edbbcfdabdcab03f2c6b8de5cce3fa04d48b001f12910286f183d8dfb9e26`:
+  - `PULLAPP` now resets the moved task's bounds to the phone's portrait size after
+    `moveTaskToDisplay(…, 0)` (previously it kept the external 2560×1371 bounds and
+    Hongguo rendered as a cropped landscape strip above a black area).
+  - `WindowChrome` caption bar is opaque (`0xFF1A1F29`); the old 90% alpha bar let
+    bright video/title text bleed through behind the window buttons.
+- APK v15 (`0.3.41-z50u.15`, versionCode 351): right-edge "投屏" tab hides when
+  wmd is unreachable for 3 polls (stop-wmd test: handle count 0; recovers after
+  start-wmd); opening the app drawer now always sends `DESKTOP_CLEAR_FOR_DRAWER`
+  so an old maximised app is hidden and cannot leave a ghost title bar after
+  closing a newly launched app; `CaptionService` publishes visible app packages
+  over `ACTION_RUNNING` when there is no PC heartbeat, so closing an app removes
+  its standalone taskbar icon immediately (verified Douyin close/minimise/restore
+  and Bilibili launch/close).
+- Not changed / known limits: MyOS hides the phone status bar in HDMI desktop
+  mode (not OAD); when a maximised app sits at y=0–1371 the system expands its
+  touchable region 39 px downward over the centred taskbar buttons, so tap the
+  lower part of the taskbar (y≈1426 at 2560×1440) or minimise first; Douyin's own
+  channel strip is slightly clipped at windowed/maximised sizes; physical HDMI
+  unplug and a full reboot were not repeated remotely.
