@@ -33,7 +33,10 @@ fork contributors and are licensed under GPL-3.0-or-later.
    MyOS shrinks it when the first freeform window opens, and (v7) performs a
    wmd `FORCESTOP <pkg>` before a fresh freeform launch of a non-protected app
    so an existing phone-screen task cannot be migrated to the external display
-   with a full-screen `TYPE_PRESENTATION` overlay that intercepts touches.
+   with a full-screen `TYPE_PRESENTATION` overlay that intercepts touches; (v8)
+   the phone-side cast action forces a fresh desktop copy with launch bounds even
+   when taskbar bookkeeping is stale, so dragging the phone's fullscreen task is
+   avoided.
 3. `z50u/magisk/z50u_openandroiddex/` (new): Magisk module
    `z50u_openandroiddex` that provides the PC-side glue OpenAndroidDeX normally
    needs over adb for standalone mode: sets `hidden_api_policy=1`, grants
@@ -61,6 +64,33 @@ fork contributors and are licensed under GPL-3.0-or-later.
    map. No text is drawn with `Canvas.drawText` because app_process aborts on
    Typeface there.
 5. `z50u/` helper scripts and test logs (new).
+6. v8 TV / mirror / audio / keyboard work (all under GPL-3.0-or-later):
+   - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/DisplayMirror.java`
+     (new): TV desktop vs external-display mirroring of the phone layer,
+     external touch/key forwarding into the phone, logical TV size / DPI /
+     video-fit overscan, pending-bounds restoration of the desktop task after
+     size or density changes, and mirror-input touch mapping.
+   - `WindowChrome.java` (modified): `refreshMetricsLocked()` recomputes the
+     work area when the logical display size or density changes, keeps
+     maximised windows and strips in sync, excludes the desktop shell from
+     chrome, and forces the transparent `MirrorInputActivity` touch-capture
+     window to cover the full logical display (MyOS otherwise places it in a
+     small default freeform window that would only capture touches there).
+   - `PhoneCastBar.java` (new): phone-side "正在投屏…" capsule and menu for
+     TV/镜像 mode switching, TV resolution presets and custom width/height,
+     DPI presets and custom DPI, video-fit toggle, casting the current phone
+     app to the external display, and a focus keeper that restores external
+     display focus after phone touches so a physical keyboard/mouse keeps
+     going to the TV display.
+   - `MirrorInputActivity.java` (new): transparent full-display touch-capture
+     Activity used in mirror mode when MyOS rejects external accessibility
+     overlays.
+   - `WmDaemon.java`, `Audio.java`, `WmClient.java`, `CaptionService.java`,
+     `Z50UCompat.java`, `AndroidManifest.xml`, `LauncherActivity.java`
+     (modified): new socket commands (`CASTSTATE`, `CASTMODE`, `CASTAPP`,
+     `TVFIT`, `TVSIZE`, `TVDPI`, `FOCUS`, `AUDIOOUT`, `CHROME`), audio output
+     switching and stream volume control, external-display Toast for the cast
+     confirmation, and standalone bridge setup.
 
 ## Distribution compliance
 

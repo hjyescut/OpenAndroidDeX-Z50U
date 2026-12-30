@@ -57,6 +57,33 @@ final class ScreenMirror {
         if (before != null) before.release();
     }
 
+    /**
+     * Draw the phone's screen through SurfaceFlinger, fitted into {@code dest}
+     * inside the {@code w}x{@code h} surface. Used by the Z50U external mirror
+     * mode, where the phone's portrait picture must stay in proportion on a
+     * landscape TV instead of being stretched to the whole panel. Always takes
+     * the SurfaceFlinger path: Android 13 has no DisplayManager mirror overload,
+     * and a VirtualDisplay would fill the surface edge to edge regardless.
+     */
+    synchronized void showFitted(PhoneScreen screen, Surface surface, int w, int h, Rect dest) {
+        if (surface == null) {
+            hide();
+            return;
+        }
+        Made before = made;
+        Made m = new Made();
+        try {
+            boolean secure = Build.VERSION.SDK_INT < 31;
+            m.token = (IBinder) Refl.callStatic(control(), "createDisplay", new Class<?>[]{String.class, boolean.class}, NAME, secure);
+            project(m.token, screen, surface, w, h, dest);
+            made = m;
+        } catch (Refl.WmError e) {
+            m.release();
+            throw new Refl.WmError("mirror display refused: " + e.getMessage());
+        }
+        if (before != null) before.release();
+    }
+
     /** Nothing is drawn, until the next {@link #show}. */
     synchronized void hide() {
         if (made != null) made.release();
@@ -91,12 +118,17 @@ final class ScreenMirror {
 
     /** SurfaceFlinger's display shows the screen's layers, the whole of them, fitted to our size. */
     private static void project(IBinder token, PhoneScreen screen, Surface surface, int w, int h) {
+        project(token, screen, surface, w, h, new Rect(0, 0, w, h));
+    }
+
+    /** As above, with the destination rectangle the picture is fitted into. */
+    private static void project(IBinder token, PhoneScreen screen, Surface surface, int w, int h, Rect dest) {
         Class<?> control = control();
         Refl.callStatic(control, "openTransaction", new Class<?>[]{});
         try {
             Refl.callStatic(control, "setDisplaySurface", new Class<?>[]{IBinder.class, Surface.class}, token, surface);
             Refl.callStatic(control, "setDisplayProjection", new Class<?>[]{IBinder.class, int.class, Rect.class, Rect.class},
-                    token, 0, new Rect(0, 0, screen.width, screen.height), new Rect(0, 0, w, h));
+                    token, 0, new Rect(0, 0, screen.width, screen.height), dest);
             Refl.callStatic(control, "setDisplayLayerStack", new Class<?>[]{IBinder.class, int.class}, token, screen.layerStack);
         } finally {
             Refl.callStatic(control, "closeTransaction", new Class<?>[]{});

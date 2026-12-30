@@ -993,6 +993,139 @@ public final class WmDaemon {
                 }
             }
 
+            // ── Z50U external TV / mirror controls ──────────────────────────
+            case "CASTSTATE": {
+                out.println(DisplayMirror.stateLine());
+                return;
+            }
+
+            case "CASTMODE": {
+                // CASTMODE TV | MIRROR
+                if (a.length < 2) {
+                    out.println("ERR usage: CASTMODE TV|MIRROR");
+                    return;
+                }
+                String reply;
+                try {
+                    reply = DisplayMirror.setMode(a[1]);
+                } catch (Throwable t) {
+                    reply = "ERR " + t;
+                }
+                out.println(reply);
+                return;
+            }
+
+            case "CASTAPP": {
+                // CASTAPP <pkg> — TV mode, desktop up on the external display,
+                // maximised cast done by the launcher when it gets the OK.
+                if (a.length < 2 || !PACKAGE.matcher(a[1]).matches()) {
+                    out.println("ERR bad package");
+                    return;
+                }
+                String reply;
+                try {
+                    reply = DisplayMirror.castApp(a[1]);
+                } catch (Throwable t) {
+                    reply = "ERR " + t;
+                }
+                out.println(reply);
+                return;
+            }
+
+            case "TVSIZE": {
+                // TVSIZE <w> <h> | TVSIZE 0 0 (reset to panel's own size)
+                if (a.length < 3) {
+                    out.println("ERR usage: TVSIZE <w> <h>");
+                    return;
+                }
+                String reply;
+                try {
+                    reply = DisplayMirror.size(i(a, 1), i(a, 2));
+                } catch (Throwable t) {
+                    reply = "ERR " + t;
+                }
+                out.println(reply);
+                return;
+            }
+
+            case "TVDPI": {
+                // TVDPI <dpi> | TVDPI 0 (reset)
+                if (a.length < 2) {
+                    out.println("ERR usage: TVDPI <dpi>");
+                    return;
+                }
+                String reply;
+                try {
+                    reply = DisplayMirror.dpi(i(a, 1));
+                } catch (Throwable t) {
+                    reply = "ERR " + t;
+                }
+                out.println(reply);
+                return;
+            }
+
+            case "TVFIT": {
+                // TVFIT 0|1 — over-scan zoom used by the video "去黑边" toggle.
+                if (a.length < 2) {
+                    out.println("ERR usage: TVFIT 0|1");
+                    return;
+                }
+                String reply;
+                try {
+                    reply = DisplayMirror.setFit("1".equals(a[1]) || "on".equalsIgnoreCase(a[1]));
+                } catch (Throwable t) {
+                    reply = "ERR " + t;
+                }
+                out.println(reply);
+                return;
+            }
+
+            case "MIRRORTOUCH": {
+                // MIRRORTOUCH <want 0|1> <extX> <extY>
+                if (a.length < 4) {
+                    out.println("ERR usage: MIRRORTOUCH <want> <x> <y>");
+                    return;
+                }
+                out.println(DisplayMirror.touch(i(a, 1), i(a, 2), i(a, 3)));
+                return;
+            }
+
+            case "MIRRORKEY": {
+                // MIRRORKEY <down 0|1> <keycode> [meta]
+                if (a.length < 3) {
+                    out.println("ERR usage: MIRRORKEY <down> <code> [meta]");
+                    return;
+                }
+                out.println(DisplayMirror.key(i(a, 1) != 0, i(a, 2), a.length > 3 ? i(a, 3) : 0));
+                return;
+            }
+
+            case "AUDIOOUT": {
+                // AUDIOOUT STATUS | SPEAKER | HDMI | AUTO
+                String what = a.length > 1 ? a[1].toUpperCase() : "STATUS";
+                try {
+                    if ("SPEAKER".equals(what)) Audio.setForceUse(1);
+                    else if ("HDMI".equals(what) || "AUTO".equals(what)) Audio.setForceUse(0);
+                    else if (!"STATUS".equals(what)) {
+                        out.println("ERR usage: AUDIOOUT STATUS|SPEAKER|HDMI");
+                        return;
+                    }
+                    int force = Audio.forceUse();
+                    StringBuilder types = new StringBuilder();
+                    try {
+                        for (int t : Audio.playingTypes()) {
+                            if (types.length() > 0) types.append(',');
+                            types.append(t);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    out.println("OK " + force + " " + types);
+                } catch (Throwable t) {
+                    out.println("ERR audioout: " + t);
+                }
+                return;
+            }
+
             case "MOVEDISPLAY": {
                 // Take a task back. Deliberately addressed by task id and NOT routed
                 // through taskById: the whole point is that the task is no longer on the
@@ -1503,6 +1636,9 @@ public final class WmDaemon {
             } catch (InterruptedException e) {
                 return;
             }
+            // Keep the Z50U mirror overlay in step with hot-plug, rotation and
+            // resolution changes (also re-creates the SF layer after an HDMI reset).
+            DisplayMirror.tick();
             // A panel we blanked must not outlive the desktop that asked for it, and
             // this tick is the only thing that can notice: a shutdown hook was tried and
             // does not fire — ART leaves SIGTERM to the kernel, so `pkill` takes this
@@ -1875,7 +2011,7 @@ public final class WmDaemon {
     }
 
     /** Run a shell command with this process's own authority, stdout back. */
-    private static String sh(String cmd) {
+    static String sh(String cmd) {
         if (cmd == null || cmd.trim().isEmpty()) return "";
         try {
             // Absolute: this process is exec'd by app_process, not by a login shell, and

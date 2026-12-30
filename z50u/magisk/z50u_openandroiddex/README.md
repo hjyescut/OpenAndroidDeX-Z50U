@@ -24,6 +24,23 @@ to set several things over adb. This module applies them at boot:
    `com.ccrstech.openandroiddex.launcher/.LauncherActivity` on that display
    with root `am start --display <id>`.
 
+## MyOS 13 behaviour verified on NX712J (v1.4 / APK v8)
+
+- **TV <-> mirror, resolution/DPI, current-App cast and audio/keyboard (v1.4).**
+  The phone-side `PhoneCastBar` menu switches the external display between TV
+  desktop mode and a centered phone mirror (with touch forwarding through
+  `MirrorInputActivity`), applies resolution presets or a custom width/height,
+  applies DPI presets or a custom DPI, toggles video-fit overscan (~12.5%),
+  casts the foreground phone App to the external display maximized with a
+  TV-side confirmation Toast, switches audio output between phone speaker and
+  HDMI, adjusts media/ring volume, and keeps external display focus after a
+  phone touch so a USB keyboard/mouse keeps working. `WindowChrome` refreshes
+  its work area when the logical size/density changes and forces the mirror
+  touch-capture Activity to cover the whole logical display. Verified on the
+  real HDMI display: 1280x720@213, 1600x900@213, custom 1600x900, DPI 240,
+  native 2560x1440@213 restore, video-fit on/off, Douyin cast maximized with
+  no black bars, fullscreen exit pill, mirror tap forwarding and TV-mode return.
+
 ## MyOS 13 behaviour verified on NX712J (v1.3)
 
 - **Android 13 window chrome (`WindowChrome`, v1.3).** Android 13 lacks
@@ -73,8 +90,8 @@ to set several things over adb. This module applies them at boot:
 
 ## Install
 
-1. Install the fork APK (`OpenAndroidDeX-Z50U-debug-v7.apk`) normally or silently.
-2. Flash `z50u_openandroiddex_v1.3.zip` in Magisk (or copy the folder to
+1. Install the fork APK (`OpenAndroidDeX-Z50U-debug-v8.apk`) normally or silently.
+2. Flash `z50u_openandroiddex_v1.4.zip` in Magisk (or copy the folder to
    `/data/adb/modules/z50u_openandroiddex` and reboot).
 3. Reboot. Check logs:
    - `/data/adb/z50u_openandroiddex/oad.log`

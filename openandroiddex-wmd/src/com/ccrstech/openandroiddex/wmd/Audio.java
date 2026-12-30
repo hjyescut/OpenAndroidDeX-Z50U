@@ -162,6 +162,35 @@ final class Audio {
                 new Class<?>[]{AudioAttributes.class}, media));
     }
 
+    /** Which media outputs are playing now, as AudioDeviceInfo type numbers. */
+    static List<Integer> playingTypes() {
+        List<Integer> out = new ArrayList<>();
+        for (Object[] d : playing()) {
+            if (d[0] instanceof Integer) out.add((Integer) d[0]);
+        }
+        return out;
+    }
+
+    /**
+     * The legacy force-use switch for MEDIA: 1 = FORCE_SPEAKER, 0 = FORCE_NONE
+     * (the phone's own policy, which follows HDMI when a wired display is in).
+     * This is the switch the Z50U media-output helper already proved turns the
+     * sound between the handset and the monitor mid-playback. AudioSystem is
+     * hidden but a shell-uid app_process is allowed to reflect it, measured on
+     * this firmware with getForceUse/setForceUse.
+     */
+    static int forceUse() {
+        Object v = Refl.callStatic(Refl.cls("android.media.AudioSystem"),
+                "getForceUse", new Class<?>[]{int.class}, 1);
+        return v instanceof Integer ? (Integer) v : -1;
+    }
+
+    static void setForceUse(int cfg) {
+        Refl.callStatic(Refl.cls("android.media.AudioSystem"),
+                "setForceUse", new Class<?>[]{int.class, int.class}, 1, cfg);
+        System.out.println("audio: media force-use -> " + cfg);
+    }
+
     /** AudioDeviceAttributes, one or a list, as {type, address} pairs. */
     private static List<Object[]> devices(Object got) {
         List<Object[]> out = new ArrayList<>();

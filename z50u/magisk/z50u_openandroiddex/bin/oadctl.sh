@@ -99,6 +99,17 @@ setup_permissions() {
     # 1. Hidden API policy: freeform window shaping calls setLaunchWindowingMode.
     settings put global hidden_api_policy 1 >/dev/null 2>&1 \
         && log "hidden_api_policy=1" || log "WARN: could not set hidden_api_policy"
+    # 1b. Z50U: freeform windows on a secondary display ARE the system desktop
+    #     mode. With this 0 the external display only supports fullscreen tasks:
+    #     ActivityOptions.setLaunchWindowingMode(FREEFORM) is silently ignored,
+    #     apps (Douyin / X浏览器 / our own cast) go fullscreen and portrait apps
+    #     rotate the TV. Keep it 1. The 54 px framework DecorCaptionView that
+    #     desktop mode wraps around our own desktop task is removed in-app by
+    #     Z50UCompat.hideFreeformCaption(), so the taskbar stays flush at the
+    #     bottom with no system nav bar inset (v8).
+    settings put global force_desktop_mode_on_external_displays 1 >/dev/null 2>&1 \
+        && log "force_desktop_mode_on_external_displays=1" \
+        || log "WARN: could not set force_desktop_mode_on_external_displays"
     # 2. Draw over other apps (taskbar / app drawer overlays); MyOS 13 accepts the
     #    android: prefixed op name.
     if appops set "$PKG" android:system_alert_window allow >/dev/null 2>&1; then

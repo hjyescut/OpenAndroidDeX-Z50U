@@ -101,6 +101,8 @@ final class WindowChrome {
     private static boolean enabled;
     private static int displayId = -1;
     private static int realWidth, realHeight;
+    private static int mirrorTaskId = -1;
+    private static int mirrorTaskW, mirrorTaskH;
     private static int barPx, edgePx, topEdgePx, cornerPx;
     private static int workRight, workBottom;
     private static float density;
@@ -320,6 +322,64 @@ final class WindowChrome {
 
     // ── task polling (main thread) ───────────────────────────────────────────
 
+    /**
+     * Follow the external display's current logical size / density. TV resolution presets,
+     * custom sizes, DPI changes and the video-fit overscan all change realWidth/Height or
+     * density at runtime. Without this, a daemon that came up at another size keeps stale
+     * workRight/workBottom and clamps every new freeform window to the old screen size
+     * (observed: 抖音 cast clamped to 1600x831 while the TV was 2240x1260).
+     */
+    private static void refreshMetricsLocked() {
+        if (display == null || windowManager == null) return;
+        DisplayMetrics dm = new DisplayMetrics();
+        display.getRealMetrics(dm);
+        int w = dm.widthPixels, h = dm.heightPixels;
+        float dens = dm.density > 0 ? dm.density : 1f;
+        if (w <= 0 || h <= 0) return;
+        if (w == realWidth && h == realHeight && Math.abs(dens - density) < 0.001f) return;
+        density = dens;
+        realWidth = w;
+        realHeight = h;
+        barPx = Math.max(28, Math.round(CAPTION_DP * density));
+        edgePx = Math.max(10, Math.round(EDGE_DP * density));
+        topEdgePx = Math.max(8, Math.round(TOP_EDGE_DP * density));
+        cornerPx = Math.max(edgePx, Math.round(CORNER_DP * density));
+        int navBottom = 0;
+        try {
+            WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
+            WindowInsets insets = metrics.getWindowInsets();
+            navBottom = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.navigationBars()).bottom;
+        } catch (Throwable ignored) {
+        }
+        int taskbarPx = Math.round(TASKBAR_DP * density);
+        workRight = realWidth;
+        workBottom = Math.max(barPx * 2, realHeight - navBottom - taskbarPx);
+        log("resized display=" + displayId + " size=" + realWidth + "x" + realHeight
+                + " density=" + density + " bar=" + barPx + " workBottom=" + workBottom);
+        long now = SystemClock.uptimeMillis();
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (e.fullscreen) {
+                layoutOverlays(e);
+                continue;
+            }
+            Rect want = new Rect(e.bounds);
+            boolean changed = fitIntoWorkArea(e, want);
+            if (e.maximized) {
+                want.set(0, 0, workRight, workBottom);
+                changed = true;
+            }
+            if (changed && !want.equals(e.bounds)) {
+                e.ignorePollUntil = now + IGNORE_MS;
+                applyAnimated(e, want);
+            } else {
+                applyStrip(e, e.bounds, false);
+            }
+            layoutOverlays(e);
+        }
+    }
+
     private static final Runnable POLL = new Runnable() {
         @Override
         public void run() {
@@ -356,6 +416,7 @@ final class WindowChrome {
             paused = false;
             log("resuming chrome");
         }
+        refreshMetricsLocked();
 
         List<Wm.TaskRec> tasks;
         try {
@@ -384,6 +445,19 @@ final class WindowChrome {
         }
 
         for (Wm.TaskRec t : tasks) {
+            if (isMirrorInputTask(t)) {
+                // The transparent touch-capture activity must cover the whole external
+                // display; otherwise MyOS gives it a small default freeform window and
+                // touches outside that rectangle never reach the mirrored phone. It is
+                // not a user window: no caption strip, clamp or exit pill.
+                Entry oldMirror = entries.get(t.taskId);
+                if (oldMirror != null) {
+                    removeViews(oldMirror);
+                    entries.remove(t.taskId);
+                }
+                enforceMirrorInputFull(t);
+                continue;
+            }
             boolean eligible = (t.visible || overlayTestDisplay) && t.windowingMode == 5 && !isDesktopTask(t);
             if (!eligible) {
                 Entry old = entries.get(t.taskId);
@@ -431,8 +505,40 @@ final class WindowChrome {
         }
     }
 
+    private static boolean isMirrorInputTask(Wm.TaskRec t) {
+        return LAUNCHER_PKG.equals(t.pkg)
+                && "com.ccrstech.openandroiddex.launcher.MirrorInputActivity".equals(t.activity);
+    }
+
+    private static void enforceMirrorInputFull(Wm.TaskRec t) {
+        boolean full = t.bounds.left <= 0 && t.bounds.top <= 0
+                && t.bounds.right >= realWidth && t.bounds.bottom >= realHeight
+                && t.appBounds.top <= 0 && t.appBounds.left <= 0;
+        if (full && t.taskId == mirrorTaskId
+                && mirrorTaskW == realWidth && mirrorTaskH == realHeight) return;
+        if (t.token == null || realWidth <= 0 || realHeight <= 0) return;
+        try {
+            Rect fullRect = new Rect(0, 0, realWidth, realHeight);
+            Object wct = Wm.newTransaction();
+            Wm.setBounds(wct, t.token, fullRect);
+            Wm.setAppBounds(wct, t.token, new Rect(fullRect));
+            Wm.transition(wct);
+            mirrorTaskId = t.taskId;
+            mirrorTaskW = realWidth;
+            mirrorTaskH = realHeight;
+            log("mirror input full task=" + t.taskId + " " + realWidth + "x" + realHeight
+                    + (full ? "" : " was=" + t.bounds.toShortString()));
+        } catch (Throwable e) {
+            log("mirror input full failed: " + e);
+        }
+    }
+
     private static boolean isDesktopTask(Wm.TaskRec t) {
-        return LAUNCHER_PKG.equals(t.pkg) && LAUNCHER_ACTIVITY.equals(t.activity);
+        // Both tasks belong to the OAD process itself: the desktop shell and the transparent
+        // touch-capture activity used by mirror mode. Neither is a user app window; the chrome
+        // must not strip them, clamp them or add a fullscreen-exit pill over the mirror.
+        return LAUNCHER_PKG.equals(t.pkg) && (LAUNCHER_ACTIVITY.equals(t.activity)
+                || "com.ccrstech.openandroiddex.launcher.MirrorInputActivity".equals(t.activity));
     }
 
     private static final class Entry {

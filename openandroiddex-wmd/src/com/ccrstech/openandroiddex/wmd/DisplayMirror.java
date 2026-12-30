@@ -1,0 +1,556 @@
+package com.ccrstech.openandroiddex.wmd;
+
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.os.SystemClock;
+import android.view.Display;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceControl;
+
+/**
+ * Z50U TV / mirror control for the wired external display.
+ *
+ * TV mode is the desktop on the external display (what OAD already draws).
+ * Mirror mode reproduces the phone's own display on the external panel through
+ * SurfaceFlinger (the same mechanism scrcpy uses on Android 13), centred and
+ * kept in proportion; touch, mouse clicks and keys received on the external
+ * display are injected back to display 0 through {@link ScreenInput}.
+ *
+ * All state is in this process (uid 2000), which holds the SurfaceFlinger and
+ * input authorities the launcher cannot. The launcher only sends verbs.
+ */
+final class DisplayMirror {
+
+    private static final Object LOCK = new Object();
+    private static final int MIRROR_LAYER_Z = 100_000;
+    /** Scale applied by the video overscan ("去黑边") toggle. 112/128 ≈ 0.875. */
+    private static final int FIT_NUM = 112;
+    private static final int FIT_DEN = 128;
+
+    private static final class Ext {
+        int id, w, h, pw, ph, density, layerStack, rotation;
+
+        @Override
+        public String toString() {
+            return id + ":" + w + "x" + h + "@" + density + " stack=" + layerStack + " phys=" + pw + "x" + ph;
+        }
+    }
+
+    private static String mode = "tv";
+    private static boolean fit;
+    private static int baseW, baseH;             // 0 = display's own size
+    private static Ext activeExt;
+    private static SurfaceControl layer;
+    private static Surface surface;
+    private static final ScreenMirror mirror = new ScreenMirror();
+    private static ScreenInput input;
+    private static int phoneW, phoneH, phoneRot;
+    private static int layerW, layerH, layerStack;
+    private static final Rect dest = new Rect();
+    private static boolean shown;
+    // After TVSIZE / TVDPI / TVFIT the display gets a new logical size, but the OAD
+    // Launcher task is a freeform task with old explicit bounds. The app normally
+    // repairs itself in onConfigurationChanged/onDisplayChanged, yet those callbacks
+    // are not delivered while the phone menu/IME holds focus and the ext activity is
+    // paused. The daemon's once-a-second tick is a safety net: wait until the display
+    // reports the requested size, then stretch the Launcher task to fill it.
+    private static boolean pendingDesktopFit;
+    private static int pendingDesktopW, pendingDesktopH;
+
+    private DisplayMirror() {
+    }
+
+    // ── display discovery ───────────────────────────────────────────────────
+
+    private static Object global() {
+        return Refl.callStatic(Refl.cls("android.hardware.display.DisplayManagerGlobal"),
+                "getInstance", new Class<?>[]{});
+    }
+
+    private static Object infoOf(int id) {
+        try {
+            return Refl.callSig(global(), "getDisplayInfo", new Class<?>[]{int.class}, id);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static int[] displayIds() {
+        try {
+            Object g = global();
+            if (Refl.hasMethod(g.getClass(), "getDisplayIds")) {
+                return (int[]) Refl.callSig(g, "getDisplayIds", new Class<?>[]{});
+            }
+        } catch (Throwable ignored) {
+        }
+        return new int[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+    }
+
+    /** The wired external display, or null. Picks the largest active non-internal display. */
+    static Ext external() {
+        Ext best = null;
+        for (int id : displayIds()) {
+            if (id == Display.DEFAULT_DISPLAY) continue;
+            Object info = infoOf(id);
+            if (info == null) continue;
+            int type, flags, state, w, h, density, stack;
+            try {
+                type = (Integer) Refl.field(info, "type");
+                flags = (Integer) Refl.field(info, "flags");
+                state = (Integer) Refl.field(info, "state");
+                w = (Integer) Refl.field(info, "logicalWidth");
+                h = (Integer) Refl.field(info, "logicalHeight");
+                density = (Integer) Refl.field(info, "logicalDensityDpi");
+                stack = (Integer) Refl.field(info, "layerStack");
+            } catch (Throwable t) {
+                continue;
+            }
+            if (state != Display.STATE_ON || w <= 0 || h <= 0) continue;
+            boolean presentation = (flags & Display.FLAG_PRESENTATION) != 0;
+            // DisplayInfo type: 2 = EXTERNAL, 3 = WIFI. FLAG_PRESENTATION also covers OEM HDMI.
+            if (type != 2 && type != 3 && !presentation) continue;
+            Ext e = new Ext();
+            e.id = id;
+            e.w = w;
+            e.h = h;
+            e.density = density;
+            e.layerStack = stack;
+            try {
+                e.rotation = (Integer) Refl.field(info, "rotation");
+            } catch (Throwable ignored) {
+                e.rotation = 0;
+            }
+            e.pw = w;
+            e.ph = h;
+            try {
+                Object m = Refl.call(info, "getMode");
+                if (m != null) {
+                    int mw = (Integer) Refl.call(m, "getPhysicalWidth");
+                    int mh = (Integer) Refl.call(m, "getPhysicalHeight");
+                    if (mw > 0 && mh > 0) {
+                        e.pw = mw;
+                        e.ph = mh;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (best == null || (long) e.w * e.h > (long) best.w * best.h) best = e;
+        }
+        return best;
+    }
+
+    private static boolean supportsMode(int displayId, int w, int h) {
+        Object info = infoOf(displayId);
+        if (info == null) return false;
+        try {
+            Object[] modes = (Object[]) Refl.field(info, "supportedModes");
+            if (modes != null) {
+                for (Object m : modes) {
+                    int mw = (Integer) Refl.call(m, "getPhysicalWidth");
+                    int mh = (Integer) Refl.call(m, "getPhysicalHeight");
+                    if (mw == w && mh == h) return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    // ── state line ──────────────────────────────────────────────────────────
+
+    static String stateLine() {
+        synchronized (LOCK) {
+            Ext d = external();
+            StringBuilder b = new StringBuilder("OK mode=").append(mode)
+                    .append(" fit=").append(fit ? 1 : 0)
+                    .append(" baseW=").append(baseW).append(" baseH=").append(baseH);
+            if (d == null) {
+                b.append(" ext=-1");
+            } else {
+                b.append(" ext=").append(d.id)
+                        .append(" extW=").append(d.w).append(" extH=").append(d.h)
+                        .append(" extDpi=").append(d.density)
+                        .append(" physW=").append(d.pw).append(" physH=").append(d.ph)
+                        .append(" stack=").append(d.layerStack);
+            }
+            b.append(" dest=").append(dest.left).append(',').append(dest.top).append(',')
+                    .append(dest.right).append(',').append(dest.bottom);
+            return b.toString();
+        }
+    }
+
+    // ── layer & mirror ──────────────────────────────────────────────────────
+
+    private static void releaseLayer() {
+        try {
+            mirror.hide();
+        } catch (Throwable ignored) {
+        }
+        if (surface != null) {
+            try {
+                surface.release();
+            } catch (Throwable ignored) {
+            }
+            surface = null;
+        }
+        if (layer != null) {
+            try {
+                layer.release();
+            } catch (Throwable ignored) {
+            }
+            layer = null;
+        }
+        layerW = 0;
+        layerH = 0;
+        layerStack = -1;
+        shown = false;
+    }
+
+    private static void makeLayer(Ext d) {
+        releaseLayer();
+        SurfaceControl l = new SurfaceControl.Builder()
+                .setName("OAD screen mirror")
+                .setBufferSize(d.pw, d.ph)
+                .setFormat(PixelFormat.RGBA_8888)
+                .setOpaque(true)
+                .setHidden(true)
+                .build();
+        Surface s = new Surface(l);
+        // Black behind the picture: the phone is portrait on a landscape TV.
+        try {
+            Canvas c = s.lockCanvas(null);
+            if (c != null) {
+                c.drawColor(Color.BLACK);
+                s.unlockCanvasAndPost(c);
+            }
+        } catch (Throwable ignored) {
+        }
+        SurfaceControl.Transaction t = new SurfaceControl.Transaction();
+        try {
+            try {
+                Refl.callSig(t, "setLayerStack",
+                        new Class<?>[]{SurfaceControl.class, int.class}, l, d.layerStack);
+            } catch (Throwable ignored) {
+            }
+            if (Refl.hasMethod(t.getClass(), "setTrustedOverlay",
+                    SurfaceControl.class, boolean.class)) {
+                Refl.callSig(t, "setTrustedOverlay",
+                        new Class<?>[]{SurfaceControl.class, boolean.class}, l, true);
+            }
+            t.setLayer(l, MIRROR_LAYER_Z);
+            t.setPosition(l, 0, 0);
+            t.apply();
+        } catch (Throwable e) {
+            try {
+                s.release();
+            } catch (Throwable ignored) {
+            }
+            try {
+                l.release();
+            } catch (Throwable ignored) {
+            }
+            throw new Refl.WmError("mirror layer refused: " + e);
+        }
+        layer = l;
+        surface = s;
+        layerW = d.pw;
+        layerH = d.ph;
+        layerStack = d.layerStack;
+        shown = false;
+    }
+
+    private static void setLayerVisible(boolean on) {
+        if (layer == null || shown == on) return;
+        SurfaceControl.Transaction t = new SurfaceControl.Transaction();
+        t.setVisibility(layer, on);
+        t.apply();
+        shown = on;
+    }
+
+    private static Rect fitRect(int sw, int sh, int dw, int dh) {
+        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return new Rect(0, 0, dw, dh);
+        if ((long) sw * dh > (long) dw * sh) {
+            // Source wider: pillarbox? (phone portrait on TV is tall → below branch)
+            int w = dw;
+            int h = Math.max(1, Math.round((float) dw * sh / sw));
+            int top = (dh - h) / 2;
+            return new Rect(0, top, w, top + h);
+        } else {
+            int h = dh;
+            int w = Math.max(1, Math.round((float) dh * sw / sh));
+            int left = (dw - w) / 2;
+            return new Rect(left, 0, left + w, h);
+        }
+    }
+
+    private static ScreenInput ensureInput() {
+        if (input == null) input = new ScreenInput(null);
+        return input;
+    }
+
+    private static void startPicture(Ext d, PhoneScreen ps) {
+        if (layer == null || layerW != d.pw || layerH != d.ph || layerStack != d.layerStack) {
+            makeLayer(d);
+        }
+        dest.set(fitRect(ps.width, ps.height, layerW, layerH));
+        mirror.showFitted(ps, surface, layerW, layerH, dest);
+        phoneW = ps.width;
+        phoneH = ps.height;
+        phoneRot = ps.rot;
+        ensureInput().screen(ps.width, ps.height);
+        setLayerVisible(true);
+    }
+
+    private static void stopPicture() {
+        try {
+            mirror.hide();
+        } catch (Throwable ignored) {
+        }
+        setLayerVisible(false);
+    }
+
+    // ── verbs ───────────────────────────────────────────────────────────────
+
+    static String setMode(String want) {
+        synchronized (LOCK) {
+            want = want == null ? "tv" : want.trim().toLowerCase();
+            if (!"tv".equals(want) && !"mirror".equals(want) && !"pc".equals(want)) {
+                return "ERR mode must be tv or mirror";
+            }
+            if ("pc".equals(want)) want = "tv";
+            Ext d = external();
+            if (d == null) {
+                mode = want;
+                stopPicture();
+                baseW = baseH = 0;
+                activeExt = null;
+                return "ERR no external display; mode=" + mode;
+            }
+            if ("mirror".equals(want)) {
+                ensureLauncher(d);
+                PhoneScreen ps = PhoneScreen.now();
+                startPicture(d, ps);
+                activeExt = d;
+                mode = "mirror";
+                WmDaemon.sh("am start --user 0 --display " + d.id + " -n "
+                        + WmDaemon.LAUNCHER + "/" + WmDaemon.LAUNCHER + ".MirrorInputActivity");
+                return stateLine();
+            }
+            // TV: reveal the desktop we already keep behind the mirror layer.
+            stopPicture();
+            mode = "tv";
+            activeExt = d;
+            return stateLine();
+        }
+    }
+
+    private static boolean ensureLauncher(Ext d) {
+        int host = -1;
+        try {
+            host = Wm.displayHosting(WmDaemon.LAUNCHER);
+        } catch (Throwable ignored) {
+        }
+        if (host == d.id) return true;
+        WmDaemon.sh("am start --user 0 --display " + d.id + " -n "
+                + WmDaemon.LAUNCHER + "/" + WmDaemon.LAUNCHER + ".LauncherActivity");
+        long deadline = SystemClock.uptimeMillis() + 3500;
+        while (SystemClock.uptimeMillis() < deadline) {
+            try {
+                host = Wm.displayHosting(WmDaemon.LAUNCHER);
+            } catch (Throwable ignored) {
+                host = -1;
+            }
+            if (host == d.id) {
+                sleep(350);
+                return true;
+            }
+            sleep(80);
+        }
+        return false;
+    }
+
+    static String castApp(String pkg) {
+        synchronized (LOCK) {
+            Ext d = external();
+            if (d == null) return "ERR no external display";
+            stopPicture();
+            mode = "tv";
+            activeExt = d;
+            if (!ensureLauncher(d)) return "ERR launcher not ready on display " + d.id;
+            return "OK " + d.id;
+        }
+    }
+
+    static String size(int w, int h) {
+        synchronized (LOCK) {
+            Ext d = external();
+            if (d == null) return "ERR no external display";
+            if (w <= 0 || h <= 0) {
+                baseW = baseH = 0;
+                fit = false;
+                WmDaemon.sh("cmd display clear-user-preferred-display-mode " + d.id);
+                WmDaemon.sh("wm size reset -d " + d.id);
+                pendingDesktopW = d.pw;
+                pendingDesktopH = d.ph;
+                pendingDesktopFit = true;
+            } else {
+                if (w < 320 || h < 240 || w > 7680 || h > 4320) {
+                    return "ERR resolution out of range";
+                }
+                baseW = w;
+                baseH = h;
+                WmDaemon.sh("cmd display clear-user-preferred-display-mode " + d.id);
+                applyLogicalSize(d);
+            }
+            return stateLine();
+        }
+    }
+
+    private static void applyLogicalSize(Ext d) {
+        int w = baseW, h = baseH;
+        if (w <= 0 || h <= 0) {
+            WmDaemon.sh("wm size reset -d " + d.id);
+            return;
+        }
+        if (fit) {
+            w = Math.max(320, w * FIT_NUM / FIT_DEN);
+            h = Math.max(240, h * FIT_NUM / FIT_DEN);
+            // Keep even numbers: some HDMI sinks reject odd modes.
+            w &= ~1;
+            h &= ~1;
+        }
+        // Android's wm parser wants the value BEFORE -d: `wm size WxH -d ID`.
+        WmDaemon.sh("wm size " + w + "x" + h + " -d " + d.id);
+        pendingDesktopW = w;
+        pendingDesktopH = h;
+        pendingDesktopFit = true;
+    }
+
+    static String dpi(int dpi) {
+        synchronized (LOCK) {
+            Ext d = external();
+            if (d == null) return "ERR no external display";
+            if (dpi <= 0) {
+                WmDaemon.sh("wm density reset -d " + d.id);
+            } else {
+                if (dpi < 72 || dpi > 640) return "ERR dpi out of range";
+                WmDaemon.sh("wm density " + dpi + " -d " + d.id);
+            }
+            pendingDesktopW = d.w;
+            pendingDesktopH = d.h;
+            pendingDesktopFit = true;
+            return stateLine();
+        }
+    }
+
+    static String setFit(boolean on) {
+        synchronized (LOCK) {
+            Ext d = external();
+            if (d == null) return "ERR no external display";
+            fit = on;
+            if (baseW <= 0 || baseH <= 0) {
+                // Remember the display's current logical size as the base so
+                // turning overscan off can restore it.
+                baseW = d.w;
+                baseH = d.h;
+            }
+            applyLogicalSize(d);
+            return stateLine();
+        }
+    }
+
+    // ── touch / keys coming from the external overlay ───────────────────────
+
+    static String touch(int want, int ex, int ey) {
+        synchronized (LOCK) {
+            if (!"mirror".equals(mode)) return "ERR not mirror";
+            Ext d = activeExt != null ? activeExt : external();
+            if (d == null || dest.isEmpty()) return "ERR no mirror picture";
+            // The overlay reports coordinates in the display's logical space.
+            float nx = clamp((ex + 0.5f) / Math.max(1, d.w), 0f, 1f) * layerW;
+            float ny = clamp((ey + 0.5f) / Math.max(1, d.h), 0f, 1f) * layerH;
+            float rx = clamp((nx - dest.left) / Math.max(1, dest.width()), 0f, 1f);
+            float ry = clamp((ny - dest.top) / Math.max(1, dest.height()), 0f, 1f);
+            int px = Math.round(rx * (phoneW - 1));
+            int py = Math.round(ry * (phoneH - 1));
+            ensureInput().pointer(px, py,
+                    want != 0 ? MotionEvent.BUTTON_PRIMARY : 0, 0);
+            return "OK";
+        }
+    }
+
+    static String key(boolean down, int code, int meta) {
+        synchronized (LOCK) {
+            if (!"mirror".equals(mode)) return "ERR not mirror";
+            ensureInput().key(down, code, 0, meta);
+            return "OK";
+        }
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+        }
+    }
+
+    // ── one-second upkeep from the watchdog ─────────────────────────────────
+
+    private static void restoreDesktopIfNeeded(Ext d) {
+        if (!pendingDesktopFit) return;
+        // Wait until the framework has actually applied the requested logical size.
+        if (d.w != pendingDesktopW || d.h != pendingDesktopH) return;
+        try {
+            for (Wm.TaskRec t : Wm.tasksOnDisplay(d.id)) {
+                if (!WmDaemon.LAUNCHER.equals(t.pkg)) continue;
+                if (t.activity == null || !t.activity.endsWith("LauncherActivity")) continue;
+                Rect want = new Rect(0, 0, d.w, d.h);
+                if (!t.bounds.equals(want)) {
+                    Object wct = Wm.newTransaction();
+                    Wm.setBounds(wct, t.token, want);
+                    Wm.applyTransaction(wct);
+                    System.out.println("desktop bounds restored to " + want + " on display " + d.id);
+                }
+                pendingDesktopFit = false;
+                return;
+            }
+        } catch (Throwable t) {
+            System.out.println("desktop bounds restore: " + t);
+        }
+    }
+
+    static void tick() {
+        try {
+            synchronized (LOCK) {
+                Ext d = external();
+                if (d == null) {
+                    if (layer != null) releaseLayer();
+                    activeExt = null;
+                    return;
+                }
+                activeExt = d;
+                restoreDesktopIfNeeded(d);
+                if (!"mirror".equals(mode)) return;
+                PhoneScreen ps = PhoneScreen.now();
+                boolean need = layer == null || layerW != d.pw || layerH != d.ph
+                        || layerStack != d.layerStack
+                        || ps.width != phoneW || ps.height != phoneH || ps.rot != phoneRot
+                        || !shown;
+                if (need) startPicture(d, ps);
+                else {
+                    Rect want = fitRect(ps.width, ps.height, layerW, layerH);
+                    if (!want.equals(dest)) startPicture(d, ps);
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("mirror tick: " + t);
+        }
+    }
+}

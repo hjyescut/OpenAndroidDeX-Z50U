@@ -264,9 +264,22 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      * an Activity holds its entire view tree.
      */
     private static WeakReference<LauncherActivity> live;
+    /** Z50U: package waiting for the desktop activity to finish starting. */
+    private static String queuedCastPkg;
 
     static boolean hasLiveDesktop() {
         return liveDesktop() != null;
+    }
+
+    /** Z50U: phone-side "cast this app to TV" entry (CaptionService / overlay menu). */
+    static void castAppFromPhone(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return;
+        LauncherActivity d = liveDesktop();
+        if (d == null) {
+            queuedCastPkg = pkg;
+            return;
+        }
+        d.runOnUiThread(() -> d.openCastApp(pkg));
     }
 
     private static LauncherActivity liveDesktop() {
@@ -389,6 +402,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private PopupWindow exitPopup;
     private PopupWindow widgetPicker;
     private PopupWindow mediaPopup;
+    /** Z50U: tray sound flyout — output switch + volume sliders. */
+    private PopupWindow audioPopup;
+    /** Z50U: package that the phone asked to cast to the TV desktop. */
+    private String pendingCastPkg;
 
     // ── desktop widgets (AppWidgetHost) ──
     private DexWidgetHost widgetHost;
@@ -861,6 +878,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 public void onDisplayChanged(int displayId) {
                     if (getDisplay() != null && displayId == getDisplay().getDisplayId()) {
                         maybeRebuildForDisplay();
+                        // TV resolution / mirror fit change the panel size under a
+                        // desktop task that was laid out for the old size — the
+                        // DisplayListener fires without a task bounds update, so
+                        // ask the daemon for the panel's full bounds again.
+                        ensureMyOsDesktopBounds("display");
                         // A desktop that follows its window changes size and, on a
                         // screen of another scale, density: Linux's windows follow.
                         LinuxWindows.get(LauncherActivity.this).desktopChanged();
@@ -925,6 +947,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // the overlay app-op (see scheduleOverlayUpgrade).
         handler.postDelayed(this::maybeOfferHome, 1500);
         loadApps();
+        if (queuedCastPkg != null) {
+            final String pkg = queuedCastPkg;
+            queuedCastPkg = null;
+            handler.post(() -> openCastApp(pkg));
+        }
         IntentFilter filter = new IntentFilter(ACTION_RUNNING);
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             registerReceiver(runningReceiver, filter, Context.RECEIVER_EXPORTED);
@@ -1153,6 +1180,84 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         }
         return done[0];
     }
+    private boolean castTouchActive;
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (PhoneCastBar.mirrorActive && isExternalDisplayForCast()) {
+            int action = ev.getActionMasked();
+            switch (action) {
+                case MotionEvent.ACTION_DOWN: {
+                    int buttons = ev.getButtonState();
+                    if ((buttons & MotionEvent.BUTTON_SECONDARY) != 0) {
+                        mirrorKeyTap(KeyEvent.KEYCODE_BACK);
+                        return true;
+                    }
+                    if ((buttons & MotionEvent.BUTTON_TERTIARY) != 0) {
+                        mirrorKeyTap(KeyEvent.KEYCODE_HOME);
+                        return true;
+                    }
+                    castTouchActive = true;
+                    mirrorTouchForward(1, ev.getX(), ev.getY());
+                    return true;
+                }
+                case MotionEvent.ACTION_MOVE:
+                    if (castTouchActive) mirrorTouchForward(1, ev.getX(), ev.getY());
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (castTouchActive) {
+                        castTouchActive = false;
+                        mirrorTouchForward(0, ev.getX(), ev.getY());
+                    }
+                    return true;
+                default:
+                    return true;
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (PhoneCastBar.mirrorActive && isExternalDisplayForCast()) {
+            int action = event.getAction();
+            if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
+                final boolean down = action == KeyEvent.ACTION_DOWN;
+                final int code = event.getKeyCode();
+                final int meta = event.getMetaState();
+                if (qsWm == null) qsWm = new WmClient();
+                final WmClient client = qsWm;
+                client.post(() -> client.mirrorKey(down, code, meta));
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private boolean isExternalDisplayForCast() {
+        Display d = getDisplay();
+        return d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY;
+    }
+
+    private void mirrorTouchForward(int want, float x, float y) {
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        final int px = Math.round(x);
+        final int py = Math.round(y);
+        final int w = want;
+        client.post(() -> client.mirrorTouch(w, px, py));
+    }
+
+    private void mirrorKeyTap(int code) {
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        client.post(() -> {
+            client.mirrorKey(true, code, 0);
+            client.mirrorKey(false, code, 0);
+        });
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
@@ -1265,6 +1370,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // for a 1280x720 display on NX712J). Put it back whenever the desktop
         // returns to the front; without this, Home leaves a narrow desktop column.
         ensureMyOsDesktopBounds("resume");
+        Z50UCompat.hideFreeformCaption(this);
     }
 
     @Override
@@ -1507,7 +1613,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        Z50UCompat.hideFreeformCaption(this);
         maybeRebuildForDisplay();
+        ensureMyOsDesktopBounds("config");
     }
 
     /** dp → px from uiDensity, NOT Resources (see uiDensity docs). */
@@ -2205,6 +2313,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         drawer.setVisibility(View.GONE);
 
         setContentView(root);
+        Z50UCompat.hideFreeformCaption(this);
         DexCursors.decorate(root);
         // The grid is clickable ONLY so the empty-desktop long-press fires
         // (DesktopGrid's constructor), and decorate's tree walk cannot tell
@@ -4393,6 +4502,19 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         tray.addView(batteryPill, pillLp);
         updateBatteryPill();
 
+        TextView sound = new TextView(this);
+        sound.setText("🔊");
+        sound.setTextColor(theme.textDim);
+        sound.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(compact ? 13 : 15));
+        sound.setGravity(Gravity.CENTER);
+        sound.setPadding(0, 0, 0, 0);
+        sound.setBackground(tapBackground(0x00000000, theme.hover, 10));
+        sound.setContentDescription("声音输出与音量");
+        sound.setOnClickListener(v -> toggleAudioPopup());
+        LinearLayout.LayoutParams soundLp = new LinearLayout.LayoutParams(square, square);
+        soundLp.setMargins(0, 0, gap, 0);
+        tray.addView(sound, soundLp);
+
         ImageView gear = new ImageView(this);
         gear.setImageResource(android.R.drawable.ic_menu_preferences);
         gear.setColorFilter(theme.textDim);
@@ -4690,7 +4812,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** Whether any of the taskbar's flyouts is open. */
     private boolean popupShowing() {
         PopupWindow[] all = {recentsPopup, calendarPopup, batteryPopup, qsPopup, notifPopup,
-                exitPopup, widgetPicker, mediaPopup, padPopup, homePopup};
+                exitPopup, widgetPicker, mediaPopup, audioPopup, padPopup, homePopup};
         for (PopupWindow p : all) {
             if (p != null && p.isShowing()) return true;
         }
@@ -4879,6 +5001,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         if (exitPopup != null && exitPopup.isShowing()) exitPopup.dismiss();
         if (widgetPicker != null && widgetPicker.isShowing()) widgetPicker.dismiss();
         if (mediaPopup != null && mediaPopup.isShowing()) mediaPopup.dismiss();
+        if (audioPopup != null && audioPopup.isShowing()) audioPopup.dismiss();
         if (padPopup != null && padPopup.isShowing()) padPopup.dismiss();
         if (homePopup != null && homePopup.isShowing()) homePopup.dismiss();
         recentsPopup = null;
@@ -4889,6 +5012,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         exitPopup = null;
         widgetPicker = null;
         mediaPopup = null;
+        audioPopup = null;
         padPopup = null;
         homePopup = null;
     }
@@ -5842,7 +5966,15 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         if (qsWm == null) qsWm = new WmClient();
         final WmClient client = qsWm;
         client.post(() -> {
-            final boolean routed = client.audioRoute(out.type, out.address);
+            // Z50U: AudioSystem force-use is what actually flips media between the
+            // handset speaker and HDMI on this platform; the strategy pin below is
+            // kept for headsets/Bluetooth.
+            boolean forced = false;
+            if (out.builtin) forced = client.audioOut("speaker") != null;
+            else if (out.type == android.media.AudioDeviceInfo.TYPE_HDMI) {
+                forced = client.audioOut("hdmi") != null;
+            }
+            final boolean routed = forced || client.audioRoute(out.type, out.address);
             runOnUiThread(() -> {
                 if (routed) {
                     DexMedia.setAudioMode(this, DexMedia.AUDIO_PHONE);
@@ -5854,6 +5986,121 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 }
             });
         });
+    }
+
+    /** Z50U: tray sound flyout — output switch plus live volume sliders. */
+    private void toggleAudioPopup() {
+        if (audioPopup != null && audioPopup.isShowing()) {
+            dismissPopups();
+            return;
+        }
+        dismissPopups();
+        int panelWidth = dp(300);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(10), dp(10), dp(10), dp(10));
+
+        TextView header = new TextView(this);
+        header.setText("声音输出");
+        header.setTextColor(theme.textFaint);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        header.setPadding(dp(4), 0, dp(4), dp(4));
+        panel.addView(header);
+
+        TextView status = new TextView(this);
+        status.setText("正在读取当前输出…");
+        status.setTextColor(theme.textDim);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+        status.setPadding(dp(4), 0, dp(4), dp(8));
+        panel.addView(status);
+
+        LinearLayout outputs = new LinearLayout(this);
+        outputs.setOrientation(LinearLayout.HORIZONTAL);
+        TextView speaker = audioOutButton("手机扬声器", "speaker", status);
+        TextView hdmi = audioOutButton("外接屏 / HDMI", "hdmi", status);
+        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        leftLp.rightMargin = dp(6);
+        outputs.addView(speaker, leftLp);
+        outputs.addView(hdmi, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(outputs, new LinearLayout.LayoutParams(panelWidth,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(theme.divider);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(panelWidth, dp(1));
+        divLp.topMargin = dp(8);
+        divLp.bottomMargin = dp(4);
+        panel.addView(divider, divLp);
+
+        panel.addView(volumeLabel("媒体音量"));
+        panel.addView(buildVolumeRow(AudioManager.STREAM_MUSIC, "", panelWidth));
+        panel.addView(volumeLabel("铃声音量"));
+        panel.addView(buildVolumeRow(AudioManager.STREAM_RING, "", panelWidth));
+
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        client.post(() -> {
+            String reply = client.audioOut("STATUS");
+            runOnUiThread(() -> {
+                if (audioPopup != null && audioPopup.isShowing()) {
+                    status.setText(audioOutputLabel(reply));
+                }
+            });
+        });
+
+        audioPopup = makePopup(panel);
+        showTrayPopup(audioPopup, Gravity.END);
+    }
+
+    private TextView volumeLabel(String text) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextColor(theme.text);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
+        label.setPadding(dp(6), dp(4), dp(6), 0);
+        return label;
+    }
+
+    private TextView audioOutButton(String text, String command, TextView status) {
+        TextView button = new TextView(this);
+        button.setText(text);
+        button.setTextColor(theme.text);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12));
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(dp(8), dp(9), dp(8), dp(9));
+        button.setBackground(tapBackground(theme.field, theme.hover, 10));
+        button.setOnClickListener(v -> chooseAudioOut(command, text, status));
+        return button;
+    }
+
+    private void chooseAudioOut(String command, String label, TextView status) {
+        DexMedia.setAudioMode(this, DexMedia.AUDIO_PHONE);
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        client.post(() -> {
+            String reply = client.audioOut(command);
+            String now = client.audioOut("STATUS");
+            runOnUiThread(() -> {
+                if (reply != null && reply.startsWith("OK")) {
+                    Toast.makeText(this, "声音输出已切换到 " + label, Toast.LENGTH_SHORT).show();
+                    if (status != null) status.setText(audioOutputLabel(now));
+                } else {
+                    Toast.makeText(this, "切换失败，请确认 wmd 服务正在运行", Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private static String audioOutputLabel(String reply) {
+        if (reply == null) return "当前输出：未知（wmd 未响应）";
+        String[] parts = reply.trim().split("\\s+");
+        if (parts.length >= 2 && "OK".equals(parts[0])) {
+            if ("1".equals(parts[1])) return "当前输出：手机扬声器";
+            if ("0".equals(parts[1])) return "当前输出：外接屏 / HDMI（自动）";
+        }
+        return "当前输出：未知";
     }
 
     /** The platform's own output picker — the pre-flyout behaviour, kept as the fallback. */
@@ -7596,6 +7843,89 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      */
     private static final long RESTORE_FALLBACK_MS = 2_000L;
 
+    private Rect castWindowBounds() {
+        Point size = new Point();
+        getWindowManager().getDefaultDisplay().getRealSize(size);
+        int[] r = DisplaySize.newWindow(size.x, size.y, uiDensity, bottomReserve(),
+                topSystemInset(), "maximized",
+                DexPrefs.getString(this, DexPrefs.KEY_WINDOW_SIZE, DexPrefs.DEF_WINDOW_SIZE),
+                cascade);
+        return new Rect(r[0], r[1], r[0] + r[2], r[1] + r[3]);
+    }
+
+    /** Z50U: fetch the launchable entry for a package and open it maximized on the TV display. */
+    private void openCastApp(String pkg) {
+        PackageManager pm = getPackageManager();
+        AppEntry entry = null;
+        for (AppEntry a : allApps) {
+            if (pkg.equals(a.component.getPackageName())) {
+                entry = a;
+                break;
+            }
+        }
+        if (entry == null) {
+            try {
+                Intent launch = pm.getLaunchIntentForPackage(pkg);
+                ComponentName cn = launch == null ? null : launch.getComponent();
+                if (cn == null) {
+                    Toast.makeText(this, "该应用没有可投屏的启动入口", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                CharSequence label = pkg;
+                android.graphics.drawable.Drawable icon = null;
+                try {
+                    android.content.pm.ActivityInfo ai = pm.getActivityInfo(cn, 0);
+                    label = ai.loadLabel(pm);
+                    icon = ai.loadIcon(pm);
+                } catch (Exception ignored) {
+                }
+                entry = new AppEntry(label, icon, cn);
+            } catch (Exception e) {
+                Toast.makeText(this, "无法打开 " + pkg, Toast.LENGTH_SHORT).show();
+                return;
+            }
+        }
+        final boolean video = isVideoPackage(pkg);
+        final AppEntry targetEntry = entry;
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        // Video-fit changes the TV display's logical size (wm size). The launch
+        // bounds must be computed AFTER that change lands: bounds from the old
+        // 1920x1080 display exceed the new 1680x944 work area and Android then
+        // promotes the task to fullscreen, letting a portrait splash rotate the
+        // whole external display.
+        client.post(() -> {
+            String reply = client.tvFit(video);
+            boolean ok = reply != null && reply.startsWith("OK ");
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                Runnable launch = () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    startWindowed(targetEntry, true, true);
+                    String label = String.valueOf(targetEntry.label);
+                    String note = video ? "已最大化并开启视频去黑边" : "已最大化到外接屏";
+                    // MyOS 13 rejects TYPE_ACCESSIBILITY_OVERLAY windows on the external display
+                    // (WMS BadTokenException), so the confirmation shown ON the TV is this Toast
+                    // from the external-display LauncherActivity; it is the maximize/video-fit hint.
+                    Toast.makeText(this, "TV 模式 · " + label + "\n" + note, Toast.LENGTH_LONG).show();
+                };
+                if (ok) new Handler(Looper.getMainLooper()).postDelayed(launch, 450);
+                else launch.run();
+            });
+        });
+    }
+
+    private static boolean isVideoPackage(String pkg) {
+        if (pkg == null) return false;
+        String p = pkg.toLowerCase(Locale.ROOT);
+        return p.contains("aweme") || p.contains("douyin") || p.contains("bili")
+                || p.contains("kuaishou") || p.contains("phoenix") || p.contains("hongguo")
+                || p.contains("kylin.read") || p.contains("ireader") || p.contains("qiyi")
+                || p.contains("iqiyi") || p.contains("youku") || p.contains("mgtv")
+                || p.contains("qqlive") || p.contains("tencent.video") || p.contains("huoshan")
+                || p.contains("haokan") || p.contains("videoplayer") || p.contains(".video");
+    }
+
     /**
      * The rect the next desktop window gets, from the "App launch mode" and
      * "Default window size" settings.
@@ -7665,8 +7995,18 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
     /** Start an app in a freeform window on the desktop display. */
     private void startWindowed(AppEntry app) {
+        startWindowed(app, false);
+    }
+
+    /** Z50U: open a phone app on the TV desktop; {@code maximize} gives it the full TV work area. */
+    private void startWindowed(AppEntry app, boolean maximize) {
+        startWindowed(app, maximize, false);
+    }
+
+    /** Z50U: open a phone app on the TV desktop; {@code maximize} gives it the full TV work area. */
+    private void startWindowed(AppEntry app, boolean maximize, boolean freshDesktopCopy) {
         final String pkg = app.component.getPackageName();
-        Rect bounds = windowBoundsFor(pkg);
+        Rect bounds = maximize ? castWindowBounds() : windowBoundsFor(pkg);
 
         final Intent intent = new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
@@ -7707,7 +8047,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // standalone Z50U fork there is no PC-side reclaim pass; instead force-stop the
         // package first so the activity starts fresh on this display. Protected system
         // packages (phone/dialer/IME/default launcher) are never force-stopped.
-        boolean ownTask = !runningPkgs.contains(pkg);
+        boolean ownTask = freshDesktopCopy || !runningPkgs.contains(pkg);
         if (ownTask) {
             intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
         }
@@ -7727,6 +8067,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 runOnUiThread(() -> {
                     launchingPkgs.remove(pkg);
                     if (isFinishing() || isDestroyed()) return;
+                    if (freshDesktopCopy) {
+                        // Casting the foreground phone app restarts it fresh on the TV display
+                        // with launch bounds; stale taskbar bookkeeping must not make Android
+                        // reuse/drag the phone's fullscreen task instead.
+                        runningPkgs.remove(pkg);
+                        minimisedPkgs.remove(pkg);
+                    }
                     startWindowedNow(app, intent, optsBundle, bounds, ownTask);
                 });
             });

@@ -1,11 +1,17 @@
 package com.ccrstech.openandroiddex.launcher;
 
+import android.app.Activity;
 import android.app.ActivityOptions;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.provider.Settings;
 import android.view.Display;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.view.Window;
 
 import java.lang.reflect.Method;
 
@@ -126,6 +132,90 @@ final class Z50UCompat {
                         + "full-screen (hidden_api_policy=1 needed; MyOS 13 SDK "
                         + Build.VERSION.SDK_INT + ")", t);
             }
+        }
+    }
+
+    private static boolean captionHiddenLogged;
+
+    /**
+     * Z50U/MyOS desktop mode (force_desktop_mode_on_external_displays=1) puts
+     * EVERY task on the external display into a freeform root task — including
+     * our own LauncherActivity when started there without bounds. WMS still
+     * reports the activity's windowing mode as fullscreen (so the desktop fills
+     * the panel), but PhoneWindow's DecorView sees a freeform display and adds
+     * the framework DecorCaptionView (a 64 px black strip with maximize/close
+     * above our UI). The desktop draws its own taskbar and never wants that
+     * caption.
+     *
+     * <p>Two layers, both safe and idempotent: (1) set the layout system-UI
+     * flags that make DecorView.isFillingScreen() true and ask the hidden
+     * updateDecorCaptionStatus() to rebuild its decor; (2) if a framework
+     * caption view still exists (older builds / no hidden API), hide it and
+     * remove the top padding it imposed on the content sibling. Called on
+     * create, resume and configuration change; no-op on the phone display.
+     */
+    static void hideFreeformCaption(Activity activity) {
+        if (activity == null || !isZteMyOs()) return;
+        Display display = activity.getDisplay();
+        if (display == null || display.getDisplayId() == Display.DEFAULT_DISPLAY) return;
+        try {
+            Window w = activity.getWindow();
+            View decor = w.getDecorView();
+            if (decor == null) return;
+            decor.setSystemUiVisibility(decor.getSystemUiVisibility()
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+            try {
+                Method m = decor.getClass().getDeclaredMethod(
+                        "updateDecorCaptionStatus", Configuration.class);
+                m.setAccessible(true);
+                m.invoke(decor, activity.getResources().getConfiguration());
+            } catch (Throwable ignored) {
+                // hidden API unavailable — the view-level fallback below still works
+            }
+            stripFrameworkCaption(decor);
+            decor.post(() -> stripFrameworkCaption(decor));
+        } catch (Throwable t) {
+            DexLog.warn("z50u", "hideFreeformCaption failed", t);
+        }
+    }
+
+    private static void stripFrameworkCaption(View decor) {
+        if (decor == null) return;
+        try {
+            int id = decor.getResources().getIdentifier("caption", "id", "android");
+            if (id == 0) return;
+            View cap = decor.findViewById(id);
+            if (cap == null) return;
+            if (cap.getVisibility() != View.GONE) {
+                cap.setVisibility(View.GONE);
+                if (!captionHiddenLogged) {
+                    captionHiddenLogged = true;
+                    DexLog.step("z50u", "hid the framework freeform caption on the external desktop");
+                }
+            }
+            ViewParent p = cap.getParent();
+            if (p instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) p;
+                g.setPadding(g.getPaddingLeft(), 0, g.getPaddingRight(), g.getPaddingBottom());
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    View c = g.getChildAt(i);
+                    if (c == cap) continue;
+                    if (c.getPaddingTop() != 0) {
+                        c.setPadding(c.getPaddingLeft(), 0, c.getPaddingRight(), c.getPaddingBottom());
+                    }
+                    ViewGroup.LayoutParams lp = c.getLayoutParams();
+                    if (lp instanceof ViewGroup.MarginLayoutParams
+                            && ((ViewGroup.MarginLayoutParams) lp).topMargin != 0) {
+                        ((ViewGroup.MarginLayoutParams) lp).topMargin = 0;
+                        c.setLayoutParams(lp);
+                    }
+                }
+                g.requestLayout();
+            }
+            decor.requestLayout();
+        } catch (Throwable ignored) {
         }
     }
 }

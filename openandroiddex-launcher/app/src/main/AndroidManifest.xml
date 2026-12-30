@@ -228,6 +228,19 @@
             </intent-filter>
         </activity>
 
+        <!-- Mirror-mode input catcher on the external display (PhoneCastBar /
+             wmd DisplayMirror). Invisible over the wmd mirror layer; own task
+             so it sits above freeform app windows on the TV display. -->
+        <activity
+            android:name=".MirrorInputActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.ccrstech.openandroiddex.launcher.mirrorinput"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboard|keyboardHidden|navigation|uiMode" />
+
         <!-- The app's icon, on the phone's home screen and in any other display's
              launcher. It opens the desktop as LauncherActivity's own entry did, and
              leaves one already running on a display of its own where it is rather

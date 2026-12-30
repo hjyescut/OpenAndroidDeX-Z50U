@@ -581,6 +581,71 @@ final class WmClient {
         return p.length >= 3 ? new String[]{p[1], p[2]} : null;
     }
 
+    // ---- Z50U TV / mirror / audio control (v8) -------------------------
+    String castState() {
+        String r = request("CASTSTATE");
+        return r != null && r.startsWith("OK ") ? r : null;
+    }
+
+    String castMode(String mode) {
+        String r = requestLong("CASTMODE " + mode);
+        return r != null && r.startsWith("OK ") ? r : null;
+    }
+
+    String castApp(String pkg) {
+        String r = requestLong("CASTAPP " + pkg);
+        return r != null && r.startsWith("OK ") ? r : null;
+    }
+
+    String tvSize(int w, int h) {
+        String r = requestLong("TVSIZE " + w + " " + h);
+        return r != null && r.startsWith("OK ") ? r : null;
+    }
+
+    String tvDpi(int dpi) {
+        String r = requestLong("TVDPI " + dpi);
+        return r != null && r.startsWith("OK ") ? r : null;
+    }
+
+    String tvFit(boolean on) {
+        String r = requestLong("TVFIT " + (on ? 1 : 0));
+        return r != null && r.startsWith("OK ") ? r : null;
+    }
+
+    boolean mirrorTouch(int want, int x, int y) {
+        return ok(request("MIRRORTOUCH " + want + " " + x + " " + y));
+    }
+
+    boolean mirrorKey(boolean down, int code, int meta) {
+        return ok(request("MIRRORKEY " + (down ? 1 : 0) + " " + code + " " + meta));
+    }
+
+    /** AUDIOOUT returns "OK <forceUse> <playingTypes>" or null. */
+    String audioOut(String what) {
+        String r = request("AUDIOOUT " + what);
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
+    private synchronized String requestLong(String command) {
+        if (!connect()) return null;
+        try {
+            if (socket != null) socket.setSoTimeout(6000);
+        } catch (Exception ignored) {
+        }
+        String reply = attempt(command);
+        if (reply == null) {
+            close();
+            reply = attempt(command);
+        }
+        if (socket != null) {
+            try {
+                socket.setSoTimeout(READ_TIMEOUT_MS);
+            } catch (Exception ignored) {
+            }
+        }
+        return reply;
+    }
+
     /**
      * "0.1250", never "0,1250": the daemon reads it with Float.parseFloat, and this
      * process formats in whatever language the desktop is set to (see DexLocale).
