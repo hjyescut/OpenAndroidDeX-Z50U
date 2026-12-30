@@ -145,6 +145,26 @@ unprivileged `shell` uid 2000; it could not read the dex or write its log from
   as root from `su -c` unless debugging: the launcher only accepts uid 2000 or
   root for the full command set; shell is what upstream expects.
 
+## v1.6 / APK v10 (2026-12-30)
+
+- Movable desktop taskbar: drag the grip (`⋮` on horizontal bars, `⋯` on vertical
+  rails) or the bar body to snap to the nearest screen edge — bottom, top, left
+  or right. The chosen edge is stored in `taskbar_edge` (`openandroiddex.xml`).
+- `wmd` v10 (503444 bytes, sha256 4b99e5353cd377143fd796f18b385fd8d94f4228200588a99954328014082772):
+  - new `TASKBAR bottom|top|left|right` protocol updates `workLeft/Top/Right/Bottom`
+    live; maximised windows fill the work rectangle, restored/dragged/resized
+    windows are clamped into it, and fullscreen ignores it (covers the whole display).
+  - side docks reserve a 52 dp rail on the left/right; top/bottom docks reserve it
+    vertically. Layouts refresh on TV resolution, DPI and caption-bar changes.
+- APK v10 (`0.3.41-z50u.10`, versionCode 346): horizontal taskbar with left grip and
+  vertical rail variant for left/right edges (navigation at top, scrollable open
+  apps in the middle, clock/battery/sound/settings/fullscreen/power/bell tray at
+  bottom); desktop title, app grid, drawer, tray popups and performance gauge all
+  avoid the docked edge. OAD 设置 → 窗口与应用 → 任务栏位置 offers bottom/top/left/right.
+  The external launcher re-pushes the saved edge every 2 s, so a watchdog/wmd
+  restart or boot order cannot rewind a top/left/right bar to bottom; the phone
+  activity no longer overwrites the external dock.
+
 ## v1.5 / APK v9 (2026-12-30)
 
 - `wmd` v9 (501672 bytes, sha256 baf1598273b0739c435a3e1c5dfd5c9791f5f3d617f57780fcf812052aea411e):
