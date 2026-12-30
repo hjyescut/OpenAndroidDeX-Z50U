@@ -469,6 +469,16 @@ final class WmClient {
     }
 
     /**
+     * Kill a package everywhere before a fresh desktop launch. Needed for singleTask apps
+     * already running on the phone: otherwise MULTIPLE_TASK is ignored, their phone task is
+     * dragged to this display, and some (e.g. Douyin) leave a full-screen Presentation on
+     * top that swallows every touch meant for the app window.
+     */
+    boolean forceStop(String pkg) {
+        return ok(request("FORCESTOP " + pkg));
+    }
+
+    /**
      * Take a window that opened on the phone and put it on the desktop.
      *
      * The other half of a start this display refused to be named in: the activity is

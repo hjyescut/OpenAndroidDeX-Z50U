@@ -314,6 +314,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private final LinkedHashSet<String> recents = new LinkedHashSet<>();
     /** Packages currently open on this display — feeds the taskbar row. */
     private final LinkedHashSet<String> runningPkgs = new LinkedHashSet<>();
+    /** Packages whose fresh desktop launch is waiting for wmd's FORCESTOP to finish. */
+    private final LinkedHashSet<String> launchingPkgs = new LinkedHashSet<>();
     private BaseAdapter adapter;
     private TextView clockView;
     private TextView dateView;
@@ -7666,7 +7668,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         final String pkg = app.component.getPackageName();
         Rect bounds = windowBoundsFor(pkg);
 
-        Intent intent = new Intent(Intent.ACTION_MAIN)
+        final Intent intent = new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(app.component)
                 .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -7698,19 +7700,76 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // of THIS display alone (scrcpy.rs, Enforcer::broadcast) and minimised windows
         // are merged into it, so it means "has a window on the desktop", open or hidden.
         //
-        // Apps whose launcher activity is singleTask/singleInstance are the honest
-        // exception — getReusableTask() forces task reuse for those regardless of this
-        // flag, so they can only ever live on one display at a time. The PC-side reclaim
-        // pass (scrcpy.rs, Enforcer::reclaim_pass) is what covers them.
+        // Apps whose launcher activity is singleTask/singleInstance ignore MULTIPLE_TASK
+        // (getReusableTask forces task reuse) and are dragged here from the phone; Douyin
+        // then leaves a full-screen Presentation window above its activity that swallows
+        // every touch, so only the OADChrome title bar's buttons still worked. On this
+        // standalone Z50U fork there is no PC-side reclaim pass; instead force-stop the
+        // package first so the activity starts fresh on this display. Protected system
+        // packages (phone/dialer/IME/default launcher) are never force-stopped.
         boolean ownTask = !runningPkgs.contains(pkg);
         if (ownTask) {
             intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
         }
-        ActivityOptions opts = shapeForDesktop(ActivityOptions.makeBasic(), bounds);
+        final ActivityOptions opts = shapeForDesktop(ActivityOptions.makeBasic(), bounds);
+        final Bundle optsBundle = opts.toBundle();
+        if (ownTask && !isProtectedFromForceStop(pkg)) {
+            if (!launchingPkgs.add(pkg)) return;   // this package is already being prepared
+            if (qsWm == null) qsWm = new WmClient();
+            final WmClient client = qsWm;
+            DexLog.step("launch", "force-stop " + pkg + " before fresh desktop launch");
+            client.post(() -> {
+                try {
+                    client.forceStop(pkg);
+                } catch (Throwable t) {
+                    DexLog.warn("launch", "force-stop " + pkg + " failed", t);
+                }
+                runOnUiThread(() -> {
+                    launchingPkgs.remove(pkg);
+                    if (isFinishing() || isDestroyed()) return;
+                    startWindowedNow(app, intent, optsBundle, bounds, ownTask);
+                });
+            });
+        } else {
+            startWindowedNow(app, intent, optsBundle, bounds, ownTask);
+        }
+    }
+
+    /**
+     * Packages that must never be force-stopped just to open a desktop copy: killing the
+     * phone/dialer during a call, the active IME, SystemUI or the stock launcher would break
+     * the phone itself. Everything else is fair game for a fresh window.
+     */
+    private boolean isProtectedFromForceStop(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return true;
+        if (pkg.equals(getPackageName())
+                || "android".equals(pkg)
+                || "com.android.systemui".equals(pkg)
+                || "com.android.phone".equals(pkg)
+                || "com.qti.phone".equals(pkg)
+                || "com.android.server.telecom".equals(pkg)
+                || "com.android.dialer".equals(pkg)
+                || "com.qti.confuridialer".equals(pkg)
+                || "com.android.incallui".equals(pkg)
+                || "com.zte.mifavor.launcher".equals(pkg)) {
+            return true;
+        }
+        try {
+            String ime = Settings.Secure.getString(getContentResolver(),
+                    Settings.Secure.DEFAULT_INPUT_METHOD);
+            if (ime != null && ime.startsWith(pkg + "/")) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private void startWindowedNow(AppEntry app, Intent intent, Bundle optsBundle,
+                                  Rect bounds, boolean ownTask) {
+        final String pkg = app.component.getPackageName();
         try {
             // startActivity is overridden below: a display that refuses launches from
             // our uid is dealt with there, once, for every screen this desktop opens.
-            startActivity(intent, opts.toBundle());
+            startActivity(intent, optsBundle);
         } catch (Exception e) {
             DexLog.warn("launch", "cannot open " + app.component.flattenToShortString(), e);
             Toast.makeText(this, getString(R.string.lx_cannot_open, app.label),

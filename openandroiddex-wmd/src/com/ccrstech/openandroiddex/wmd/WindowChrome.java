@@ -75,9 +75,12 @@ final class WindowChrome {
 
     private static final int CAPTION_DP = 44;
     private static final int TASKBAR_DP = 52;      // LauncherActivity.TASKBAR_DP
-    private static final int EDGE_DP = 16;         // touch strip straddling a window edge
+    private static final int EDGE_DP = 20;         // touch strip straddling a window edge
     private static final int TOP_EDGE_DP = 9;      // top-edge resize zone inside the title bar
     private static final int CORNER_DP = 24;
+    private static final int FULL_EXIT_W_DP = 68;  // floating exit-fullscreen pill
+    private static final int FULL_EXIT_H_DP = 32;
+    private static final int FULL_EXIT_TOP_DP = 8;
     private static final long POLL_MS = 150L;
     private static final long IGNORE_MS = 240L;
 
@@ -399,6 +402,17 @@ final class WindowChrome {
             if (e == null) {
                 e = newEntry(t, now);
                 entries.put(t.taskId, e);
+            } else if (e.fullscreen) {
+                // Full screen: the task owns the whole display and has no caption strip.
+                // Keep tracking its bounds/token, but never let the freeform clamp or the
+                // strip machinery pull it back above the taskbar.
+                if (now >= e.ignorePollUntil) {
+                    if (!e.bounds.equals(t.bounds)) e.bounds.set(t.bounds);
+                    e.token = t.token;
+                }
+                if (!ensureExitChip(e)) continue;
+                layoutOverlays(e);
+                continue;
             } else if (now >= e.ignorePollUntil) {
                 if (!e.bounds.equals(t.bounds)) {
                     e.bounds.set(t.bounds);
@@ -429,6 +443,9 @@ final class WindowChrome {
         final Rect bounds = new Rect();
         Rect maxRestore;
         boolean maximized;
+        boolean fullscreen;
+        Rect fullRestore;                 // bounds to return to after full screen
+        boolean fullRestoreMaximized;     // whether it was maximized before full screen
         int minW, minH;
         long ignorePollUntil;
         long lastTapAt;
@@ -437,6 +454,8 @@ final class WindowChrome {
         TitleBarView bar;
         EdgeView leftEdge, rightEdge, bottomEdge;
         WindowManager.LayoutParams barLp, leftLp, rightLp, bottomLp;
+        FullscreenExitView fullExit;
+        WindowManager.LayoutParams fullExitLp;
         int lpBarX, lpBarY, lpBarW, lpBarH;
         int lpLeftX, lpLeftY, lpLeftW, lpLeftH;
         int lpRightX, lpRightY, lpRightW, lpRightH;
@@ -456,6 +475,23 @@ final class WindowChrome {
                 : Math.round((t.defaultMinDp > 0 ? t.defaultMinDp : 140) * density);
         e.minW = Math.min(e.minW, Math.max(64, workRight));
         e.minH = Math.min(e.minH, Math.max(barPx + 64, workBottom));
+
+        // A window already covering the whole display with no caption strip is one
+        // of our fullscreen windows surviving a daemon restart: restore the exit pill
+        // rather than clamping it back above the taskbar.
+        boolean alreadyFull = e.bounds.left == 0 && e.bounds.top == 0
+                && e.bounds.right >= realWidth && e.bounds.bottom >= realHeight
+                && t.appBounds.top <= e.bounds.top;
+        if (alreadyFull) {
+            e.fullscreen = true;
+            e.fullRestore = defaultRestore(e);
+            e.fullRestoreMaximized = false;
+            ensureExitChip(e);
+            layoutOverlays(e);
+            log("attached fullscreen task=" + t.taskId + " " + t.pkg + "/" + t.activity
+                    + " bounds=" + e.bounds.toShortString());
+            return e;
+        }
 
         boolean changed = fitIntoWorkArea(e, e.bounds);
         // A window restored at the full work area after a daemon restart is still a
@@ -587,6 +623,60 @@ final class WindowChrome {
         if (e.bar != null) e.bar.invalidate();
     }
 
+    /**
+     * True full screen: window bounds AND app bounds cover the entire physical display
+     * (including OAD's taskbar strip), and the normal title bar / resize strips are taken
+     * down. A small translucent exit pill stays at top centre; clicking it restores the
+     * previous bounds and maximised state.
+     */
+    private static void toggleFullscreen(Entry e) {
+        if (e.token == null) return;
+        if (e.fullscreen) {
+            exitFullscreen(e);
+        } else {
+            enterFullscreen(e);
+        }
+    }
+
+    private static void enterFullscreen(Entry e) {
+        if (e.fullscreen || e.token == null) return;
+        e.fullRestore = new Rect(e.bounds);
+        e.fullRestoreMaximized = e.maximized;
+        e.fullscreen = true;
+        // Normal chrome would cover the app's own top strip; take it down and show the
+        // floating exit pill instead.
+        removeViews(e);
+        ensureExitChip(e);
+        Rect full = new Rect(0, 0, realWidth, realHeight);
+        try {
+            Object wct = Wm.newTransaction();
+            Wm.setBounds(wct, e.token, full);
+            Wm.setAppBounds(wct, e.token, new Rect(full));
+            Wm.transition(wct);
+            e.bounds.set(full);
+            strippedIds.remove(e.taskId);
+        } catch (Throwable t) {
+            log("fullscreen " + e.taskId + ": " + t);
+        }
+        e.ignorePollUntil = SystemClock.uptimeMillis() + IGNORE_MS;
+        layoutOverlays(e);
+    }
+
+    private static void exitFullscreen(Entry e) {
+        if (!e.fullscreen) return;
+        e.fullscreen = false;
+        Rect target = e.fullRestore != null ? new Rect(e.fullRestore) : defaultRestore(e);
+        e.maximized = e.fullRestoreMaximized;
+        e.fullRestore = null;
+        e.fullRestoreMaximized = false;
+        removeViews(e);
+        fitIntoWorkArea(e, target);
+        ensureViews(e);
+        applyAnimated(e, target);
+        e.ignorePollUntil = SystemClock.uptimeMillis() + IGNORE_MS;
+        if (e.bar != null) e.bar.invalidate();
+    }
+
     private static Rect defaultRestore(Entry e) {
         int w = Math.min(workRight * 3 / 4, Math.max(e.minW, e.bounds.width()));
         int h = Math.min(workBottom * 3 / 4, Math.max(e.minH, e.bounds.height()));
@@ -603,7 +693,10 @@ final class WindowChrome {
             case 1: // maximize / restore
                 toggleMaximize(e);
                 break;
-            case 2: // close
+            case 2: // full screen / exit full screen
+                toggleFullscreen(e);
+                break;
+            case 3: // close
                 try {
                     Wm.removeTask(e.taskId);
                 } catch (Throwable t) {
@@ -637,6 +730,7 @@ final class WindowChrome {
     }
 
     private static boolean ensureViews(Entry e) {
+        if (e.fullscreen) return ensureExitChip(e);
         if (e.bar != null) return true;
         if (windowManager == null || displayContext == null) return false;
         try {
@@ -664,9 +758,25 @@ final class WindowChrome {
         }
     }
 
+    private static boolean ensureExitChip(Entry e) {
+        if (e.fullExit != null) return true;
+        if (windowManager == null || displayContext == null) return false;
+        try {
+            e.fullExit = new FullscreenExitView(displayContext, e);
+            e.fullExitLp = makeLp(1, 1, 0, 0, "OADChromeFullExit-" + e.taskId);
+            windowManager.addView(e.fullExit, e.fullExitLp);
+            return true;
+        } catch (Throwable t) {
+            logThrottled("add fullscreen exit: " + t);
+            e.fullExit = null;
+            e.fullExitLp = null;
+            return false;
+        }
+    }
+
     private static void removeViews(Entry e) {
         if (windowManager != null) {
-            for (View v : new View[]{e.bar, e.leftEdge, e.rightEdge, e.bottomEdge}) {
+            for (View v : new View[]{e.bar, e.leftEdge, e.rightEdge, e.bottomEdge, e.fullExit}) {
                 if (v == null) continue;
                 try {
                     windowManager.removeViewImmediate(v);
@@ -676,10 +786,25 @@ final class WindowChrome {
         }
         e.bar = null; e.leftEdge = null; e.rightEdge = null; e.bottomEdge = null;
         e.barLp = null; e.leftLp = null; e.rightLp = null; e.bottomLp = null;
+        e.fullExit = null; e.fullExitLp = null;
     }
 
     private static void layoutOverlays(Entry e) {
-        if (e.bar == null || windowManager == null) return;
+        if (windowManager == null) return;
+        if (e.fullscreen) {
+            if (e.fullExit == null || e.fullExitLp == null) return;
+            int cw = Math.max(1, Math.round(FULL_EXIT_W_DP * density));
+            int ch = Math.max(1, Math.round(FULL_EXIT_H_DP * density));
+            int cx = Math.max(0, (realWidth - cw) / 2);
+            int cy = Math.max(0, Math.round(FULL_EXIT_TOP_DP * density));
+            WindowManager.LayoutParams lp = e.fullExitLp;
+            if (lp.width != cw || lp.height != ch || lp.x != cx || lp.y != cy) {
+                lp.width = cw; lp.height = ch; lp.x = cx; lp.y = cy;
+                try { windowManager.updateViewLayout(e.fullExit, lp); } catch (Throwable ignored) {}
+            }
+            return;
+        }
+        if (e.bar == null) return;
         Rect b = e.bounds;
         int w = Math.max(1, b.width());
         // Title bar.
@@ -708,21 +833,113 @@ final class WindowChrome {
         }
     }
 
-    /** Transparent, touchable resize edge. */
+    /** Resize edge: a translucent grip window with a faint visible window border. */
     private static final class EdgeView extends View {
         final Entry entry;
         final int mode;
+        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         EdgeView(Context c, Entry e, int mode) {
             super(c);
             this.entry = e;
             this.mode = mode;
             setClickable(true);
+            setWillNotDraw(false);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float stroke = Math.max(1.5f, density * 1.2f);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke);
+            // A thin bright line on the window boundary makes the resize zone visible
+            // instead of an invisible 21px strip that only a lucky drag finds.
+            paint.setColor(0x70E8EEF7);
+            if (mode == M_BOTTOM) {
+                float y = h / 2f;
+                canvas.drawLine(0, y, w, y, paint);
+            } else {
+                float x = w / 2f;
+                canvas.drawLine(x, 0, x, h, paint);
+            }
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent ev) {
             return edgeTouch(entry, mode, ev);
+        }
+    }
+
+    /** Floating pill shown only in full screen: one tap restores the previous window. */
+    private static final class FullscreenExitView extends View {
+        final Entry entry;
+        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        boolean pressed;
+
+        FullscreenExitView(Context c, Entry e) {
+            super(c);
+            this.entry = e;
+            setClickable(true);
+            setWillNotDraw(false);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float r = h / 2f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(pressed ? 0xF2343B4A : 0xD91A1F29);
+            canvas.drawRoundRect(1, 1, w - 1, h - 1, r, r, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, density * 1.1f));
+            paint.setColor(0x55FFFFFF);
+            canvas.drawRoundRect(1, 1, w - 1, h - 1, r, r, paint);
+
+            // Four inward-facing corner brackets: the familiar exit-fullscreen glyph.
+            float cx = w / 2f, cy = h / 2f;
+            float s = Math.max(5f, density * 5.2f);
+            float arm = Math.max(4f, density * 3.6f);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(2f, density * 1.7f));
+            paint.setStrokeCap(Paint.Cap.SQUARE);
+            paint.setColor(0xF2FFFFFF);
+            // top-left
+            canvas.drawLine(cx - s, cy - s, cx - s + arm, cy - s, paint);
+            canvas.drawLine(cx - s, cy - s, cx - s, cy - s + arm, paint);
+            // top-right
+            canvas.drawLine(cx + s, cy - s, cx + s - arm, cy - s, paint);
+            canvas.drawLine(cx + s, cy - s, cx + s, cy - s + arm, paint);
+            // bottom-left
+            canvas.drawLine(cx - s, cy + s, cx - s + arm, cy + s, paint);
+            canvas.drawLine(cx - s, cy + s, cx - s, cy + s - arm, paint);
+            // bottom-right
+            canvas.drawLine(cx + s, cy + s, cx + s - arm, cy + s, paint);
+            canvas.drawLine(cx + s, cy + s, cx + s, cy + s - arm, paint);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                pressed = true;
+                invalidate();
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP) {
+                pressed = false;
+                invalidate();
+                toggleFullscreen(entry);
+                return true;
+            }
+            if (action == MotionEvent.ACTION_CANCEL) {
+                pressed = false;
+                invalidate();
+                return true;
+            }
+            return true;
         }
     }
 
@@ -774,9 +991,9 @@ final class WindowChrome {
             }
 
             float bw = buttonWidth(w, h);
-            float bx0 = w - 3 * bw;
+            float bx0 = w - 4 * bw;
             // subtle separators / pressed background
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 4; i++) {
                 float left = bx0 + i * bw;
                 if (pressedButton == i + 1) {
                     paint.setStyle(Paint.Style.FILL);
@@ -799,6 +1016,21 @@ final class WindowChrome {
                     } else {
                         canvas.drawRect(cx - s, cy - s, cx + s, cy + s, paint);
                     }
+                } else if (i == 2) { // full screen: four corner brackets
+                    float q = s * 0.9f;
+                    float arm = Math.max(3f, s * 0.55f);
+                    // top-left
+                    canvas.drawLine(cx - q, cy - q, cx - q + arm, cy - q, paint);
+                    canvas.drawLine(cx - q, cy - q, cx - q, cy - q + arm, paint);
+                    // top-right
+                    canvas.drawLine(cx + q, cy - q, cx + q - arm, cy - q, paint);
+                    canvas.drawLine(cx + q, cy - q, cx + q, cy - q + arm, paint);
+                    // bottom-left
+                    canvas.drawLine(cx - q, cy + q, cx - q + arm, cy + q, paint);
+                    canvas.drawLine(cx - q, cy + q, cx - q, cy + q - arm, paint);
+                    // bottom-right
+                    canvas.drawLine(cx + q, cy + q, cx + q - arm, cy + q, paint);
+                    canvas.drawLine(cx + q, cy + q, cx + q, cy + q - arm, paint);
                 } else { // close: X
                     canvas.drawLine(cx - s, cy - s, cx + s, cy + s, paint);
                     canvas.drawLine(cx + s, cy - s, cx - s, cy + s, paint);
@@ -813,7 +1045,9 @@ final class WindowChrome {
     }
 
     private static float buttonWidth(int w, int h) {
-        return Math.max(1f, Math.min(h, w / 4f));
+        // Four buttons (min / max / fullscreen / close), leaving 1/5 of the bar as drag area
+        // even on a minimum-width window.
+        return Math.max(1f, Math.min(h, w / 5f));
     }
 
     // ── touch handling ──────────────────────────────────────────────────────
@@ -821,7 +1055,7 @@ final class WindowChrome {
     private static final class Interaction {
         Entry e;
         int mode = M_DRAG;
-        int button;           // 1=min, 2=max, 3=close; 0=not a button
+        int button;           // 1=min, 2=max/restore, 3=fullscreen, 4=close; 0=not a button
         float downX, downY;
         final Rect start = new Rect();
         boolean started;
@@ -841,11 +1075,11 @@ final class WindowChrome {
             int w = Math.max(1, bar.getWidth());
             int h = Math.max(1, bar.getHeight());
             float bw = buttonWidth(w, h);
-            float bx0 = w - 3 * bw;
+            float bx0 = w - 4 * bw;
             if (vx >= bx0) {
                 int idx = (int) ((vx - bx0) / bw);
                 if (idx < 0) idx = 0;
-                if (idx > 2) idx = 2;
+                if (idx > 3) idx = 3;
                 d.button = idx + 1;
             } else if (vy <= topEdgePx) {
                 if (vx <= cornerPx) d.mode = M_TOP_LEFT;
@@ -906,7 +1140,7 @@ final class WindowChrome {
                     int w = Math.max(1, bar.getWidth());
                     int h = Math.max(1, bar.getHeight());
                     float bw = buttonWidth(w, h);
-                    float bx0 = w - 3 * bw;
+                    float bx0 = w - 4 * bw;
                     int idx = (int) ((vx - bx0) / bw);
                     int want = d.button - 1;
                     if (vx >= bx0 && idx == want) performButton(e, want);

@@ -28,9 +28,12 @@ fork contributors and are licensed under GPL-3.0-or-later.
    Activity on a MyOS secondary display (MyOS composites every overlay —
    including `TYPE_ACCESSIBILITY_OVERLAY` — under the opaque desktop there, so
    the taskbar sent to CaptionService was invisible; freeform apps still reserve
-   `bottomChrome()` and leave the in-activity strip visible), and restores the desktop
+   `bottomChrome()` and leave the in-activity strip visible), restores the desktop
    task to full display bounds via `wmd` (`ensureMyOsDesktopBounds`) after
-   MyOS shrinks it when the first freeform window opens.
+   MyOS shrinks it when the first freeform window opens, and (v7) performs a
+   wmd `FORCESTOP <pkg>` before a fresh freeform launch of a non-protected app
+   so an existing phone-screen task cannot be migrated to the external display
+   with a full-screen `TYPE_PRESENTATION` overlay that intercepts touches.
 3. `z50u/magisk/z50u_openandroiddex/` (new): Magisk module
    `z50u_openandroiddex` that provides the PC-side glue OpenAndroidDeX normally
    needs over adb for standalone mode: sets `hidden_api_policy=1`, grants
@@ -42,15 +45,17 @@ fork contributors and are licensed under GPL-3.0-or-later.
    and keeping the uid-2000 wmd dex/log in `/data/local/tmp/z50u_openandroiddex`
    because `/data/adb` is root-only).
 4. `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/WindowChrome.java`
-   (new, v6): Android 13 / MyOS 13 window decorations drawn by the shell-uid
-   wmd daemon as `TYPE_NAVIGATION_BAR_PANEL` overlays — 44dp title bar (drag
-   handle, minimize, maximize/restore, close, double-tap maximize), 16dp
-   left/right/bottom resize edges, top-edge resize zone, work-area clamping,
-   caption-strip reservation via `setAppBounds`, and `MIN <taskId>` events
-   round-tripped to `CaptionService` so minimized windows stay pinned on the
-   taskbar. `WmDaemon.java` runs a main Looper for the overlay views, moves the
-   socket accept loop to a daemon thread and adds `CHROME <display>`,
-   `CHROME OFF`, `CHROME_EVENTS`; `WmClient.java` exposes those calls;
+   (new, v7): Android 13 / MyOS 13 window decorations drawn by the shell-uid
+   wmd daemon as panel overlays — a 44dp title bar (drag handle, minimize,
+   maximize/restore, fullscreen, close, double-tap maximize), 20dp
+   left/right/bottom resize edges with a visible thin border, top-edge resize
+   zone, work-area clamping, caption-strip reservation via `setAppBounds`, a
+   fullscreen mode that covers the whole display with a top-center exit pill and
+   restores exact saved bounds, and `MIN <taskId>` events round-tripped to
+   `CaptionService` so minimized windows stay pinned on the taskbar.
+   `WmDaemon.java` runs a main Looper for the overlay views, moves the socket
+   accept loop to a daemon thread and adds `CHROME <display>`, `CHROME OFF`,
+   `CHROME_EVENTS`, `FORCESTOP <pkg>`; `WmClient.java` exposes those calls;
    `CaptionService.java` arms chrome on ZTE/MyOS API 33 displays, drains
    `CHROME_EVENTS` and calls `onMinimise()` from its existing minimised-task
    map. No text is drawn with `Canvas.drawText` because app_process aborts on

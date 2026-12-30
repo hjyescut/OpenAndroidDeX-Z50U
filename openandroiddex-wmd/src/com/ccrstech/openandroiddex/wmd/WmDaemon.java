@@ -126,6 +126,10 @@ public final class WmDaemon {
     static final java.util.regex.Pattern COMPONENT =
             java.util.regex.Pattern.compile("[A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+");
 
+    /** A package name, safe to hand to the shell on a FORCESTOP line. */
+    static final java.util.regex.Pattern PACKAGE =
+            java.util.regex.Pattern.compile("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*");
+
     public static void main(String[] args) {
         int port = args.length > 0 ? Integer.parseInt(args[0]) : PORT;
         // The main thread must own a Looper for the Android-13 WindowChrome overlays
@@ -316,6 +320,23 @@ public final class WmDaemon {
                 // accessibility: dead scrcpy sessions leave their virtual displays
                 // behind, and only the live one is running our launcher.
                 out.println("OK " + Wm.displayHosting(a.length > 1 ? a[1] : LAUNCHER));
+                return;
+            }
+
+            case "FORCESTOP": {
+                // "FORCESTOP <pkg>" — kill a package everywhere before the launcher opens a
+                // fresh window for it. Needed for singleTask apps that already have a task on
+                // the phone: MULTIPLE_TASK cannot mint a second task for them, so a plain
+                // launch drags the phone task over (and can leave a full-screen Presentation
+                // on top that swallows all input). uid 2000 may run am force-stop.
+                String pkg = a.length > 1 ? a[1] : "";
+                if (!PACKAGE.matcher(pkg).matches()) {
+                    out.println("ERR bad package: " + pkg);
+                    return;
+                }
+                String r = sh("am force-stop " + pkg);
+                boolean failed = r.contains("Error") || r.contains("Exception");
+                out.println(failed ? "ERR " + r.replace('\n', ' ') : "OK");
                 return;
             }
 

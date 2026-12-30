@@ -24,22 +24,33 @@ to set several things over adb. This module applies them at boot:
    `com.ccrstech.openandroiddex.launcher/.LauncherActivity` on that display
    with root `am start --display <id>`.
 
-## MyOS 13 behaviour verified on NX712J (v1.2)
+## MyOS 13 behaviour verified on NX712J (v1.3)
 
-- **Android 13 window chrome (`WindowChrome`, v1.2).** Android 13 lacks
+- **Android 13 window chrome (`WindowChrome`, v1.3).** Android 13 lacks
   `AccessibilityService.attachAccessibilityOverlayToWindow` (API 34), and
   MyOS 13's native freeform caption bar is dark/non-interactive on the
-  secondary display. `openandroiddex-wmd` now draws its own 44dp title bar
-  and 16dp resize edges as `TYPE_NAVIGATION_BAR_PANEL` overlay windows above
-  each freeform task: drag to move, drag left/right/bottom edges or top edge
-  to resize, right-hand buttons minimize / maximize-or-restore / close, and
-  double-tap the title bar to maximize/restore. The window manager reserves
-  the title-bar strip via `setAppBounds` so app content starts below it.
-  Verified on an Android 13 overlay display (2560×1440, 213dpi) with
-  Settings: move +100/+100, left/right/top/bottom/corner resize, maximize to
-  0,0–2560,1371, restore to exact prior rect, minimize → `MIN` event →
-  CaptionService hide, close → task removed, and daemon restart keeps the
-  maximized/restore state.
+  secondary display. `openandroiddex-wmd` draws its own 44dp title bar
+  and 20dp resize edges as panel overlay windows above each freeform task,
+  plus a thin visible border on the boundary. Title-bar controls are
+  minimize / maximize-or-restore / fullscreen / close (4 buttons), and
+  double-tap the title bar toggles maximize/restore. Fullscreen makes the task
+  cover the whole physical display (including the OAD taskbar), removes the
+  normal chrome, and shows a small top-center exit pill; exiting fullscreen
+  restores the exact saved bounds and maximized state. Verified on the real
+  Xiaomi P27QBB-RA HDMI display (2560×1440, 213dpi): title-bar drag,
+  left-edge resize, minimize → taskbar restore, maximize/restore,
+  fullscreen/exit, close, and content taps inside Douyin/X browser.
+- **`FORCESTOP <pkg>` socket command + fresh-launch cleanup.** When the OAD
+  drawer launches an app that has no freeform task yet, the launcher first asks
+  wmd to `am force-stop <pkg>` (protected list: OAD itself, system UI, phone,
+  dialer, default input method and ZTE launcher), then starts it with freeform
+  options. This prevents a pre-existing phone-screen task from being migrated
+  to the external display and spawning a full-screen `TYPE_PRESENTATION`
+  window that intercepts touches. Verified end-to-end with Douyin already
+  running on the phone display: after tapping its drawer icon, the phone task
+  was gone, a new freeform task opened on HDMI, no `TYPE_PRESENTATION` window
+  remained, and taps inside the app switched tabs normally. Trade-off: a fresh
+  launch ends that app's existing phone-screen task/background process.
 - **App overlays are force-hidden on the secondary display.** MyOS marks
   `TYPE_APPLICATION_OVERLAY` windows on a secondary display
   `mForceHideNonSystemOverlayWindow=true`; the OAD drawer and taskbar therefore
@@ -62,8 +73,8 @@ to set several things over adb. This module applies them at boot:
 
 ## Install
 
-1. Install the fork APK (`OpenAndroidDeX-Z50U-debug-v6.apk`) normally or silently.
-2. Flash `z50u_openandroiddex_v1.2.zip` in Magisk (or copy the folder to
+1. Install the fork APK (`OpenAndroidDeX-Z50U-debug-v7.apk`) normally or silently.
+2. Flash `z50u_openandroiddex_v1.3.zip` in Magisk (or copy the folder to
    `/data/adb/modules/z50u_openandroiddex` and reboot).
 3. Reboot. Check logs:
    - `/data/adb/z50u_openandroiddex/oad.log`
