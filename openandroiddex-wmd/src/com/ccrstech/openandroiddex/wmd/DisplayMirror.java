@@ -9,6 +9,8 @@ import android.view.Display;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceControl;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Z50U TV / mirror control for the wired external display.
@@ -59,6 +61,21 @@ final class DisplayMirror {
     // reports the requested size, then stretch the Launcher task to fill it.
     private static boolean pendingDesktopFit;
     private static int pendingDesktopW, pendingDesktopH;
+    // v9: a TV size / density / overscan change on MyOS can make the OEM
+    // external-display service tear the old logical display down and recreate it
+    // with a new id. Apps that lived on the old display are then dumped onto the
+    // phone display (0), which looked like "the video turned into a window / went
+    // back to the phone" after switching TV resolution. Snapshot the apps that
+    // were on the TV right before the command and move them back afterwards.
+    private static final class SavedApp {
+        int taskId;
+        String pkg;
+        String activity;
+        int tries;
+        boolean relaunched;
+    }
+    private static final ArrayList<SavedApp> savedApps = new ArrayList<>();
+    private static long savedUntil;
 
     private DisplayMirror() {
     }
@@ -90,6 +107,12 @@ final class DisplayMirror {
     }
 
     /** The wired external display, or null. Picks the largest active non-internal display. */
+    /** v9: id of the external display, or -1. */
+    static int externalId() {
+        Ext d = external();
+        return d == null ? -1 : d.id;
+    }
+
     static Ext external() {
         Ext best = null;
         for (int id : displayIds()) {
@@ -396,6 +419,7 @@ final class DisplayMirror {
                 pendingDesktopW = d.pw;
                 pendingDesktopH = d.ph;
                 pendingDesktopFit = true;
+                WindowChrome.armTvReflow(false);
             } else {
                 if (w < 320 || h < 240 || w > 7680 || h > 4320) {
                     return "ERR resolution out of range";
@@ -404,12 +428,14 @@ final class DisplayMirror {
                 baseH = h;
                 WmDaemon.sh("cmd display clear-user-preferred-display-mode " + d.id);
                 applyLogicalSize(d);
+                WindowChrome.armTvReflow(fit);
             }
             return stateLine();
         }
     }
 
     private static void applyLogicalSize(Ext d) {
+        snapshotExternalApps(d.id);
         int w = baseW, h = baseH;
         if (w <= 0 || h <= 0) {
             WmDaemon.sh("wm size reset -d " + d.id);
@@ -433,6 +459,7 @@ final class DisplayMirror {
         synchronized (LOCK) {
             Ext d = external();
             if (d == null) return "ERR no external display";
+            snapshotExternalApps(d.id);
             if (dpi <= 0) {
                 WmDaemon.sh("wm density reset -d " + d.id);
             } else {
@@ -442,6 +469,7 @@ final class DisplayMirror {
             pendingDesktopW = d.w;
             pendingDesktopH = d.h;
             pendingDesktopFit = true;
+            WindowChrome.armTvReflow(fit);
             return stateLine();
         }
     }
@@ -458,6 +486,7 @@ final class DisplayMirror {
                 baseH = d.h;
             }
             applyLogicalSize(d);
+            WindowChrome.armTvReflow(on);
             return stateLine();
         }
     }
@@ -519,11 +548,101 @@ final class DisplayMirror {
                     System.out.println("desktop bounds restored to " + want + " on display " + d.id);
                 }
                 pendingDesktopFit = false;
+                WindowChrome.armTvReflow(fit);
                 return;
             }
         } catch (Throwable t) {
             System.out.println("desktop bounds restore: " + t);
         }
+    }
+
+    // ── v9: keep TV apps on the TV across a display re-create ───────────────
+
+    private static void snapshotExternalApps(int displayId) {
+        try {
+            savedApps.clear();
+            savedUntil = SystemClock.uptimeMillis() + 20000;
+            for (Wm.TaskRec t : Wm.tasksOnDisplay(displayId)) {
+                if (t == null || t.pkg == null) continue;
+                if (WmDaemon.LAUNCHER.equals(t.pkg)) continue;
+                if (t.activityType == 2 || t.activityType == 3) continue; // home / recents
+                if (t.activity != null && t.activity.endsWith("MirrorInputActivity")) continue;
+                SavedApp s = new SavedApp();
+                s.taskId = t.taskId;
+                s.pkg = t.pkg;
+                s.activity = t.activity;
+                savedApps.add(s);
+            }
+            if (!savedApps.isEmpty()) {
+                System.out.println("tv save apps=" + savedApps.size() + " on display " + displayId);
+            }
+        } catch (Throwable t) {
+            System.out.println("tv save apps: " + t);
+        }
+    }
+
+    private static void recoverSavedApps(Ext d) {
+        if (savedApps.isEmpty()) return;
+        long now = SystemClock.uptimeMillis();
+        if (now > savedUntil) {
+            savedApps.clear();
+            return;
+        }
+        List<Wm.TaskRec> all;
+        try {
+            all = Wm.allTasks();
+        } catch (Throwable t) {
+            return;
+        }
+        boolean moved = false;
+        for (int i = savedApps.size() - 1; i >= 0; i--) {
+            SavedApp s = savedApps.get(i);
+            Wm.TaskRec found = null;
+            for (Wm.TaskRec t : all) {
+                if (t.taskId == s.taskId) {
+                    found = t;
+                    break;
+                }
+            }
+            if (found != null && found.displayId == d.id) {
+                savedApps.remove(i);
+                continue;
+            }
+            if (found != null) {
+                // The task survived but got moved to the phone display when the
+                // external display was recreated. Move it back and raise it.
+                if (s.tries >= 4) {
+                    savedApps.remove(i);
+                    continue;
+                }
+                s.tries++;
+                try {
+                    Wm.moveTaskToDisplay(found.taskId, d.id);
+                    AppTasks.focus(found.taskId);
+                    System.out.println("tv restore task=" + found.taskId + " " + found.pkg
+                            + " from display " + found.displayId + " -> " + d.id);
+                    moved = true;
+                } catch (Throwable t) {
+                    System.out.println("tv restore task=" + found.taskId + ": " + t);
+                }
+                continue;
+            }
+            // Task disappeared entirely: relaunch its component once on the TV.
+            if (!s.relaunched && s.pkg != null && s.activity != null && !s.activity.equals("?")) {
+                s.relaunched = true;
+                try {
+                    WmDaemon.sh("am start --user 0 --display " + d.id + " -n "
+                            + s.pkg + "/" + s.activity);
+                    System.out.println("tv relaunch " + s.pkg + "/" + s.activity + " on " + d.id);
+                    moved = true;
+                } catch (Throwable t) {
+                    System.out.println("tv relaunch " + s.pkg + ": " + t);
+                }
+                continue;
+            }
+            savedApps.remove(i);
+        }
+        if (moved) WindowChrome.armTvReflow(fit);
     }
 
     static void tick() {
@@ -536,6 +655,7 @@ final class DisplayMirror {
                     return;
                 }
                 activeExt = d;
+                recoverSavedApps(d);
                 restoreDesktopIfNeeded(d);
                 if (!"mirror".equals(mode)) return;
                 PhoneScreen ps = PhoneScreen.now();

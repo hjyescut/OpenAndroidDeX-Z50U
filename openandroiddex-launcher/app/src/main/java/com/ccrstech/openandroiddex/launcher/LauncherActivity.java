@@ -11,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
@@ -1371,6 +1372,15 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // returns to the front; without this, Home leaves a narrow desktop column.
         ensureMyOsDesktopBounds("resume");
         Z50UCompat.hideFreeformCaption(this);
+        applyCaptionBarPref();
+    }
+
+    /** v9: push the user's caption/title-bar height to wmd (also re-sent on resume/rebuild). */
+    private void applyCaptionBarPref() {
+        final int dp = DexPrefs.captionBarDp(this);
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        client.post(() -> client.captionBar(dp));
     }
 
     @Override
@@ -1681,7 +1691,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      * wallpaper still needs white labels.
      */
     boolean deskLightInk() {
-        return Wallpapers.lightInk(
+        return Wallpapers.lightInk(this,
                 DexPrefs.wallpaper(this),
                 DexPrefs.getInt(this, DexPrefs.KEY_WALL_DIM, DexPrefs.DEF_WALL_DIM));
     }
@@ -2240,7 +2250,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
-        lp.topMargin = topSystemInset() + dp(12);
+        int topStripDp = DexPrefs.desktopTopDp(this);
+        lp.topMargin = topSystemInset() + dp(Math.max(4, Math.round(topStripDp * 0.21f)));
         lp.rightMargin = dp(12);
         // Added last, so it draws over the icon grid rather than under it.
         rootFrame.addView(perfGaugeView, lp);
@@ -2276,7 +2287,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private void buildUi() {
         FrameLayout root = new FrameLayout(this);
         rootFrame = root;
-        root.setBackground(Wallpapers.drawable(
+        root.setBackground(Wallpapers.drawable(this,
                 DexPrefs.wallpaper(this),
                 DexPrefs.getInt(this, DexPrefs.KEY_WALL_DIM, DexPrefs.DEF_WALL_DIM),
                 theme.grainAlpha, theme.paperTexture));
@@ -2287,8 +2298,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // The insets are 0 on a desktop display, which has no system bars of
         // its own; on the phone's screen they are what keeps the first row of
         // icons out from under the status bar and the gesture pill.
+        int topStripDp = DexPrefs.desktopTopDp(this);
         desktopGrid.setPadding(dp(compact ? 10 : 18),
-                topSystemInset() + dp(compact ? 34 : 56),
+                topSystemInset() + dp(compact ? Math.min(34, topStripDp) : topStripDp),
                 dp(compact ? 10 : 18),
                 deskBottomInset());
         root.addView(desktopGrid, new FrameLayout.LayoutParams(
@@ -2302,7 +2314,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         title.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(13));
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setPadding(dp(compact ? 14 : 28),
-                topSystemInset() + dp(compact ? 10 : 18), 0, 0);
+                topSystemInset() + dp(compact ? 10 : Math.max(6, Math.round(topStripDp * 0.32f))), 0, 0);
         root.addView(title, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -2314,6 +2326,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
         setContentView(root);
         Z50UCompat.hideFreeformCaption(this);
+        applyCaptionBarPref();
         DexCursors.decorate(root);
         // The grid is clickable ONLY so the empty-desktop long-press fires
         // (DesktopGrid's constructor), and decorate's tree walk cannot tell
@@ -8053,7 +8066,12 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         }
         final ActivityOptions opts = shapeForDesktop(ActivityOptions.makeBasic(), bounds);
         final Bundle optsBundle = opts.toBundle();
-        if (ownTask && !isProtectedFromForceStop(pkg)) {
+        // v9 switching rule: only singleTask/singleInstance activities (and an explicit
+        // phone->TV cast) need the phone's copy killed first. Standard apps get their own
+        // MULTIPLE_TASK instance on the desktop and keep running on the phone untouched.
+        boolean killFirst = ownTask && !isProtectedFromForceStop(pkg)
+                && (freshDesktopCopy || isSingleTaskActivity(app.component));
+        if (killFirst) {
             if (!launchingPkgs.add(pkg)) return;   // this package is already being prepared
             if (qsWm == null) qsWm = new WmClient();
             final WmClient client = qsWm;
@@ -8079,6 +8097,18 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             });
         } else {
             startWindowedNow(app, intent, optsBundle, bounds, ownTask);
+        }
+    }
+
+    /** True for launchMode=singleTask/singleInstance, which ignore MULTIPLE_TASK. */
+    private boolean isSingleTaskActivity(ComponentName cn) {
+        try {
+            ActivityInfo ai = getPackageManager().getActivityInfo(cn, 0);
+            return ai.launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
+                    || ai.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE;
+        } catch (Throwable t) {
+            // Unknown launch mode: keep the old conservative fresh-launch path.
+            return true;
         }
     }
 

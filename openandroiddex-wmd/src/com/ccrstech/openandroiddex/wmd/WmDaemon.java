@@ -995,7 +995,87 @@ public final class WmDaemon {
 
             // ── Z50U external TV / mirror controls ──────────────────────────
             case "CASTSTATE": {
-                out.println(DisplayMirror.stateLine());
+                out.println(DisplayMirror.stateLine() + castInputState());
+                return;
+            }
+
+            case "FOCUSANY": {
+                // FOCUSANY 0|ext — phone-side cast menu: deliberately hand keyboard/pointer
+                // focus to the phone screen or back to the external display.
+                if (a.length < 2) {
+                    out.println("ERR usage: FOCUSANY <display>");
+                    return;
+                }
+                int d = i(a, 1);
+                int ext = DisplayMirror.externalId();
+                if (d != 0 && d != ext) {
+                    out.println("ERR no such display " + d);
+                    return;
+                }
+                int task;
+                if (d == 0) {
+                    // Before Android 14 setFocusedTask only raises a task inside its own
+                    // display; a cancelled touch on the phone's screen is what makes
+                    // display 0 the top focused display and moves the keyboard/pointer
+                    // there (AppInput.pressTakenBack). The press is cancelled, so it
+                    // cannot click whatever is under the centre of the screen.
+                    try {
+                        PhoneScreen ps = PhoneScreen.now();
+                        boolean sent = padInput(0).pressTakenBack(ps.width / 2, ps.height / 2);
+                        log("focusany: phone press=" + sent);
+                        if (sent) sleep(140);
+                    } catch (Throwable t) {
+                        log("focusany phone press: " + t);
+                    }
+                    task = focusTopTask(0);
+                } else {
+                    if (AppTasks.focusedDisplay() == 0) {
+                        try {
+                            AppTasks.Task top = AppTasks.topApp(ext, LAUNCHER);
+                            if (top != null) {
+                                Rect b = Wm.taskById(ext, top.id).bounds;
+                                // bounds are already on the external display;
+                                // padInput uses the same pixel space as its view.
+                                boolean sent = padInput(ext).pressTakenBack(b.centerX(), b.centerY());
+                                log("focusany: ext press=" + sent + " task=" + top.id);
+                                if (sent) sleep(140);
+                            }
+                        } catch (Throwable t) {
+                            log("focusany ext press: " + t);
+                        }
+                    }
+                    task = giveKeyboard(d);
+                }
+                out.println("OK " + task + " focus=" + AppTasks.focusedDisplay());
+                return;
+            }
+
+            case "PULLAPP": {
+                // Move the top app on the external display back to the phone screen.
+                int ext = DisplayMirror.externalId();
+                if (ext < 0) {
+                    out.println("ERR no external display");
+                    return;
+                }
+                AppTasks.Task app = AppTasks.topApp(ext, LAUNCHER);
+                if (app == null) {
+                    out.println("ERR no app on external display");
+                    return;
+                }
+                Wm.moveTaskToDisplay(app.id, 0);
+                AppTasks.focus(app.id);
+                out.println("OK " + app.pkg + " " + app.id);
+                return;
+            }
+
+            case "BARS": {
+                // BARS <captionDp> — title-bar height in dp from the launcher Settings.
+                if (a.length < 2) {
+                    out.println("ERR usage: BARS <dp>");
+                    return;
+                }
+                WindowChrome.setCaptionDp(i(a, 1));
+                out.println("OK " + i(a, 1));
                 return;
             }
 
@@ -1389,12 +1469,47 @@ public final class WmDaemon {
      * focused, holding every key behind it, until it times out. Its top task is the one
      * given focus: on a desktop that is the window in front, or the desktop itself.
      */
+    /** v9: focused display + external top app, appended to CASTSTATE. */
+    private static String castInputState() {
+        int ext = DisplayMirror.externalId();
+        int focus = AppTasks.focusedDisplay();
+        String pkg = "-";
+        int task = -1;
+        if (ext > 0) {
+            try {
+                AppTasks.Task t = AppTasks.topApp(ext, LAUNCHER);
+                if (t != null) {
+                    pkg = t.pkg;
+                    task = t.id;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return " focus=" + focus + " extPkg=" + pkg + " extTask=" + task;
+    }
+
+    /** Raise the top visible task of a display even if ATM already calls it focused. */
+    private static int focusTopTask(int displayId) {
+        for (AppTasks.Task t : AppTasks.onDisplay(displayId)) {
+            if (!t.visible || t.pkg == null || t.pkg.isEmpty()) continue;
+            int id = t.leafId > 0 ? t.leafId : t.id;
+            AppTasks.focus(id);
+            log("focusTopTask display=" + displayId + " task=" + id + " pkg=" + t.pkg
+                    + " -> atmFocus=" + AppTasks.focusedDisplay());
+            return id;
+        }
+        return -1;
+    }
+
     private static int giveKeyboard(int displayId) {
         if (AppTasks.focusedDisplay() == displayId) return 0;
         for (AppTasks.Task t : AppTasks.onDisplay(displayId)) {
             if (!t.visible) continue;
-            AppTasks.focus(t.id);
-            return t.id;
+            int id = t.leafId > 0 ? t.leafId : t.id;
+            AppTasks.focus(id);
+            int now = AppTasks.focusedDisplay();
+            log("giveKeyboard display=" + displayId + " task=" + id + " pkg=" + t.pkg + " -> focus=" + now);
+            if (now == displayId) return id;
         }
         return -1;
     }

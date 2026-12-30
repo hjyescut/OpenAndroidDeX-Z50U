@@ -19,6 +19,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -28,20 +30,23 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Z50U: phone-side casting UI.
+ * Z50U v9: phone-side casting / display control menu.
  *
- * The stock "正在投屏…" pill belongs to SystemUI and cannot be tapped by a normal app, so
- * CaptionService hosts a small accessibility-overlay pill in the same spot on display 0.
- * Tapping it opens a compact panel that drives wmd's Z50U cast verbs:
- *   - TV / mirror mode switch
- *   - TV logical resolution + DPI (presets + custom values)
- *   - video overscan ("去黑边")
- *   - send the current phone foreground app to the TV desktop, maximized
- * In mirror mode a transparent, focusable overlay on the external display captures
- * touch / mouse / keyboard and feeds them back to the phone display.
+ * Differences from v8:
+ *  - NEVER draws over SystemUI's top-left "正在投屏…" pill. With an external
+ *    display attached it is a narrow vertical tab docked to the RIGHT edge,
+ *    around 42% screen height; tapping it expands the panel and tapping
+ *    outside / "收起" collapses it back to the tab. No external display → no
+ *    tab at all.
+ *  - Resolutions and DPI are dropdown lists (ratio groups, then chips) instead
+ *    of a wall of buttons; custom values live inside the same dropdowns.
+ *  - Keyboard / mouse focus can be explicitly handed to the phone screen or
+ *    back to the external display, with the current focus shown live.
+ *  - External foreground app can be pulled back to the phone screen.
+ *  - Mirror-mode input bridge unchanged from v8.
  */
 final class PhoneCastBar {
-    private static final int BG = 0xF21B2230;
+    private static final int BG = 0xFF1B2230;
     private static final int FIELD = 0xFF283345;
     private static final int FIELD_SEL = 0xFF2F6FED;
     private static final int ACCENT = 0xFF4F9DFF;
@@ -75,22 +80,36 @@ final class PhoneCastBar {
     private boolean attached;
     private Context phoneCtx;
     private WindowManager phoneWm;
-    private TextView chip;
-    private ScrollView menuRoot;
+    private TextView handle;
+    private boolean handleAdded;
+    private int screenW, screenH;
+    private View menuRoot;
     private CastState state = new CastState();
     private String phonePkg;
     private String phoneLabel;
     private boolean refreshing;
+    /** -2 = auto (follow external while menu is closed), 0 = pinned to phone. */
+    private int focusWanted = -2;
+    private int lastExt = -1;
 
     private TextView stateView;
     private TextView modeTv;
     private TextView modeMirror;
     private TextView fitBtn;
+    private TextView resBtn;
+    private TextView dpiBtn;
+    private TextView focusNow;
+    private TextView focusPhone;
+    private TextView focusExt;
     private TextView appView;
     private TextView castBtn;
-    private final List<TextView> resViews = new ArrayList<>();
+    private TextView extAppView;
+    private TextView pullBtn;
+    private LinearLayout resDrop;
+    private LinearLayout dpiDrop;
+    private final List<TextView> resChips = new ArrayList<>();
     private final List<int[]> resSpecs = new ArrayList<>();
-    private final List<TextView> dpiViews = new ArrayList<>();
+    private final List<TextView> dpiChips = new ArrayList<>();
     private final List<Integer> dpiSpecs = new ArrayList<>();
     private EditText customW;
     private EditText customH;
@@ -121,7 +140,9 @@ final class PhoneCastBar {
             phoneCtx = CaptionService.overlayContext(0);
             if (phoneCtx == null) phoneCtx = service;
             phoneWm = (WindowManager) phoneCtx.getSystemService(Context.WINDOW_SERVICE);
-            addChip();
+            DisplayMetrics dm = phoneCtx.getResources().getDisplayMetrics();
+            screenW = dm.widthPixels;
+            screenH = dm.heightPixels;
             main.post(poller);
         } catch (Throwable t) {
             DexLog.warn("cast", "phone cast bar attach failed", t);
@@ -132,345 +153,416 @@ final class PhoneCastBar {
         attached = false;
         mirrorActive = false;
         main.removeCallbacksAndMessages(null);
-        removeMenu();
+        hideMenu();
+        removeHandle();
         removeMirrorOverlay();
-        try {
-            if (phoneWm != null && chip != null) phoneWm.removeView(chip);
-        } catch (Throwable ignored) {
-        }
-        chip = null;
         phoneWm = null;
         phoneCtx = null;
     }
 
-    private void addChip() {
+    // ── right-edge collapsible tab ──────────────────────────────────────────
+
+    private void ensureHandle(boolean show) {
         if (phoneWm == null) return;
-        chip = new TextView(phoneCtx);
-        chip.setText("正在投屏… ▾");
-        chip.setTextColor(TEXT);
-        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        chip.setSingleLine(true);
-        chip.setGravity(Gravity.CENTER_VERTICAL);
-        chip.setPadding(dp(11), dp(5), dp(10), dp(5));
-        chip.setBackground(roundStroke(phoneCtx, 0xD91E2735, 16, 0x55FFFFFF));
-        chip.setOnClickListener(v -> {
-            if (menuRoot != null) removeMenu();
-            else showMenu();
-        });
-        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT);
-        lp.gravity = Gravity.TOP | Gravity.START;
-        lp.x = dp(6);
-        lp.y = dp(8);
-        lp.setTitle("OAD Cast Pill");
-        phoneWm.addView(chip, lp);
+        if (!show) {
+            removeHandle();
+            return;
+        }
+        if (handleAdded && handle != null) return;
+        try {
+            handle = new TextView(phoneCtx);
+            handle.setText("◀\n投\n屏");
+            handle.setTextColor(TEXT);
+            handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            handle.setGravity(Gravity.CENTER);
+            handle.setLineSpacing(dp(1), 1f);
+            handle.setPadding(0, dp(4), 0, dp(4));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.RECTANGLE);
+            bg.setColor(0xFF1B2230);
+            bg.setStroke(dp(1), ACCENT);
+            float r = dp(12);
+            bg.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
+            handle.setBackground(bg);
+            handle.setElevation(dp(6));
+            handle.setOnClickListener(v -> {
+                if (menuRoot != null) hideMenu();
+                else showMenu();
+            });
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    dp(26), dp(92),
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.END;
+            lp.x = 0;
+            lp.y = Math.round(screenH * 0.42f);
+            lp.setTitle("OAD Cast Tab");
+            phoneWm.addView(handle, lp);
+            handleAdded = true;
+        } catch (Throwable t) {
+            handle = null;
+            handleAdded = false;
+            DexLog.warn("cast", "cast tab add failed", t);
+        }
     }
 
-    // ── phone-side menu ─────────────────────────────────────────────────────
+    private void removeHandle() {
+        if (phoneWm != null && handle != null && handleAdded) {
+            try {
+                phoneWm.removeView(handle);
+            } catch (Throwable ignored) {
+            }
+        }
+        handle = null;
+        handleAdded = false;
+    }
+
+    /** Panel root: an outside tap (FLAG_WATCH_OUTSIDE_TOUCH) collapses the menu. */
+    private static final class MenuPanel extends FrameLayout {
+        Runnable onOutside;
+
+        MenuPanel(Context ctx) {
+            super(ctx);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent ev) {
+            if (ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
+                if (onOutside != null) onOutside.run();
+                return true;
+            }
+            return super.dispatchTouchEvent(ev);
+        }
+    }
+
+    /** ScrollView that wraps content up to a maximum height. */
+    private static final class CapScrollView extends ScrollView {
+        int maxH;
+
+        CapScrollView(Context ctx, int maxH) {
+            super(ctx);
+            this.maxH = maxH;
+            setVerticalScrollBarEnabled(false);
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            int h = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST);
+            super.onMeasure(widthSpec, h);
+        }
+    }
 
     private void showMenu() {
+        if (phoneWm == null || phoneCtx == null) return;
+        hideMenu();
         try {
-            Context ctx = phoneCtx;
-            WindowManager win = phoneWm;
-            if (ctx == null || win == null) return;
-            DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
-            int width = Math.max(dp(280), dm.widthPixels - dp(20));
-            int height = Math.min((int) (dm.heightPixels * 0.72f), dp(620));
-
-            ScrollView scroll = new ScrollView(ctx);
-            scroll.setBackground(roundStroke(ctx, BG, 18, 0x33FFFFFF));
-            scroll.setVerticalScrollBarEnabled(false);
-            scroll.setOnTouchListener((v, ev) -> {
-                if (ev.getAction() == MotionEvent.ACTION_OUTSIDE) {
-                    removeMenu();
-                    return true;
-                }
-                return false;
-            });
-
-            LinearLayout panel = new LinearLayout(ctx);
+            final int panelW = Math.min(screenW - dp(12), dp(376));
+            int maxH = Math.min(Math.round(screenH * 0.76f), dp(620));
+            MenuPanel root = new MenuPanel(phoneCtx);
+            root.onOutside = this::hideMenu;
+            CapScrollView scroll = new CapScrollView(phoneCtx, maxH);
+            scroll.setFillViewport(false);
+            scroll.setBackground(roundStroke(phoneCtx, BG, 16, DIVIDER));
+            scroll.setClipToOutline(true);
+            LinearLayout panel = new LinearLayout(phoneCtx);
             panel.setOrientation(LinearLayout.VERTICAL);
-            panel.setPadding(dp(12), dp(11), dp(12), dp(13));
-            scroll.addView(panel, new ViewGroup.LayoutParams(
+            panel.setPadding(dp(12), dp(10), dp(12), dp(12));
+            buildPanel(panel);
+            scroll.addView(panel, new ScrollView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-            panel.addView(buildHeader(ctx));
-            stateView = new TextView(ctx);
-            stateView.setTextColor(DIM);
-            stateView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            stateView.setPadding(dp(2), dp(2), dp(2), dp(8));
-            panel.addView(stateView);
-
-            panel.addView(sectionLabel(ctx, "投屏模式"));
-            LinearLayout modeRow = new LinearLayout(ctx);
-            modeRow.setOrientation(LinearLayout.HORIZONTAL);
-            modeTv = chipView(ctx, "TV 模式（PC 桌面）", () -> switchMode("tv"));
-            modeMirror = chipView(ctx, "镜像模式（手机画面）", () -> switchMode("mirror"));
-            modeRow.addView(modeTv, weightLp(1f, dp(6)));
-            modeRow.addView(modeMirror, weightLp(1f, 0));
-            panel.addView(modeRow);
-
-            panel.addView(sectionLabel(ctx, "TV 分辨率"));
-            int[][] res = {{2560, 1440, 213}, {1920, 1080, 240}, {1600, 900, 240}, {1280, 720, 213}};
-            for (int i = 0; i < res.length; i += 2) {
-                LinearLayout row = new LinearLayout(ctx);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                for (int j = 0; j < 2; j++) {
-                    int idx = i + j;
-                    if (idx >= res.length) break;
-                    final int rw = res[idx][0];
-                    final int rh = res[idx][1];
-                    final int rd = res[idx][2];
-                    TextView c = chipView(ctx, rw + " × " + rh + "  @" + rd + "dpi",
-                            () -> applyResolution(rw, rh, rd));
-                    resViews.add(c);
-                    resSpecs.add(new int[]{rw, rh, rd});
-                    row.addView(c, weightLp(1f, j == 0 ? dp(6) : 0));
-                }
-                panel.addView(row);
-            }
-            LinearLayout customSizeRow = new LinearLayout(ctx);
-            customSizeRow.setOrientation(LinearLayout.HORIZONTAL);
-            customSizeRow.setGravity(Gravity.CENTER_VERTICAL);
-            customW = numField(ctx, "宽");
-            customH = numField(ctx, "高");
-            customSizeRow.addView(customW, weightLp(1f, dp(6)));
-            TextView x = new TextView(ctx);
-            x.setText("×");
-            x.setTextColor(DIM);
-            x.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-            x.setGravity(Gravity.CENTER);
-            customSizeRow.addView(x, new LinearLayout.LayoutParams(dp(20), ViewGroup.LayoutParams.WRAP_CONTENT));
-            customSizeRow.addView(customH, weightLp(1f, dp(8)));
-            TextView applySize = chipView(ctx, "应用自定义分辨率", this::applyCustomSize);
-            customSizeRow.addView(applySize, new LinearLayout.LayoutParams(dp(132), ViewGroup.LayoutParams.WRAP_CONTENT));
-            panel.addView(customSizeRow);
-
-            panel.addView(sectionLabel(ctx, "TV DPI"));
-            int[] dpis = {160, 213, 240, 280, 320, 0};
-            String[] dpiNames = {"160 大屏", "213 宽松", "240 均衡", "280 精细", "320 小屏", "重置"};
-            for (int i = 0; i < dpis.length; i += 3) {
-                LinearLayout row = new LinearLayout(ctx);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                for (int j = 0; j < 3 && i + j < dpis.length; j++) {
-                    final int dpi = dpis[i + j];
-                    final String name = dpiNames[i + j];
-                    TextView c = chipView(ctx, dpi == 0 ? name : name + " dpi",
-                            () -> applyDpi(dpi));
-                    dpiViews.add(c);
-                    dpiSpecs.add(dpi);
-                    row.addView(c, weightLp(1f, j == 0 ? dp(6) : 0));
-                }
-                panel.addView(row);
-            }
-            LinearLayout customDpiRow = new LinearLayout(ctx);
-            customDpiRow.setOrientation(LinearLayout.HORIZONTAL);
-            customDpiRow.setGravity(Gravity.CENTER_VERTICAL);
-            customDpi = numField(ctx, "自定义 DPI (72-640)");
-            customDpiRow.addView(customDpi, weightLp(1f, dp(6)));
-            TextView applyDpi = chipView(ctx, "应用 DPI", this::applyCustomDpi);
-            customDpiRow.addView(applyDpi, new LinearLayout.LayoutParams(dp(108), ViewGroup.LayoutParams.WRAP_CONTENT));
-            panel.addView(customDpiRow);
-
-            LinearLayout fitRow = new LinearLayout(ctx);
-            fitRow.setOrientation(LinearLayout.HORIZONTAL);
-            fitRow.setGravity(Gravity.CENTER_VERTICAL);
-            TextView fitLabel = new TextView(ctx);
-            fitLabel.setText("视频去黑边（放大裁边，约 12.5%）");
-            fitLabel.setTextColor(TEXT);
-            fitLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            fitLabel.setPadding(dp(2), 0, dp(6), 0);
-            fitRow.addView(fitLabel, weightLp(1f, 0));
-            fitBtn = chipView(ctx, "开启", () -> toggleFit());
-            fitRow.addView(fitBtn, new LinearLayout.LayoutParams(dp(138), ViewGroup.LayoutParams.WRAP_CONTENT));
-            panel.addView(fitRow, topMargin(dp(9)));
-
-            panel.addView(sectionLabel(ctx, "当前 App 投到外接屏"));
-            appView = new TextView(ctx);
-            appView.setTextColor(DIM);
-            appView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            appView.setPadding(dp(2), 0, dp(2), dp(6));
-            appView.setText("读取手机前台应用…");
-            panel.addView(appView);
-            castBtn = chipView(ctx, "将当前 App 最大化投到外接屏（TV 模式）", this::castCurrentApp);
-            castBtn.setBackground(roundFill(ctx, FIELD_SEL, 10));
-            castBtn.setTextColor(Color.WHITE);
-            panel.addView(castBtn, topMargin(0));
-
-            TextView tip = new TextView(ctx);
-            tip.setText("提示：镜像模式下，外接屏可直接触摸/鼠标操作手机画面；TV 模式下可选择电视分辨率与 DPI。");
-            tip.setTextColor(FAINT);
-            tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            tip.setPadding(dp(2), dp(9), dp(2), 0);
-            panel.addView(tip);
-
+            root.addView(scroll, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    width, height,
+                    panelW, ViewGroup.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                             | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
-                            | WindowManager.LayoutParams.FLAG_DIM_BEHIND,
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT);
-            lp.gravity = Gravity.TOP | Gravity.START;
-            lp.x = dp(10);
-            lp.y = dp(44);
-            lp.dimAmount = 0.20f;
-            lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
-                    | WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED;
+            lp.gravity = Gravity.TOP | Gravity.END;
+            lp.x = dp(2);
+            lp.y = dp(54);
             lp.setTitle("OAD Cast Menu");
-            win.addView(scroll, lp);
-            menuRoot = scroll;
+            phoneWm.addView(root, lp);
+            menuRoot = root;
             updateMenuState();
             refreshOnce();
         } catch (Throwable t) {
-            DexLog.warn("cast", "cannot open cast menu", t);
-            Toast.makeText(phoneCtx, "无法打开投屏菜单", Toast.LENGTH_SHORT).show();
+            menuRoot = null;
+            DexLog.warn("cast", "cast menu show failed", t);
         }
     }
 
-    private View buildHeader(Context ctx) {
-        LinearLayout row = new LinearLayout(ctx);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(2), 0, 0, 0);
-        TextView title = new TextView(ctx);
-        title.setText("投屏与显示");
-        title.setTextColor(TEXT);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        row.addView(title, weightLp(1f, 0));
-        TextView close = new TextView(ctx);
-        close.setText("✕");
-        close.setTextColor(DIM);
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        close.setGravity(Gravity.CENTER);
-        close.setPadding(dp(10), dp(2), dp(6), dp(4));
-        close.setOnClickListener(v -> removeMenu());
-        row.addView(close);
-        return row;
-    }
-
-    private TextView sectionLabel(Context ctx, String text) {
-        TextView t = new TextView(ctx);
-        t.setText(text);
-        t.setTextColor(FAINT);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        t.setPadding(dp(2), dp(9), dp(2), dp(4));
-        return t;
-    }
-
-    private EditText numField(Context ctx, String hint) {
-        EditText e = new EditText(ctx);
-        e.setHint(hint);
-        e.setHintTextColor(FAINT);
-        e.setTextColor(TEXT);
-        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        e.setSingleLine(true);
-        e.setInputType(InputType.TYPE_CLASS_NUMBER);
-        e.setGravity(Gravity.CENTER);
-        e.setPadding(dp(6), dp(7), dp(6), dp(7));
-        e.setBackground(roundStroke(ctx, FIELD, 9, 0x33FFFFFF));
-        return e;
-    }
-
-    private TextView chipView(Context ctx, String text, Runnable onClick) {
-        TextView v = new TextView(ctx);
-        v.setText(text);
-        v.setTextColor(TEXT);
-        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        v.setGravity(Gravity.CENTER);
-        v.setSingleLine(true);
-        v.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        v.setPadding(dp(5), dp(8), dp(5), dp(8));
-        v.setBackground(roundFill(ctx, FIELD, 10));
-        v.setOnClickListener(x -> onClick.run());
-        return v;
-    }
-
-    private void styleChip(TextView v, boolean selected) {
-        if (v == null) return;
-        v.setBackground(roundFill(phoneCtx, selected ? FIELD_SEL : FIELD, 10));
-        v.setTextColor(selected ? Color.WHITE : TEXT);
-    }
-
-    private LinearLayout.LayoutParams weightLp(float w, int leftMargin) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, w);
-        if (leftMargin > 0) {
-            lp.leftMargin = leftMargin;
-            lp.rightMargin = leftMargin;
-        }
-        lp.topMargin = dp(3);
-        lp.bottomMargin = dp(3);
-        return lp;
-    }
-
-    private LinearLayout.LayoutParams topMargin(int top) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = top;
-        return lp;
-    }
-
-    private void removeMenu() {
-        if (menuRoot != null) {
+    private void hideMenu() {
+        if (phoneWm != null && menuRoot != null) {
             try {
-                if (menuRoot.getContext() != null) {
-                    WindowManager w = (WindowManager) menuRoot.getContext()
-                            .getSystemService(Context.WINDOW_SERVICE);
-                    if (w != null) w.removeView(menuRoot);
-                }
+                phoneWm.removeView(menuRoot);
             } catch (Throwable ignored) {
             }
-            menuRoot = null;
         }
-        stateView = null;
-        modeTv = modeMirror = fitBtn = appView = castBtn = null;
-        resViews.clear();
+        menuRoot = null;
+        stateView = modeTv = modeMirror = fitBtn = resBtn = dpiBtn = null;
+        focusNow = focusPhone = focusExt = appView = castBtn = extAppView = pullBtn = null;
+        resDrop = dpiDrop = null;
+        resChips.clear();
         resSpecs.clear();
-        dpiViews.clear();
+        dpiChips.clear();
         dpiSpecs.clear();
         customW = customH = customDpi = null;
     }
 
-    private void updateMenuState() {
-        if (menuRoot == null) return;
-        StringBuilder sb = new StringBuilder();
-        if (state.ext <= 0) {
-            sb.append("未检测到外接显示器");
-        } else {
-            sb.append("tv".equals(state.mode) ? "当前：TV 模式" : "当前：镜像模式");
-            sb.append(" · 逻辑 ").append(state.extW).append("×").append(state.extH)
-                    .append(" @").append(state.extDpi).append("dpi");
-            if ("tv".equals(state.mode)) {
-                sb.append(" · 去黑边").append(state.fit ? "开" : "关");
-            }
-            sb.append(" · 外接屏 #").append(state.ext);
-        }
-        if (stateView != null) stateView.setText(sb.toString());
-        styleChip(modeTv, "tv".equals(state.mode));
-        styleChip(modeMirror, "mirror".equals(state.mode));
-        for (int i = 0; i < resViews.size() && i < resSpecs.size(); i++) {
-            int[] r = resSpecs.get(i);
-            styleChip(resViews.get(i), state.baseW == r[0] && state.baseH == r[1]);
-        }
-        for (int i = 0; i < dpiViews.size() && i < dpiSpecs.size(); i++) {
-            int d = dpiSpecs.get(i);
-            styleChip(dpiViews.get(i), d == 0 ? false : state.extDpi == d);
-        }
-        if (fitBtn != null) fitBtn.setText(state.fit ? "已开启（点击关闭）" : "已关闭（点击开启）");
-        styleChip(fitBtn, state.fit);
-        if (castBtn != null) castBtn.setAlpha(phonePkg == null ? 0.45f : 1f);
+    private void buildPanel(LinearLayout panel) {
+        // header
+        LinearLayout header = new LinearLayout(phoneCtx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(phoneCtx);
+        title.setText("投屏与显示");
+        title.setTextColor(TEXT);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
+        header.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView collapse = chipView(phoneCtx, "收起 ▸", this::hideMenu);
+        header.addView(collapse);
+        panel.addView(header);
+
+        stateView = new TextView(phoneCtx);
+        stateView.setTextColor(DIM);
+        stateView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        stateView.setPadding(0, dp(5), 0, dp(4));
+        panel.addView(stateView);
+
+        // mode
+        panel.addView(sectionLabel("模式"));
+        LinearLayout modeRow = row();
+        modeTv = chipView(phoneCtx, "TV 模式（桌面）", () -> switchMode("tv"));
+        modeMirror = chipView(phoneCtx, "镜像模式（手机画面）", () -> switchMode("mirror"));
+        modeRow.addView(modeTv);
+        modeRow.addView(spacer(dp(6)));
+        modeRow.addView(modeMirror);
+        panel.addView(modeRow);
+
+        // resolution + dpi dropdown buttons
+        panel.addView(sectionLabel("TV 显示（外接显示器）"));
+        LinearLayout ddRow = row();
+        resBtn = dropButton();
+        resBtn.setOnClickListener(v -> {
+            if (resDrop == null) return;
+            boolean show = resDrop.getVisibility() != View.VISIBLE;
+            resDrop.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (dpiDrop != null) dpiDrop.setVisibility(View.GONE);
+            updateMenuState();
+        });
+        dpiBtn = dropButton();
+        dpiBtn.setOnClickListener(v -> {
+            if (dpiDrop == null) return;
+            boolean show = dpiDrop.getVisibility() != View.VISIBLE;
+            dpiDrop.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (resDrop != null) resDrop.setVisibility(View.GONE);
+            updateMenuState();
+        });
+        LinearLayout.LayoutParams lw = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lw.setMargins(0, 0, dp(4), 0);
+        ddRow.addView(resBtn, lw);
+        LinearLayout.LayoutParams lw2 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lw2.setMargins(dp(4), 0, 0, 0);
+        ddRow.addView(dpiBtn, lw2);
+        panel.addView(ddRow);
+
+        resDrop = new LinearLayout(phoneCtx);
+        resDrop.setOrientation(LinearLayout.VERTICAL);
+        buildResDropdown(resDrop);
+        resDrop.setVisibility(View.GONE);
+        panel.addView(resDrop);
+
+        dpiDrop = new LinearLayout(phoneCtx);
+        dpiDrop.setOrientation(LinearLayout.VERTICAL);
+        buildDpiDropdown(dpiDrop);
+        dpiDrop.setVisibility(View.GONE);
+        panel.addView(dpiDrop);
+
+        // video fit toggle
+        panel.addView(divider());
+        LinearLayout fitRow = row();
+        TextView fitLabel = new TextView(phoneCtx);
+        fitLabel.setText("视频去黑边（放大裁边 12.5% + 保持最大化）");
+        fitLabel.setTextColor(TEXT);
+        fitLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        fitRow.addView(fitLabel, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        fitBtn = chipView(phoneCtx, "关", this::toggleFit);
+        fitRow.addView(fitBtn);
+        panel.addView(fitRow);
+
+        // keyboard / mouse focus
+        panel.addView(divider());
+        panel.addView(sectionLabel("键鼠焦点（鼠标 / 键盘跟随）"));
+        focusNow = new TextView(phoneCtx);
+        focusNow.setTextColor(DIM);
+        focusNow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        focusNow.setPadding(0, dp(2), 0, dp(5));
+        panel.addView(focusNow);
+        LinearLayout focusRow = row();
+        focusPhone = chipView(phoneCtx, "手机屏幕", () -> focusTo(0));
+        focusExt = chipView(phoneCtx, "外接显示器", () -> focusTo(state.ext));
+        focusRow.addView(focusPhone);
+        focusRow.addView(spacer(dp(6)));
+        focusRow.addView(focusExt);
+        panel.addView(focusRow);
+        TextView focusHint = new TextView(phoneCtx);
+        focusHint.setText("切到手机屏后，键盘与命令输入转向手机，不再自动抢回外接屏；切回外接屏恢复键鼠输入。");
+        focusHint.setTextColor(FAINT);
+        focusHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        focusHint.setPadding(0, dp(4), 0, 0);
+        panel.addView(focusHint);
+
+        // app switching
+        panel.addView(divider());
+        panel.addView(sectionLabel("App 切换（手机 ⇄ 外接屏）"));
+        appView = new TextView(phoneCtx);
+        appView.setTextColor(DIM);
+        appView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        appView.setPadding(0, dp(2), 0, dp(4));
+        panel.addView(appView);
+        castBtn = chipView(phoneCtx, "把当前手机 App 投到外接屏（最大化）", this::castCurrentApp);
+        LinearLayout castRow = row();
+        castRow.addView(castBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        panel.addView(castRow);
+
+        extAppView = new TextView(phoneCtx);
+        extAppView.setTextColor(DIM);
+        extAppView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        extAppView.setPadding(0, dp(8), 0, dp(4));
+        panel.addView(extAppView);
+        pullBtn = chipView(phoneCtx, "把外接屏当前 App 切回手机屏", this::pullExtApp);
+        LinearLayout pullRow = row();
+        pullRow.addView(pullBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        panel.addView(pullRow);
+
+        TextView note = new TextView(phoneCtx);
+        note.setText("切换规则：手机与外接屏各自保留任务；标准应用可两边各开一份，抖音等单任务应用同一时间只运行在一边。从外接桌面新开单任务应用会接管它（手机端退出），点上方按钮则是明确把当前 App 送到外接屏。");
+        note.setTextColor(FAINT);
+        note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        note.setLineSpacing(dp(1), 1.05f);
+        note.setPadding(0, dp(8), 0, 0);
+        panel.addView(note);
     }
 
+    private void buildResDropdown(LinearLayout drop) {
+        drop.setPadding(0, dp(2), 0, dp(2));
+        // ratio → {label, w, h, dpi}
+        addResGroup(drop, "16:9", new int[][]{
+                {1280, 720, 0}, {1600, 900, 0}, {1920, 1080, 0},
+                {2560, 1440, 0}, {3840, 2160, 0}});
+        addResGroup(drop, "16:10", new int[][]{
+                {1280, 800, 0}, {1440, 900, 0}, {1680, 1050, 0},
+                {1920, 1200, 0}, {2560, 1600, 0}, {2880, 1800, 0}, {3840, 2400, 0}});
+        addResGroup(drop, "3:2", new int[][]{
+                {1440, 960, 0}, {1620, 1080, 0}, {2160, 1440, 0}, {2880, 1920, 0}});
+        addResGroup(drop, "4:3", new int[][]{
+                {1024, 768, 0}, {1280, 960, 0}, {1400, 1050, 0},
+                {1600, 1200, 0}, {2048, 1536, 0}});
+        addResGroup(drop, "21:9", new int[][]{{2560, 1080, 0}, {3440, 1440, 0}});
+
+        // custom W x H
+        LinearLayout custom = row();
+        custom.setPadding(0, dp(4), 0, 0);
+        customW = numField("宽", 4);
+        customH = numField("高", 4);
+        custom.addView(customW);
+        custom.addView(spacer(dp(4)));
+        custom.addView(customH);
+        custom.addView(spacer(dp(4)));
+        TextView apply = chipView(phoneCtx, "应用自定义分辨率", this::applyCustomSize);
+        custom.addView(apply);
+        drop.addView(custom);
+        TextView hint = new TextView(phoneCtx);
+        hint.setText("选分辨率会自动配套一个推荐 DPI，可在旁边单独改 DPI。");
+        hint.setTextColor(FAINT);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        hint.setPadding(0, dp(4), 0, 0);
+        drop.addView(hint);
+    }
+
+    private void addResGroup(LinearLayout drop, String ratio, int[][] items) {
+        TextView label = new TextView(phoneCtx);
+        label.setText(ratio);
+        label.setTextColor(FAINT);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        label.setPadding(dp(2), dp(6), 0, dp(2));
+        drop.addView(label);
+        HorizontalScrollView hs = new HorizontalScrollView(phoneCtx);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout line = new LinearLayout(phoneCtx);
+        line.setOrientation(LinearLayout.HORIZONTAL);
+        for (int[] it : items) {
+            int w = it[0], h = it[1];
+            String tag = w + "×" + h + " " + shortName(w, h);
+            TextView c = chipView(phoneCtx, tag, () -> applyResolution(w, h, recommendedDpi(h)));
+            resChips.add(c);
+            resSpecs.add(new int[]{w, h});
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, 0, dp(5), 0);
+            line.addView(c, lp);
+        }
+        hs.addView(line);
+        drop.addView(hs);
+    }
+
+    private void buildDpiDropdown(LinearLayout drop) {
+        drop.setPadding(0, dp(2), 0, dp(2));
+        TextView label = new TextView(phoneCtx);
+        label.setText("常用 DPI（数字越大界面越小）");
+        label.setTextColor(FAINT);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        label.setPadding(dp(2), dp(4), 0, dp(3));
+        drop.addView(label);
+        HorizontalScrollView hs = new HorizontalScrollView(phoneCtx);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout line = new LinearLayout(phoneCtx);
+        line.setOrientation(LinearLayout.HORIZONTAL);
+        int[] dpis = {160, 200, 213, 240, 280, 320};
+        for (int d : dpis) {
+            TextView c = chipView(phoneCtx, String.valueOf(d), () -> applyDpi(d));
+            dpiChips.add(c);
+            dpiSpecs.add(d);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, 0, dp(5), 0);
+            line.addView(c, lp);
+        }
+        hs.addView(line);
+        drop.addView(hs);
+        LinearLayout custom = row();
+        custom.setPadding(0, dp(5), 0, 0);
+        customDpi = numField("自定义 DPI (72-640)", 7);
+        custom.addView(customDpi);
+        custom.addView(spacer(dp(4)));
+        TextView apply = chipView(phoneCtx, "应用 DPI", this::applyCustomDpi);
+        custom.addView(apply);
+        drop.addView(custom);
+        TextView reset = chipView(phoneCtx, "重置为显示器默认", () -> applyDpi(0));
+        LinearLayout rr = row();
+        rr.setPadding(0, dp(4), 0, 0);
+        rr.addView(reset);
+        drop.addView(rr);
+    }
+
+    // ── state polling + UI updates ──────────────────────────────────────────
+
     private void refreshOnce() {
-        if (refreshing) return;
+        if (!attached || refreshing) return;
         refreshing = true;
         wm.post(() -> {
             String cast = wm.castState();
@@ -481,11 +573,8 @@ final class PhoneCastBar {
                 CastState s = CastState.parse(cast);
                 if (s != null) applyState(s);
                 updateForeground(top);
-                // Z50U / Android 13: touching the phone display moves the single
-                // focused display back to display 0, after which physical keys and the
-                // mouse pointer go to the phone instead of the TV. While our phone-side
-                // menu is closed, keep the external desktop as the focused display.
-                if (s != null && s.ext > 0 && menuRoot == null) {
+                if (s != null && s.ext > 0 && menuRoot == null && focusWanted != 0
+                        && s.focus != s.ext) {
                     final int ext = s.ext;
                     wm.post(() -> wm.focus(ext));
                 }
@@ -496,101 +585,99 @@ final class PhoneCastBar {
     private void applyState(CastState s) {
         state = s;
         mirrorActive = "mirror".equals(s.mode);
+        if (s.ext > 0) {
+            if (lastExt != s.ext) {
+                lastExt = s.ext;
+                focusWanted = -2;
+            }
+            ensureHandle(true);
+        } else {
+            lastExt = -1;
+            focusWanted = -2;
+            hideMenu();
+            removeHandle();
+        }
         updateMenuState();
         ensureMirrorOverlay(s);
     }
 
-    private void applyStateReply(String reply) {
-        CastState s = CastState.parse(reply);
-        if (s != null) applyState(s);
-    }
-
-    private void switchMode(String mode) {
-        toast("正在切换到" + ("mirror".equals(mode) ? "镜像模式…" : "TV 模式…"));
-        wm.post(() -> {
-            String r = wm.castMode(mode);
-            main.post(() -> {
-                if (!attached) return;
-                if (r != null && r.startsWith("OK ")) {
-                    applyStateReply(r);
-                    if ("mirror".equals(mode)) toast("镜像模式已开启：外接屏可直接触摸操作手机");
-                    else {
-                        removeMirrorOverlay();
-                        toast("已切换到 TV 模式");
-                    }
-                } else {
-                    toast("切换失败：" + (r == null ? "wmd 未响应" : r));
+    private void updateMenuState() {
+        if (menuRoot == null) return;
+        boolean extOn = state.ext > 0;
+        if (stateView != null) {
+            if (!extOn) {
+                stateView.setText("未检测到外接显示器");
+            } else {
+                StringBuilder sb = new StringBuilder();
+                sb.append("tv".equals(state.mode) ? "TV 模式" : "镜像模式");
+                sb.append(" · ").append(state.extW).append("×").append(state.extH)
+                        .append(" @").append(state.extDpi).append("dpi");
+                if (state.baseW > 0 && (state.baseW != state.extW || state.baseH != state.extH)) {
+                    sb.append(" · 基准 ").append(state.baseW).append("×").append(state.baseH);
                 }
-            });
-        });
-    }
-
-    private void applyResolution(int w, int h, int dpi) {
-        wm.post(() -> {
-            String r = wm.tvSize(w, h);
-            if (dpi > 0) r = wm.tvDpi(dpi);
-            String finalReply = r;
-            main.post(() -> {
-                if (!attached) return;
-                if (finalReply != null && finalReply.startsWith("OK ")) {
-                    applyStateReply(finalReply);
-                    toast("已设置 TV 分辨率 " + w + "×" + h + (dpi > 0 ? "，DPI " + dpi : ""));
-                } else {
-                    toast("设置分辨率失败：" + (finalReply == null ? "wmd 未响应" : finalReply));
+                if (state.physW > 0) {
+                    sb.append("\n面板 ").append(state.physW).append("×").append(state.physH);
                 }
-            });
-        });
-    }
-
-    private void applyCustomSize() {
-        Integer w = parseInt(customW);
-        Integer h = parseInt(customH);
-        if (w == null || h == null || w < 640 || h < 360 || w > 7680 || h > 4320) {
-            toast("请输入有效分辨率（宽 640-7680，高 360-4320）");
-            return;
+                sb.append(" · 去黑边 ").append(state.fit ? "开" : "关");
+                stateView.setText(sb.toString());
+            }
         }
-        applyResolution(w, h, 0);
-    }
+        styleChip(modeTv, "tv".equals(state.mode));
+        styleChip(modeMirror, "mirror".equals(state.mode));
 
-    private void applyDpi(int dpi) {
-        wm.post(() -> {
-            String r = wm.tvDpi(dpi);
-            main.post(() -> {
-                if (!attached) return;
-                if (r != null && r.startsWith("OK ")) {
-                    applyStateReply(r);
-                    toast(dpi == 0 ? "DPI 已重置为默认" : "已设置 TV DPI " + dpi);
-                } else {
-                    toast("设置 DPI 失败：" + (r == null ? "wmd 未响应" : r));
-                }
-            });
-        });
-    }
-
-    private void applyCustomDpi() {
-        Integer d = parseInt(customDpi);
-        if (d == null || d < 72 || d > 640) {
-            toast("请输入有效 DPI（72-640）");
-            return;
+        if (resBtn != null) {
+            resBtn.setText(String.format(Locale.ROOT, "分辨率：%d×%d %s",
+                    state.baseW > 0 ? state.baseW : state.extW,
+                    state.baseH > 0 ? state.baseH : state.extH,
+                    resOpen() ? "▴" : "▾"));
         }
-        applyDpi(d);
+        if (dpiBtn != null) {
+            dpiBtn.setText("DPI：" + state.extDpi + (dpiOpen() ? " ▴" : " ▾"));
+        }
+        for (int i = 0; i < resChips.size() && i < resSpecs.size(); i++) {
+            int[] r = resSpecs.get(i);
+            styleChip(resChips.get(i), state.baseW == r[0] && state.baseH == r[1]);
+        }
+        for (int i = 0; i < dpiChips.size() && i < dpiSpecs.size(); i++) {
+            styleChip(dpiChips.get(i), dpiSpecs.get(i) == state.extDpi);
+        }
+        if (fitBtn != null) {
+            fitBtn.setText(state.fit ? "开" : "关");
+            styleChip(fitBtn, state.fit);
+        }
+
+        boolean phoneFocus = state.focus == 0;
+        boolean extFocus = extOn && state.focus == state.ext;
+        if (focusNow != null) {
+            String where = !extOn ? "未连接外接显示器"
+                    : phoneFocus ? "当前焦点：手机屏幕"
+                    : extFocus ? "当前焦点：外接显示器" : "当前焦点：其他（#" + state.focus + "）";
+            focusNow.setText(where);
+        }
+        if (focusPhone != null) styleChip(focusPhone, phoneFocus);
+        if (focusExt != null) styleChip(focusExt, extFocus);
+
+        if (appView != null) {
+            appView.setText(phonePkg == null
+                    ? "手机前台：桌面或系统界面（请先打开要投送的 App）"
+                    : "手机前台：" + (phoneLabel == null ? phonePkg : phoneLabel + "（" + phonePkg + "）"));
+        }
+        if (castBtn != null) {
+            castBtn.setAlpha(phonePkg == null ? 0.45f : 1f);
+        }
+        if (extAppView != null) {
+            extAppView.setText(extOn && state.extPkg != null && !state.extPkg.isEmpty()
+                    ? "外接屏前台：" + labelFor(state.extPkg) + "（" + state.extPkg + "）"
+                    : "外接屏前台：桌面（没有可切回的应用）");
+        }
+        if (pullBtn != null) {
+            boolean canPull = extOn && state.extPkg != null && !state.extPkg.isEmpty();
+            pullBtn.setAlpha(canPull ? 1f : 0.45f);
+        }
     }
 
-    private void toggleFit() {
-        final boolean want = !state.fit;
-        wm.post(() -> {
-            String r = wm.tvFit(want);
-            main.post(() -> {
-                if (!attached) return;
-                if (r != null && r.startsWith("OK ")) {
-                    applyStateReply(r);
-                    toast(want ? "视频去黑边已开启（画面放大裁边）" : "视频去黑边已关闭");
-                } else {
-                    toast("切换失败：" + (r == null ? "wmd 未响应" : r));
-                }
-            });
-        });
-    }
+    private boolean resOpen() { return resDrop != null && resDrop.getVisibility() == View.VISIBLE; }
+    private boolean dpiOpen() { return dpiDrop != null && dpiDrop.getVisibility() == View.VISIBLE; }
 
     private void updateForeground(String[] top) {
         if (!attached) return;
@@ -598,61 +685,159 @@ final class PhoneCastBar {
         if (pkg == null || isPhoneShell(pkg)) {
             phonePkg = null;
             phoneLabel = null;
-            if (appView != null) {
-                appView.setText(pkg == null ? "无法读取手机前台应用" : "当前在手机桌面或系统界面，请先打开要投屏的 App");
-            }
             updateMenuState();
             return;
         }
         if (pkg.equals(phonePkg)) {
-            // A freshly opened menu builds a new appView with the placeholder text;
-            // the foreground package may not have changed, so refresh that label too.
-            if (appView != null) {
-                appView.setText(phoneLabel != null
-                        ? "当前 App：" + phoneLabel + "（" + phonePkg + "）"
-                        : "当前 App：" + phonePkg);
-            }
             updateMenuState();
             return;
         }
         phonePkg = pkg;
-        wm.post(() -> {
+        phoneLabel = null;
+        final String wanted = pkg;
+        new Thread(() -> {
             String label = null;
             try {
                 PackageManager pm = phoneCtx.getPackageManager();
-                label = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+                label = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(wanted, 0)));
             } catch (Throwable ignored) {
             }
-            final String shown = label == null ? pkg : label;
+            final String shown = label;
             main.post(() -> {
-                if (!attached || !pkg.equals(phonePkg)) return;
+                if (!attached || !wanted.equals(phonePkg)) return;
                 phoneLabel = shown;
-                if (appView != null) {
-                    appView.setText("当前 App：" + shown + "（" + pkg + "）");
-                }
                 updateMenuState();
             });
-        });
-        if (appView != null) appView.setText("当前 App：" + pkg);
+        }, "cast-label").start();
         updateMenuState();
     }
 
-    private static boolean isPhoneShell(String pkg) {
-        return pkg == null || pkg.isEmpty()
-                || "com.ccrstech.openandroiddex.launcher".equals(pkg)
-                || "com.zte.mifavor.launcher".equals(pkg)
-                || "com.android.systemui".equals(pkg)
-                || "android".equals(pkg);
+    private String labelFor(String pkg) {
+        if (pkg == null) return "";
+        try {
+            PackageManager pm = phoneCtx.getPackageManager();
+            return String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+        } catch (Throwable ignored) {
+            return pkg;
+        }
+    }
+
+    private boolean isPhoneShell(String pkg) {
+        if (pkg == null) return true;
+        if (phoneCtx != null && pkg.equals(phoneCtx.getPackageName())) return true;
+        return pkg.equals("com.android.systemui") || pkg.equals("com.zte.mifavor.launcher")
+                || pkg.equals("com.android.launcher3") || pkg.equals("com.android.settings");
+    }
+
+    // ── actions ─────────────────────────────────────────────────────────────
+
+    private void switchMode(String mode) {
+        toast("mirror".equals(mode) ? "正在切换到镜像模式…" : "正在切换到 TV 模式…");
+        main.postDelayed(() -> refreshOnce(), 260);
+        wm.post(() -> {
+            String r = wm.castMode(mode);
+            main.postDelayed(() -> {
+                if (attached) {
+                    if ("mirror".equals(mode)) focusWanted = -2;
+                    refreshOnce();
+                }
+            }, 400);
+        });
+    }
+
+    private void applyResolution(int w, int h, int dpi) {
+        toast("分辨率 " + w + "×" + h + " · DPI " + dpi + "（外接屏）");
+        if (resDrop != null) resDrop.setVisibility(View.GONE);
+        if (dpiDrop != null) dpiDrop.setVisibility(View.GONE);
+        wm.post(() -> {
+            wm.tvSize(w, h);
+            if (dpi > 0) wm.tvDpi(dpi);
+            main.postDelayed(() -> {
+                if (attached) refreshOnce();
+            }, 700);
+            main.postDelayed(() -> {
+                if (attached) refreshOnce();
+            }, 1600);
+        });
+        main.postDelayed(() -> {
+            if (attached) refreshOnce();
+        }, 500);
+    }
+
+    private void applyDpi(int dpi) {
+        if (dpi != 0 && (dpi < 72 || dpi > 640)) {
+            toast("DPI 需在 72–640 之间");
+            return;
+        }
+        toast(dpi == 0 ? "DPI 重置为显示器默认" : "外接屏 DPI → " + dpi);
+        if (dpiDrop != null) dpiDrop.setVisibility(View.GONE);
+        wm.post(() -> {
+            wm.tvDpi(dpi);
+            main.postDelayed(() -> {
+                if (attached) refreshOnce();
+            }, 600);
+        });
+        main.postDelayed(() -> {
+            if (attached) refreshOnce();
+        }, 400);
+    }
+
+    private void applyCustomSize() {
+        Integer w = parseInt(customW), h = parseInt(customH);
+        if (w == null || h == null) {
+            toast("请输入宽和高");
+            return;
+        }
+        if (w < 320 || h < 240 || w > 7680 || h > 4320) {
+            toast("宽 320–7680，高 240–4320");
+            return;
+        }
+        applyResolution(w, h, recommendedDpi(h));
+    }
+
+    private void applyCustomDpi() {
+        Integer d = parseInt(customDpi);
+        if (d == null) {
+            toast("请输入 DPI");
+            return;
+        }
+        applyDpi(d);
+    }
+
+    private void toggleFit() {
+        final boolean target = !state.fit;
+        toast(target ? "已开启视频去黑边与窗口最大化保持" : "已关闭视频去黑边");
+        wm.post(() -> {
+            wm.tvFit(target);
+            main.postDelayed(() -> {
+                if (attached) refreshOnce();
+            }, 600);
+        });
+        main.postDelayed(() -> {
+            if (attached) refreshOnce();
+        }, 350);
+    }
+
+    private void focusTo(int display) {
+        final int target = display > 0 ? display : 0;
+        focusWanted = target == 0 ? 0 : target;
+        toast(target == 0 ? "键鼠焦点 → 手机屏幕" : "键鼠焦点 → 外接显示器");
+        wm.post(() -> {
+            wm.focusAny(target);
+            main.postDelayed(() -> {
+                if (attached) refreshOnce();
+            }, 300);
+        });
     }
 
     private void castCurrentApp() {
         final String pkg = phonePkg;
         if (pkg == null) {
-            toast("请先在手机上打开要投屏的 App");
+            toast("请先在手机上打开要投送的 App");
             return;
         }
         final String label = phoneLabel == null ? pkg : phoneLabel;
-        toast("正在将 " + label + " 投到外接屏并最大化…");
+        toast("正在把 " + label + " 投到外接屏并最大化…");
         wm.post(() -> {
             String r = wm.castApp(pkg);
             String castState = wm.castState();
@@ -663,7 +848,7 @@ final class PhoneCastBar {
                     CastState s = CastState.parse(castState);
                     if (s != null) applyState(s);
                     LauncherActivity.castAppFromPhone(pkg);
-                    removeMenu();
+                    hideMenu();
                 } else {
                     toast("投屏失败：" + (r == null ? "wmd 未响应" : r));
                 }
@@ -671,26 +856,40 @@ final class PhoneCastBar {
         });
     }
 
+    private void pullExtApp() {
+        if (state.extPkg == null || state.extPkg.isEmpty()) {
+            toast("外接屏当前没有可切回的应用");
+            return;
+        }
+        final String pkg = state.extPkg;
+        final String label = labelFor(pkg);
+        toast("正在把 " + label + " 切回手机屏…");
+        wm.post(() -> {
+            String r = wm.pullExtApp();
+            main.post(() -> {
+                if (!attached) return;
+                if (r != null) {
+                    toast("已切回手机屏：" + label);
+                    focusWanted = 0;
+                    hideMenu();
+                    main.postDelayed(() -> {
+                        if (attached) refreshOnce();
+                    }, 400);
+                } else {
+                    toast("切回失败：" + label + " 可能不允许跨屏移动，请从手机桌面打开它");
+                }
+            });
+        });
+    }
+
     private void toast(String text) {
         try {
-            Context c = phoneCtx != null ? phoneCtx : null;
-            if (c != null) Toast.makeText(c, text, Toast.LENGTH_SHORT).show();
+            if (phoneCtx != null) Toast.makeText(phoneCtx, text, Toast.LENGTH_SHORT).show();
         } catch (Throwable ignored) {
         }
     }
 
-    private static Integer parseInt(EditText e) {
-        if (e == null) return null;
-        try {
-            String s = e.getText().toString().trim();
-            if (s.isEmpty()) return null;
-            return Integer.parseInt(s);
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    // ── mirror-mode input bridge on the external display ───────────────────
+    // ── mirror-mode input bridge on the external display (v8, unchanged) ────
 
     private boolean mirrorOverlayTried;
     private int mirrorOverlayTriedExt = -1;
@@ -841,7 +1040,7 @@ final class PhoneCastBar {
         }
     }
 
-    // ── external-screen confirmation hint ───────────────────────────────────
+    // ── external-screen confirmation hint (kept for compatibility) ──────────
 
     static void showExternalHint(Context sender, String text) {
         if (sender == null || text == null) return;
@@ -877,7 +1076,7 @@ final class PhoneCastBar {
                     tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
                     tv.setGravity(Gravity.CENTER);
                     tv.setPadding(dp(ctx, 18), dp(ctx, 10), dp(ctx, 18), dp(ctx, 10));
-                    tv.setBackground(roundStroke(ctx, 0xE61B2230, 14, 0x55FFFFFF));
+                    tv.setBackground(roundStroke(ctx, 0xFF1B2230, 14, 0x55FFFFFF));
                     WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -911,7 +1110,108 @@ final class PhoneCastBar {
         }
     }
 
-    // ── helpers ─────────────────────────────────────────────────────────────
+    // ── small view helpers ──────────────────────────────────────────────────
+
+    private LinearLayout row() {
+        LinearLayout l = new LinearLayout(phoneCtx);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        return l;
+    }
+
+    private View spacer(int w) {
+        View v = new View(phoneCtx);
+        v.setLayoutParams(new LinearLayout.LayoutParams(w, 1));
+        return v;
+    }
+
+    private TextView sectionLabel(String text) {
+        TextView t = new TextView(phoneCtx);
+        t.setText(text);
+        t.setTextColor(FAINT);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        t.setPadding(0, dp(8), 0, dp(3));
+        return t;
+    }
+
+    private View divider() {
+        View v = new View(phoneCtx);
+        v.setBackgroundColor(DIVIDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 1);
+        lp.topMargin = dp(8);
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private TextView dropButton() {
+        TextView t = new TextView(phoneCtx);
+        t.setTextColor(TEXT);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        t.setGravity(Gravity.CENTER_VERTICAL);
+        t.setPadding(dp(9), dp(8), dp(9), dp(8));
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        t.setBackground(roundStroke(phoneCtx, FIELD, 10, DIVIDER));
+        return t;
+    }
+
+    private TextView chipView(Context ctx, String text, Runnable onClick) {
+        TextView v = new TextView(ctx);
+        v.setText(text);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        v.setGravity(Gravity.CENTER);
+        v.setPadding(dp(ctx, 10), dp(ctx, 7), dp(ctx, 10), dp(ctx, 7));
+        v.setSingleLine(true);
+        v.setBackground(roundStroke(ctx, FIELD, 10, DIVIDER));
+        v.setTextColor(TEXT);
+        if (onClick != null) v.setOnClickListener(x -> onClick.run());
+        return v;
+    }
+
+    private void styleChip(TextView v, boolean selected) {
+        if (v == null) return;
+        v.setBackground(roundStroke(phoneCtx, selected ? FIELD_SEL : FIELD, 10,
+                selected ? ACCENT : DIVIDER));
+        v.setTextColor(selected ? Color.WHITE : TEXT);
+    }
+
+    private EditText numField(String hint, int maxLen) {
+        EditText e = new EditText(phoneCtx);
+        e.setHint(hint);
+        e.setHintTextColor(FAINT);
+        e.setTextColor(TEXT);
+        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        e.setSingleLine(true);
+        e.setInputType(InputType.TYPE_CLASS_NUMBER);
+        e.setMaxEms(maxLen);
+        e.setEms(Math.min(maxLen, 5));
+        e.setPadding(dp(8), dp(6), dp(8), dp(6));
+        e.setBackground(roundStroke(phoneCtx, FIELD, 8, DIVIDER));
+        return e;
+    }
+
+    private static int recommendedDpi(int h) {
+        if (h <= 0) return 213;
+        if (h >= 2000) return 320;
+        if (h >= 1350) return 213;
+        if (h >= 1050) return 240;
+        if (h >= 860) return 240;
+        return 213;
+    }
+
+    private static String shortName(int w, int h) {
+        int longEdge = Math.max(w, h);
+        int shortEdge = Math.min(w, h);
+        if (longEdge >= 3800) return "4K";
+        if (longEdge >= 3200) return "QHD+";
+        if (longEdge >= 2500) return shortEdge >= 1400 ? "QHD" : "UW";
+        if (longEdge >= 1900) return shortEdge >= 1100 ? "WUXGA" : "FHD";
+        if (longEdge >= 1600) return "HD+";
+        if (longEdge >= 1400) return "SXGA";
+        if (longEdge >= 1280) return shortEdge >= 800 ? "WXGA" : "HD";
+        return "";
+    }
 
     private int dp(float v) {
         return dp(phoneCtx, v);
@@ -938,6 +1238,17 @@ final class PhoneCastBar {
         return g;
     }
 
+    private static Integer parseInt(EditText e) {
+        if (e == null) return null;
+        try {
+            String s = e.getText().toString().trim();
+            if (s.isEmpty()) return null;
+            return Integer.parseInt(s);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     // ── CASTSTATE parser ────────────────────────────────────────────────────
 
     static final class CastState {
@@ -946,6 +1257,8 @@ final class PhoneCastBar {
         int baseW, baseH;
         int ext = -1, extW, extH, extDpi, physW, physH, stack;
         int destL, destT, destR, destB;
+        int focus = -1, extTask = -1;
+        String extPkg = "";
 
         static CastState parse(String reply) {
             if (reply == null || !reply.startsWith("OK ")) return null;
@@ -969,6 +1282,9 @@ final class PhoneCastBar {
                         case "physW": s.physW = Integer.parseInt(v); break;
                         case "physH": s.physH = Integer.parseInt(v); break;
                         case "stack": s.stack = Integer.parseInt(v); break;
+                        case "focus": s.focus = Integer.parseInt(v); break;
+                        case "extTask": s.extTask = Integer.parseInt(v); break;
+                        case "extPkg": s.extPkg = "-".equals(v) ? "" : v; break;
                         case "dest": {
                             String[] d = v.split(",");
                             if (d.length == 4) {

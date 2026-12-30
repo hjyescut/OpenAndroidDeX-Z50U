@@ -46,6 +46,8 @@ final class AppTasks {
     /** What is on a display: its root tasks, topmost first, and what each one shows. */
     static final class Task {
         int id;
+        /** First real child task when this is a root container (home root wraps the launcher task). */
+        int leafId;
         String pkg = "";
         String activity = "";
         boolean visible;
@@ -211,6 +213,8 @@ final class AppTasks {
             Object id = fieldOr(info, "taskId", null);
             if (id == null) id = fieldOr(info, "stackId", -1);
             t.id = (Integer) id;
+            int[] childIds = (int[]) fieldOr(info, Build.VERSION.SDK_INT >= 31 ? "childTaskIds" : "taskIds", null);
+            t.leafId = (childIds != null && childIds.length > 0) ? childIds[0] : t.id;
             t.visible = Boolean.TRUE.equals(fieldOr(info, Build.VERSION.SDK_INT >= 31 ? "isVisible" : "visible", false));
             try {
                 Object window = Refl.field(Refl.field(info, "configuration"), "windowConfiguration");
@@ -249,6 +253,17 @@ final class AppTasks {
         for (Task t : onDisplay(displayId)) {
             if (!t.visible || t.mode == PINNED || t.mode == FREEFORM) continue;
             return t.type == HOME || t.type == RECENTS ? null : t;
+        }
+        return null;
+    }
+
+    /** v9: topmost visible user app task on a display (freeform included), or null. */
+    static Task topApp(int displayId, String skipPkg) {
+        for (Task t : onDisplay(displayId)) {
+            if (!t.visible || t.type == HOME || t.type == RECENTS) continue;
+            if (t.pkg == null || t.pkg.isEmpty()) continue;
+            if (skipPkg != null && skipPkg.equals(t.pkg)) continue;
+            return t;
         }
         return null;
     }

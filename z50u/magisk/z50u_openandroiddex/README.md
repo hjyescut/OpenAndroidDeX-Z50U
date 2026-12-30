@@ -144,3 +144,32 @@ unprivileged `shell` uid 2000; it could not read the dex or write its log from
   untrusted/overlay displays and for `DESKTOP`/taskbar actions. Do not start it
   as root from `su -c` unless debugging: the launcher only accepts uid 2000 or
   root for the full command set; shell is what upstream expects.
+
+## v1.5 / APK v9 (2026-12-30)
+
+- `wmd` v9 (501672 bytes, sha256 baf1598273b0739c435a3e1c5dfd5c9791f5f3d617f57780fcf812052aea411e):
+  - `FOCUSANY <display>`: switches the virtual keyboard/input focus between display 0
+    (phone) and the external display using a cancelled touch on the target display
+    before raising its top task (Android 13 cannot raise a non-top display with
+    `setFocusedTask` alone).
+  - `PULLAPP`: moves the external display's foreground app task back to the phone
+    display and focuses it.
+  - `BARS <dp>`: changes the WindowChrome four-button title bar height live (28–64 dp).
+  - TV size/DPI/fit changes snapshot the apps on the TV and, if MyOS tears down and
+    recreates the logical display with a new id, move those tasks back to the new
+    display, focus them and re-apply maximised bounds (fixes "video turns windowed
+    or jumps back to the phone after switching TV resolution").
+  - `CASTSTATE` now also reports `focus=<displayId> extPkg=<pkg|-> extTask=<id|-1>`.
+- APK v9 (`0.3.41-z50u.9`, versionCode 345): right-edge collapsible "投屏" tab
+  (hidden when no external display; no longer covers the system cast area),
+  opaque compact panel with grouped resolution dropdowns (16:9 / 16:10 / 3:2 / 4:3 /
+  21:9 plus custom) and DPI dropdown, video-fit toggle with maximised reflow, focus
+  chips 手机屏幕/外接显示器, App switch buttons (phone app → TV maximised; TV app →
+  phone), settings section 窗口与应用 → 状态条高度 sliders (desktop top bar 28–96 dp,
+  caption bar 28–64 dp), and 壁纸 → 自定义桌面背景 (JPG/PNG/WebP copied into the app,
+  centre-cropped, automatic light/dark text selection).
+- Known ROM limit: on MyOS 13 the input dispatcher may keep the physical mouse
+  pointer on the external display even after ATM focus moves to display 0; the
+  focus chips switch the keyboard/input focus and are honoured by wmd's phone
+  key injection. Physical mouse pointer behaviour depends on MyOS's multi-display
+  policy.

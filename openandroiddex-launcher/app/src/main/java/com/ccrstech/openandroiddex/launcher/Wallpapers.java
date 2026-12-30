@@ -1,6 +1,8 @@
 package com.ccrstech.openandroiddex.launcher;
 
+import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
@@ -11,6 +13,10 @@ import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 
 /**
  * The desktop backdrops offered in Settings → Wallpaper.
@@ -199,6 +205,232 @@ final class Wallpapers {
             c.drawColor(Color.argb(Math.round(255 * dimPercent / 100f), 0, 0, 0));
         }
         return bmp;
+    }
+
+    // ── v9: user-picked custom wallpaper ────────────────────────────────────
+    //
+    // Painted built-ins stay as above. A custom image is copied once into the
+    // app's private files dir (so it survives the document picker's grant going
+    // away and reboots), and its average luminance decides whether desktop text
+    // over it uses light or dark ink. The pref value carries that decision:
+    // "custom:light" (white ink) or "custom:dark" (dark ink).
+
+    private static final String CUSTOM_FILE = "custom_wallpaper";
+
+    static boolean isCustom(String id) {
+        return id != null && id.startsWith("custom");
+    }
+
+    static File customFile(Context ctx) {
+        return new File(ctx.getFilesDir(), CUSTOM_FILE);
+    }
+
+    static boolean hasCustom(Context ctx) {
+        File f = customFile(ctx);
+        return f.isFile() && f.length() > 0;
+    }
+
+    static boolean lightInk(Context ctx, String id, int dimPercent) {
+        if (isCustom(id)) return id.endsWith(":light") || dimPercent >= 45;
+        return lightInk(id, dimPercent);
+    }
+
+    static Drawable drawable(Context ctx, String id, int dimPercent) {
+        return drawable(ctx, id, dimPercent, 0, PaperTexture.MATTE);
+    }
+
+    static Drawable drawable(Context ctx, String id, int dimPercent, int grainAlpha, String texture) {
+        if (isCustom(id) && ctx != null) {
+            File f = customFile(ctx);
+            if (f.isFile() && f.length() > 0) {
+                return new CustomWallpaperDrawable(f, Math.max(0, Math.min(80, dimPercent)),
+                        Math.max(0, Math.min(255, grainAlpha)), texture);
+            }
+        }
+        return drawable(id, dimPercent, grainAlpha, texture);
+    }
+
+    static Bitmap thumbnail(Context ctx, String id, int w, int h, int dimPercent) {
+        if (isCustom(id) && ctx != null) {
+            File f = customFile(ctx);
+            Bitmap src = loadBitmap(f, Math.max(w, h));
+            if (src != null) {
+                Bitmap bmp = centerCrop(src, Math.max(1, w), Math.max(1, h));
+                if (dimPercent > 0) {
+                    new Canvas(bmp).drawColor(Color.argb(
+                            Math.round(255 * dimPercent / 100f), 0, 0, 0));
+                }
+                return bmp;
+            }
+        }
+        return thumbnail(id, w, h, dimPercent);
+    }
+
+    /** Copy a picked image into app storage; returns "custom:light|dark" or null. */
+    static String importCustom(Context ctx, InputStream raw) {
+        if (ctx == null || raw == null) return null;
+        File tmp = new File(ctx.getFilesDir(), CUSTOM_FILE + ".tmp");
+        File dst = customFile(ctx);
+        try (InputStream in = raw; FileOutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            long total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > 40L * 1024 * 1024) {
+                    tmp.delete();
+                    return null;
+                }
+                out.write(buf, 0, n);
+            }
+        } catch (Throwable t) {
+            tmp.delete();
+            return null;
+        }
+        try {
+            Bitmap b = loadBitmap(tmp, 64);
+            if (b == null) {
+                tmp.delete();
+                return null;
+            }
+            double sum = 0;
+            int count = 0;
+            int stepX = Math.max(1, b.getWidth() / 48);
+            int stepY = Math.max(1, b.getHeight() / 48);
+            for (int y = 0; y < b.getHeight(); y += stepY) {
+                for (int x = 0; x < b.getWidth(); x += stepX) {
+                    int c = b.getPixel(x, y);
+                    int a = (c >>> 24) & 0xff;
+                    if (a < 32) continue;
+                    double lum = (0.2126 * ((c >> 16) & 0xff)
+                            + 0.7152 * ((c >> 8) & 0xff)
+                            + 0.0722 * (c & 0xff)) / 255.0;
+                    sum += lum;
+                    count++;
+                }
+            }
+            if (b.getWidth() > 64) b.recycle();
+            if (count == 0) {
+                tmp.delete();
+                return null;
+            }
+            boolean whiteInk = (sum / count) < 0.54;
+            if (dst.exists() && !dst.delete()) {
+                tmp.delete();
+                return null;
+            }
+            if (!tmp.renameTo(dst)) {
+                tmp.delete();
+                return null;
+            }
+            return "custom:" + (whiteInk ? "light" : "dark");
+        } catch (Throwable t) {
+            tmp.delete();
+            return null;
+        }
+    }
+
+    /** Decode a bitmap no larger than about {@code needPx} on its long edge. */
+    private static Bitmap loadBitmap(File f, int needPx) {
+        if (f == null || !f.isFile()) return null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(f.getAbsolutePath(), bounds);
+            int w = bounds.outWidth, h = bounds.outHeight;
+            if (w <= 0 || h <= 0) return null;
+            int sample = 1;
+            int longEdge = Math.max(w, h);
+            while (longEdge / sample > Math.max(512, needPx * 2)) sample *= 2;
+            BitmapFactory.Options opt = new BitmapFactory.Options();
+            opt.inSampleSize = sample;
+            opt.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeFile(f.getAbsolutePath(), opt);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static Bitmap centerCrop(Bitmap src, int w, int h) {
+        if (src == null) return null;
+        try {
+            Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(out);
+            float srcAspect = src.getWidth() / (float) Math.max(1, src.getHeight());
+            float dstAspect = w / (float) Math.max(1, h);
+            Rect sr = new Rect(0, 0, src.getWidth(), src.getHeight());
+            if (srcAspect > dstAspect) {
+                int nw = Math.round(src.getHeight() * dstAspect);
+                int left = (src.getWidth() - nw) / 2;
+                sr.set(left, 0, left + nw, src.getHeight());
+            } else {
+                int nh = Math.round(src.getWidth() / dstAspect);
+                int top = (src.getHeight() - nh) / 2;
+                sr.set(0, top, src.getWidth(), top + nh);
+            }
+            Rect dr = new Rect(0, 0, w, h);
+            Paint p = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+            c.drawBitmap(src, sr, dr, p);
+            if (src != out && src != null) src.recycle();
+            return out;
+        } catch (Throwable t) {
+            return src;
+        }
+    }
+
+    /** Center-cropped user image, dimmed and optionally grained, like a built-in. */
+    private static final class CustomWallpaperDrawable extends Drawable {
+        private final File file;
+        private final int dim;
+        private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+        private final Paint grain;
+        private Bitmap bitmap;
+        private long loadedAt;
+        private int builtW, builtH;
+
+        CustomWallpaperDrawable(File f, int dim, int grainAlpha, String texture) {
+            this.file = f;
+            this.dim = dim;
+            if (grainAlpha > 0) {
+                grain = new Paint(Paint.FILTER_BITMAP_FLAG);
+                grain.setAlpha(grainAlpha);
+                grain.setShader(new android.graphics.BitmapShader(PaperTexture.tile(texture),
+                        Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
+            } else {
+                grain = null;
+            }
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+            if (bitmap == null || builtW != b.width() || builtH != b.height()
+                    || loadedAt != file.lastModified()) {
+                builtW = b.width();
+                builtH = b.height();
+                loadedAt = file.lastModified();
+                Bitmap src = loadBitmap(file, Math.max(builtW, builtH));
+                bitmap = src == null ? null : centerCrop(src, builtW, builtH);
+            }
+            if (bitmap != null) {
+                canvas.drawBitmap(bitmap, null, b, paint);
+            } else {
+                // The custom file vanished: paint the default gradient rather than a hole.
+                float scale = Math.min(1f, RENDER_MAX / (float) Math.max(builtW, builtH));
+                Bitmap fallback = render(ALL[0], Math.max(1, Math.round(builtW * scale)),
+                        Math.max(1, Math.round(builtH * scale)));
+                canvas.drawBitmap(fallback, null, b, paint);
+            }
+            if (dim > 0) {
+                canvas.drawColor(Color.argb(Math.round(255 * dim / 100f), 0, 0, 0));
+            }
+            if (grain != null) canvas.drawRect(b, grain);
+        }
+
+        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter cf) { paint.setColorFilter(cf); }
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
     }
 
     private static Bitmap render(Spec spec, int w, int h) {

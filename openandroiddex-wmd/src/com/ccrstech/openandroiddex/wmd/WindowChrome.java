@@ -74,6 +74,8 @@ final class WindowChrome {
     private static final int TYPE_STATUS_BAR_PANEL = 2024;
 
     private static final int CAPTION_DP = 44;
+    /** v9: live caption-bar height, adjustable from the launcher's Settings (28..64 dp). */
+    private static volatile float captionDp = CAPTION_DP;
     private static final int TASKBAR_DP = 52;      // LauncherActivity.TASKBAR_DP
     private static final int EDGE_DP = 20;         // touch strip straddling a window edge
     private static final int TOP_EDGE_DP = 9;      // top-edge resize zone inside the title bar
@@ -114,6 +116,16 @@ final class WindowChrome {
     /** Developer overlay display (2560x1440/213): WMS reports its tasks invisible while the phone is locked; still useful for automated tests. */
     private static boolean overlayTestDisplay;
     private static boolean paused;
+
+    /** v9: TV reflow window — stay maximised across wm size/density changes. */
+    private static volatile long reflowUntil;
+    private static volatile boolean reflowFit;
+    private static final String[] VIDEO_PKGS = {
+            "com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite",
+            "com.phoenix.read", "com.kuaishou.nebula", "com.smile.gifmaker",
+            "com.tencent.qqlive", "com.qiyi.video", "com.mgtv.caption",
+            "com.youku.phone", "tv.danmaku.bili", "com.ss.android.article.video"
+    };
 
     private static final SparseArray<Entry> entries = new SparseArray<>();
     private static final Set<Integer> strippedIds = new HashSet<>();
@@ -165,6 +177,93 @@ final class WindowChrome {
             return;
         }
         main.post(WindowChrome::stopLocked);
+    }
+
+    /** Socket thread: user moved the title-bar height slider in Settings. */
+    static void setCaptionDp(int dp) {
+        final int v = Math.max(28, Math.min(64, dp));
+        if (main == null) {
+            captionDp = v;
+            return;
+        }
+        main.post(() -> setCaptionDpLocked(v));
+    }
+
+    private static void setCaptionDpLocked(int v) {
+        if (Math.abs(captionDp - v) < 0.01f) return;
+        captionDp = v;
+        if (!enabled || display == null || windowManager == null) return;
+        DisplayMetrics dm = new DisplayMetrics();
+        display.getRealMetrics(dm);
+        density = dm.density > 0 ? dm.density : 1f;
+        barPx = Math.max(28, Math.round(captionDp * density));
+        int navBottom = 0;
+        try {
+            WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
+            WindowInsets insets = metrics.getWindowInsets();
+            navBottom = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.navigationBars()).bottom;
+        } catch (Throwable ignored) {
+        }
+        int taskbarPx = Math.round(TASKBAR_DP * density);
+        workRight = realWidth;
+        workBottom = Math.max(barPx * 2, realHeight - navBottom - taskbarPx);
+        long now = SystemClock.uptimeMillis();
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (e.fullscreen) {
+                layoutOverlays(e);
+                continue;
+            }
+            Rect want = new Rect(e.bounds);
+            boolean changed = fitIntoWorkArea(e, want);
+            if (e.maximized) {
+                want.set(0, 0, workRight, workBottom);
+                changed = true;
+            }
+            if (changed && !want.equals(e.bounds)) {
+                e.ignorePollUntil = now + IGNORE_MS;
+                applyAnimated(e, want);
+            }
+            applyStrip(e, want, false);
+            layoutOverlays(e);
+        }
+        log("caption dp=" + v + " barPx=" + barPx + " workBottom=" + workBottom);
+    }
+
+    /**
+     * Socket thread: TV mode changed resolution / DPI / fit. Keep already-full
+     * windows maximised across the config change, and in fit mode pull video
+     * apps back to a maximised work-area window even if the app itself reset
+     * to windowed after the resize.
+     */
+    static void armTvReflow(boolean fit) {
+        if (main == null) return;
+        reflowFit = fit;
+        reflowUntil = SystemClock.uptimeMillis() + 3200;
+        main.post(() -> {
+            reflowUntil = SystemClock.uptimeMillis() + 3200;
+            reflowPass();
+            main.postDelayed(WindowChrome::reflowPass, 300);
+            main.postDelayed(WindowChrome::reflowPass, 800);
+            main.postDelayed(WindowChrome::reflowPass, 1500);
+            main.postDelayed(WindowChrome::reflowPass, 2600);
+        });
+    }
+
+    private static void reflowPass() {
+        if (!enabled || display == null || windowManager == null || paused) return;
+        try {
+            pollOnce();
+        } catch (Throwable t) {
+            logThrottled("reflow: " + t);
+        }
+    }
+
+    private static boolean isVideoPkg(String pkg) {
+        if (pkg == null) return false;
+        for (String p : VIDEO_PKGS) if (p.equals(pkg)) return true;
+        return pkg.contains("aweme") || pkg.contains("phoenix") || pkg.contains("shortplay");
     }
 
     /** Socket thread: one queued event (e.g. "MIN 313") or null when empty. */
@@ -220,7 +319,7 @@ final class WindowChrome {
             displayId = -1;
             return;
         }
-        barPx = Math.max(28, Math.round(CAPTION_DP * density));
+        barPx = Math.max(28, Math.round(captionDp * density));
         edgePx = Math.max(10, Math.round(EDGE_DP * density));
         topEdgePx = Math.max(8, Math.round(TOP_EDGE_DP * density));
         cornerPx = Math.max(edgePx, Math.round(CORNER_DP * density));
@@ -337,10 +436,21 @@ final class WindowChrome {
         float dens = dm.density > 0 ? dm.density : 1f;
         if (w <= 0 || h <= 0) return;
         if (w == realWidth && h == realHeight && Math.abs(dens - density) < 0.001f) return;
+        int oldWorkRight = workRight, oldWorkBottom = workBottom;
+        HashSet<Integer> wasFull = new HashSet<>();
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (e.fullscreen) continue;
+            if (e.maximized || (e.bounds.left <= 2 && e.bounds.top <= 2
+                    && e.bounds.right >= oldWorkRight - 2
+                    && e.bounds.bottom >= oldWorkBottom - 2)) {
+                wasFull.add(e.taskId);
+            }
+        }
         density = dens;
         realWidth = w;
         realHeight = h;
-        barPx = Math.max(28, Math.round(CAPTION_DP * density));
+        barPx = Math.max(28, Math.round(captionDp * density));
         edgePx = Math.max(10, Math.round(EDGE_DP * density));
         topEdgePx = Math.max(8, Math.round(TOP_EDGE_DP * density));
         cornerPx = Math.max(edgePx, Math.round(CORNER_DP * density));
@@ -364,6 +474,7 @@ final class WindowChrome {
                 layoutOverlays(e);
                 continue;
             }
+            if (wasFull.contains(e.taskId)) e.maximized = true;
             Rect want = new Rect(e.bounds);
             boolean changed = fitIntoWorkArea(e, want);
             if (e.maximized) {
@@ -501,6 +612,26 @@ final class WindowChrome {
             if (!hasStrip(t, e.bounds)) {
                 applyStrip(e, e.bounds, false);
             }
+            layoutOverlays(e);
+        }
+        applyReflowLocked(now);
+    }
+
+    /** While a TV reflow is armed keep full-area/video windows filling the new work area. */
+    private static void applyReflowLocked(long now) {
+        if (now > reflowUntil || interaction != null) return;
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (e.fullscreen) continue;
+            boolean wantMax = e.maximized || (reflowFit && isVideoPkg(e.pkg));
+            if (!wantMax) continue;
+            e.maximized = true;
+            Rect want = new Rect(0, 0, workRight, workBottom);
+            if (!want.equals(e.bounds)) {
+                e.ignorePollUntil = now + IGNORE_MS;
+                applyAnimated(e, want);
+            }
+            applyStrip(e, want, false);
             layoutOverlays(e);
         }
     }

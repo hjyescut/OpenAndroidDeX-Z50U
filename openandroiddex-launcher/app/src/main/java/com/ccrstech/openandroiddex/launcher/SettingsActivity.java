@@ -65,7 +65,10 @@ import java.util.Locale;
  * put on the desktop display, and a layout inflated from resources brings the
  * phone's density with it.
  */
+import java.io.InputStream;
+
 public class SettingsActivity extends Activity {
+    private static final int REQ_CUSTOM_WALLPAPER = 9310;
 
     static final String SEC_DISPLAY = "display";
     private static final String SEC_PERF = "performance";
@@ -911,6 +914,92 @@ public class SettingsActivity extends Activity {
         parent.addView(wrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return bar;
+    }
+
+    /** v9: integer-dp slider with a unit suffix, written on release. */
+    private void dpSliderRow(LinearLayout parent, String label, int value, int min, int max,
+                             java.util.function.IntConsumer onCommit) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(14), dp(6), dp(14), dp(2));
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextColor(theme.textDim);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
+        head.addView(name, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView val = new TextView(this);
+        val.setText(value + " dp");
+        val.setTextColor(theme.accent);
+        val.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
+        val.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        head.addView(val);
+        wrap.addView(head, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(max - min);
+        bar.setProgress(Math.max(0, Math.min(max - min, value - min)));
+        bar.setProgressTintList(ColorStateList.valueOf(theme.accent));
+        bar.setThumbTintList(ColorStateList.valueOf(theme.accent));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(theme.divider));
+        bar.setPadding(dp(2), dp(6), dp(2), dp(6));
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                val.setText((p + min) + " dp");
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {
+                onCommit.accept(s.getProgress() + min);
+            }
+        });
+        wrap.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        parent.addView(wrap, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    /** v9: launch the document picker for a custom desktop wallpaper. */
+    private void pickCustomWallpaper() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("image/*");
+            startActivityForResult(i, REQ_CUSTOM_WALLPAPER);
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法打开图片选择器：" + t, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_CUSTOM_WALLPAPER || resultCode != RESULT_OK
+                || data == null || data.getData() == null) {
+            return;
+        }
+        final Uri uri = data.getData();
+        new Thread(() -> {
+            String id = null;
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                id = Wallpapers.importCustom(getApplicationContext(), in);
+            } catch (Throwable ignored) {
+            }
+            final String picked = id;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (picked != null) {
+                    DexPrefs.put(this, DexPrefs.KEY_WALLPAPER, picked);
+                    Toast.makeText(this, "已应用自定义桌面背景", Toast.LENGTH_SHORT).show();
+                    showSection(SEC_WALLPAPER, false);
+                } else {
+                    Toast.makeText(this, "图片读取失败（请选 JPG / PNG / WebP，且小于 40MB）",
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+        }, "wallpaper-import").start();
     }
 
     /**
@@ -1787,6 +1876,15 @@ public class SettingsActivity extends Activity {
         pickCard.addView(grid, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // v9: pick an arbitrary image from the phone as the desktop background
+        LinearLayout customCard = card(body);
+        cardHeader(customCard, "自定义桌面背景");
+        boolean customSelected = Wallpapers.isCustom(current) && Wallpapers.hasCustom(this);
+        actionRow(customCard, "🖼", theme.accent,
+                customSelected ? "更换自定义背景图片" : "选择本地图片作为桌面背景",
+                customSelected ? "当前使用自定义图片（已复制到应用内，重启后保留）"
+                        : "从相册/文件选择 JPG、PNG、WebP，自动居中裁切并适配文字颜色",
+                this::pickCustomWallpaper);
         LinearLayout dimCard = card(body);
         LinearLayout dimHead = new LinearLayout(this);
         dimHead.setOrientation(LinearLayout.HORIZONTAL);
@@ -1820,7 +1918,7 @@ public class SettingsActivity extends Activity {
 
         ImageView preview = new ImageView(this);
         preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        preview.setImageDrawable(Wallpapers.drawable(current, dim));
+        preview.setImageDrawable(Wallpapers.drawable(this, current, dim));
         preview.setClipToOutline(true);
         preview.setBackground(roundedFill(0xFF000000, 12));
 
@@ -1843,7 +1941,7 @@ public class SettingsActivity extends Activity {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 dimValue.setText(progress + "%");
-                preview.setImageDrawable(Wallpapers.drawable(
+                preview.setImageDrawable(Wallpapers.drawable(SettingsActivity.this,
                         DexPrefs.wallpaper(SettingsActivity.this), progress));
             }
 
@@ -1897,7 +1995,7 @@ public class SettingsActivity extends Activity {
         FrameLayout frame = new FrameLayout(this);
         ImageView thumb = new ImageView(this);
         thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        thumb.setImageBitmap(Wallpapers.thumbnail(spec.id, 240, 150, dim));
+        thumb.setImageBitmap(Wallpapers.thumbnail(this, spec.id, 240, 150, dim));
         thumb.setClipToOutline(true);
         thumb.setBackground(roundedFill(0xFF000000, 12));
         frame.addView(thumb, new FrameLayout.LayoutParams(
@@ -2024,6 +2122,21 @@ public class SettingsActivity extends Activity {
                 s(isHome ? R.string.st_home_app_yes : R.string.st_home_app_no),
                 s(isHome ? R.string.st_home_app_yes_sub : R.string.st_home_app_no_sub),
                 () -> LauncherActivity.openHomeChooser(this));
+
+        // v9: adjustable top-strip and window caption heights
+        LinearLayout barCard = card(body);
+        cardHeader(barCard, "状态条高度");
+        dpSliderRow(barCard, "桌面顶栏（状态栏）高度",
+                DexPrefs.desktopTopDp(this), 28, 96, v -> {
+                    DexPrefs.put(this, DexPrefs.KEY_DESKTOP_TOP_DP, v);
+                    showSection(SEC_WINDOWS, false);
+                });
+        dpSliderRow(barCard, "窗口标题栏高度（最小化 / 全屏 / 关闭条）",
+                DexPrefs.captionBarDp(this), 28, 64, v -> {
+                    DexPrefs.put(this, DexPrefs.KEY_CAPTION_BAR_DP, v);
+                    showSection(SEC_WINDOWS, false);
+                });
+        note(barCard, "桌面顶栏高度控制外接屏桌面左上角标题、性能浮窗和图标网格的起始位置；窗口标题栏高度实时作用于外接屏上的所有 OAD 自由窗口。数值越小越紧凑，默认 56 / 44 dp。");
 
         note(body, s(R.string.st_windows_note));
     }

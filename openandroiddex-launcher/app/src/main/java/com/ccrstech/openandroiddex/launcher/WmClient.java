@@ -569,6 +569,23 @@ final class WmClient {
         return ok(request("FOCUS " + displayId));
     }
 
+    /** v9: focus either the phone screen (0) or the external display from the phone menu. */
+    boolean focusAny(int displayId) {
+        return ok(request("FOCUSANY " + displayId));
+    }
+
+    /** v9: move the top app on the external display back to the phone screen. */
+    String pullExtApp() {
+        String r = requestLong("PULLAPP");
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
+    /** v9: tell wmd the caption/title-bar height in dp. */
+    String captionBar(int dp) {
+        String r = requestLong("BARS " + dp);
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
     /**
      * The task in front of {@code displayId}, as {@code {taskId, package}} — taskId -1 for
      * none — or null when the daemon did not answer. What the touchpad watches the phone's

@@ -134,6 +134,14 @@ final class DexPrefs {
     /** 0–80; black scrim painted over the wallpaper. */
     static final String KEY_WALL_DIM = "wallpaper_dim";
 
+    // ── Z50U v9: adjustable top chrome ──
+    /** Desktop top strip ("status bar") height in dp: title + grid start. */
+    static final String KEY_DESKTOP_TOP_DP = "desktop_top_dp";
+    static final int DEF_DESKTOP_TOP_DP = 56;
+    /** Window title-bar (min/max/fullscreen/close strip) height in dp, sent to wmd. */
+    static final String KEY_CAPTION_BAR_DP = "caption_bar_dp";
+    static final int DEF_CAPTION_BAR_DP = 44;
+
     // ── Windows & apps ──
     /** "cascade" | "center" | "maximized" */
     static final String KEY_LAUNCH_MODE = "window_launch_mode";
@@ -531,6 +539,16 @@ final class DexPrefs {
 
     static int getInt(Context ctx, String key, int def) {
         return prefs(ctx).getInt(key, def);
+    }
+
+    static int desktopTopDp(Context ctx) {
+        int v = getInt(ctx, KEY_DESKTOP_TOP_DP, DEF_DESKTOP_TOP_DP);
+        return Math.max(28, Math.min(96, v));
+    }
+
+    static int captionBarDp(Context ctx) {
+        int v = getInt(ctx, KEY_CAPTION_BAR_DP, DEF_CAPTION_BAR_DP);
+        return Math.max(28, Math.min(64, v));
     }
 
     static String getString(Context ctx, String key, String def) {

@@ -145,7 +145,7 @@ final class DisplaySizePreview extends View {
         float corner = 10 * density;
         clip.addRoundRect(screen, corner, corner, Path.Direction.CW);
         if (sw >= 1 && sh >= 1) {
-            wallpaper = Wallpapers.thumbnail(wallpaperId, Math.round(sw), Math.round(sh), wallDim);
+            wallpaper = Wallpapers.thumbnail(getContext(), wallpaperId, Math.round(sw), Math.round(sh), wallDim);
         }
     }
 
