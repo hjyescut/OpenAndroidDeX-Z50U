@@ -1,3 +1,8 @@
+> **Fork 说明（GPL-3.0-or-later） / Fork notice**
+> 
+> 本仓库 fork 自 [dotnetdreamer/open-android-dex](https://github.com/dotnetdreamer/open-android-dex)（上游基线 commit `90707bc`，v0.3.41），由 Z50U fork 针对 **nubia Z50 Ultra（NX712J）/ MyOS 13 / Android 13** 定制修改（桌面/标题栏/投屏/视频去黑边/TNT 窗口等，见 [`Z50U-FORK-NOTICE.md`](Z50U-FORK-NOTICE.md)）。
+> 原上游 `LICENSE` 与 `COPYRIGHT` 原样保留，本 fork 的修改同样以 **GNU GPL-3.0-or-later** 发布；修改清单与版权声明见 `Z50U-FORK-NOTICE.md`。
+
 <div align="center">
 
 <img src="doc/img/logo.png" width="112" height="112" alt="Open Android DeX">
