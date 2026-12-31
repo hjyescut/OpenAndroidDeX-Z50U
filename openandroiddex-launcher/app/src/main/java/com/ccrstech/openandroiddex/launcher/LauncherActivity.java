@@ -6204,11 +6204,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         if (qsWm == null) qsWm = new WmClient();
         final WmClient client = qsWm;
         phoneScreenOn = on;
+        PhoneCastBar.panelOff = !on;
         client.post(() -> {
             if (client.screen(on)) return;
             runOnUiThread(() -> {
                 // Nothing moved, so the next tray build must not claim it did.
                 phoneScreenOn = !on;
+                PhoneCastBar.panelOff = on;
                 Toast.makeText(this, getString(R.string.lx_cannot_screen),
                         Toast.LENGTH_SHORT).show();
             });
@@ -6997,7 +6999,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 torchOn, true,
                 this::setTorch));
         tiles.add(qsTile(getString(R.string.lx_phone_screen), null, "📱",
-                phoneScreenOn, true,
+                !PhoneCastBar.panelOff, true,
                 this::setPhoneScreen));
         // Beside the tile that turns the phone's screen off, the other one here about
         // the phone in the user's hand: it turns that screen into this desktop's

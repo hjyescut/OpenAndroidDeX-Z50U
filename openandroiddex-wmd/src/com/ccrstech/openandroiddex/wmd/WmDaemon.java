@@ -139,6 +139,7 @@ public final class WmDaemon {
         Looper.prepareMainLooper();
         WindowChrome.init();
         AppKeepAlive.init();
+        Screen.recoverManual();
         try {
             ServerSocket server = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
             System.out.println("wmd listening on 127.0.0.1:" + port + " uid=" + Wm.uid());
@@ -907,7 +908,9 @@ public final class WmDaemon {
                     out.println("OK " + (Screen.isOff() ? "0" : "1"));
                     return;
                 }
-                Screen.power(!"0".equals(a[1]));
+                boolean on = !"0".equals(a[1]);
+                Screen.power(on);
+                Screen.manualOff(!on);
                 out.println("OK");
                 return;
             }
@@ -1733,7 +1736,8 @@ public final class WmDaemon {
             }
         }
         return " focus=" + focus + " extPkg=" + pkg + " extTask=" + task
-                + " mouse=" + (MouseRouter.active() ? 1 : 0);
+                + " mouse=" + (MouseRouter.active() ? 1 : 0)
+                + " panel=" + (Screen.isOff() ? 0 : 1);
     }
 
     /** Raise the top visible task of a display even if ATM already calls it focused. */

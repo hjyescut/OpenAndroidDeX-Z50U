@@ -76,6 +76,7 @@ final class Screen {
         if (!forcedOff) return;
         try {
             power(true);
+            manualOff(false);
         } catch (Throwable t) {
             System.out.println("screen: could not restore the panel (" + t + ")");
             System.out.flush();
@@ -88,6 +89,7 @@ final class Screen {
      */
     static synchronized void slept() {
         forcedOff = false;
+        manualOff(false);
     }
 
     /**
@@ -98,10 +100,72 @@ final class Screen {
      * two carries them is a per-build, per-OEM fact rather than a clean version boundary.
      */
     private static IBinder[] tokens() {
-        List<Panel> panels = panels();
+        List<Panel> panels = builtInPanels();
         IBinder[] tokens = new IBinder[panels.size()];
         for (int i = 0; i < tokens.length; i++) tokens[i] = panels.get(i).token;
         return tokens;
+    }
+
+    /**
+     * Just the phone's own (built-in) panel. With HDMI attached SurfaceControl lists
+     * both the built-in panel and the external HDMI display as physical displays;
+     * turning every physical display off would black the TV as well, which is the
+     * opposite of what "phone screen off while casting" means. Display 0's uniqueId
+     * carries the built-in physical display id (local:463094...). HWC display 0 is the
+     * built-in one on this platform, so the first entry is the fallback.
+     */
+    private static List<Panel> builtInPanels() {
+        List<Panel> all = panels();
+        if (all.size() <= 1) return all;
+        try {
+            Object displays = Refl.callStatic(Refl.cls("android.hardware.display.DisplayManagerGlobal"),
+                    "getInstance", new Class<?>[]{});
+            Object info = Refl.callSig(displays, "getDisplayInfo", new Class<?>[]{int.class}, 0);
+            String uid = (String) Refl.field(info, "uniqueId");
+            int colon = uid == null ? -1 : uid.lastIndexOf(':');
+            if (colon >= 0) {
+                long id = Long.parseLong(uid.substring(colon + 1).trim());
+                List<Panel> own = new ArrayList<>();
+                for (Panel p : all) if (p.id == id) own.add(p);
+                if (!own.isEmpty()) return own;
+            }
+        } catch (Throwable t) {
+            System.out.println("screen: built-in display lookup failed (" + t + "), using first physical display");
+            System.out.flush();
+        }
+        return java.util.Collections.singletonList(all.get(0));
+    }
+
+    // ── manual SCREEN 0/1 marker (Z50U external display) ──────────────────
+    // A panel blanked through SCREEN 0 must not survive a wmd crash/restart: the
+    // framework still thinks it is on. The next wmd start sees this marker and
+    // restores the built-in panel. A clean SCREEN 1 removes it.
+    private static final java.io.File MANUAL_MARK =
+            new java.io.File("/data/local/tmp/oadx-screen-manual-off");
+
+    static synchronized void manualOff(boolean off) {
+        try {
+            if (off) java.nio.file.Files.write(MANUAL_MARK.toPath(), new byte[0]);
+            else if (MANUAL_MARK.exists()) MANUAL_MARK.delete();
+        } catch (Throwable t) {
+            System.out.println("screen: manual marker: " + t);
+            System.out.flush();
+        }
+    }
+
+    /** Called once at wmd start: a panel left blank by an earlier process is lit. */
+    static synchronized void recoverManual() {
+        if (!MANUAL_MARK.exists()) return;
+        try {
+            Screen.power(true);
+            System.out.println("screen: restored the phone panel left dark by an earlier wmd");
+            System.out.flush();
+        } catch (Throwable t) {
+            System.out.println("screen: could not restore the phone panel at start (" + t + ")");
+            System.out.flush();
+        } finally {
+            manualOff(false);
+        }
     }
 
     /** A physical display: SurfaceFlinger's id for it and its token. */

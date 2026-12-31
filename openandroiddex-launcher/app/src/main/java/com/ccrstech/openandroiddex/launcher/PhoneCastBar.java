@@ -60,6 +60,8 @@ final class PhoneCastBar {
     private static WindowManager lastExtHintWm;
     /** True while wmd reports mirror mode; LauncherActivity routes ext-display input to the phone. */
     static volatile boolean mirrorActive;
+    /** True while the built-in panel is dark (SCREEN 0), read by the external desktop's tile. */
+    static volatile boolean panelOff;
 
     static void attach(CaptionService service) {
         if (inst != null) inst.stop();
@@ -110,6 +112,17 @@ final class PhoneCastBar {
     private TextView castBtn;
     private TextView extAppView;
     private TextView pullBtn;
+    private TextView burnStateView;
+    private TextView burnShadeBtn;
+    private TextView burnPanelBtn;
+    private TextView burnAutoBtn;
+    private View burnShade;
+    private boolean burnShadeOn;
+    private int autoBurnMin;
+    private long idleSince;
+    private WindowManager.LayoutParams handleLp;
+    private int handleShiftStep;
+    private long lastHandleShift;
     private LinearLayout resDrop;
     private LinearLayout dpiDrop;
     private final List<TextView> resChips = new ArrayList<>();
@@ -129,6 +142,8 @@ final class PhoneCastBar {
         public void run() {
             if (!attached) return;
             refreshOnce();
+            autoBurnTick();
+            shiftHandleTick();
             main.postDelayed(this, 1200);
         }
     };
@@ -145,6 +160,8 @@ final class PhoneCastBar {
             prefs = service.getSharedPreferences("oad_cast_bar", Context.MODE_PRIVATE);
             pinnedPhone = prefs.getBoolean("pin_phone_focus", false);
             focusWanted = pinnedPhone ? 0 : -2;
+            autoBurnMin = prefs.getInt("burn_auto_min", 0);
+            if (autoBurnMin != 1 && autoBurnMin != 3 && autoBurnMin != 5) autoBurnMin = 0;
             phoneCtx = CaptionService.overlayContext(0);
             if (phoneCtx == null) phoneCtx = service;
             phoneWm = (WindowManager) phoneCtx.getSystemService(Context.WINDOW_SERVICE);
@@ -162,6 +179,7 @@ final class PhoneCastBar {
         mirrorActive = false;
         main.removeCallbacksAndMessages(null);
         hideMenu();
+        hideBurnShade(false);
         removeHandle();
         removeMirrorOverlay();
         phoneWm = null;
@@ -209,6 +227,9 @@ final class PhoneCastBar {
             lp.y = Math.round(screenH * 0.42f);
             lp.setTitle("OAD Cast Tab");
             phoneWm.addView(handle, lp);
+            handleLp = lp;
+            handleShiftStep = 0;
+            lastHandleShift = android.os.SystemClock.uptimeMillis();
             handleAdded = true;
         } catch (Throwable t) {
             handle = null;
@@ -226,6 +247,7 @@ final class PhoneCastBar {
         }
         handle = null;
         handleAdded = false;
+        handleLp = null;
     }
 
     /** Panel root: an outside tap (FLAG_WATCH_OUTSIDE_TOUCH) collapses the menu. */
@@ -298,6 +320,7 @@ final class PhoneCastBar {
             lp.setTitle("OAD Cast Menu");
             phoneWm.addView(root, lp);
             menuRoot = root;
+            idleSince = 0;
             updateMenuState();
             refreshOnce();
         } catch (Throwable t) {
@@ -316,6 +339,7 @@ final class PhoneCastBar {
         menuRoot = null;
         stateView = modeTv = modeMirror = fitBtn = resBtn = dpiBtn = null;
         focusNow = focusPhone = focusExt = appView = castBtn = extAppView = pullBtn = null;
+        burnStateView = burnShadeBtn = burnPanelBtn = burnAutoBtn = null;
         resDrop = dpiDrop = null;
         resChips.clear();
         resSpecs.clear();
@@ -409,6 +433,36 @@ final class PhoneCastBar {
         fitBtn = chipView(phoneCtx, "关", this::toggleFit);
         fitRow.addView(fitBtn);
         panel.addView(fitRow);
+
+        // Z50U v20.5.4: phone-panel burn-in protection while casting (TV mode).
+        panel.addView(divider());
+        panel.addView(sectionLabel("手机屏幕防烧屏（TV 模式）"));
+        burnStateView = new TextView(phoneCtx);
+        burnStateView.setTextColor(DIM);
+        burnStateView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        burnStateView.setPadding(0, dp(2), 0, dp(5));
+        panel.addView(burnStateView);
+        LinearLayout burnRow = row();
+        burnShadeBtn = chipView(phoneCtx, "黑幕（轻触唤醒）", this::toggleBurnShade);
+        burnPanelBtn = chipView(phoneCtx, "熄灭手机面板", this::togglePanel);
+        burnRow.addView(burnShadeBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        burnRow.addView(spacer(dp(6)));
+        burnRow.addView(burnPanelBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(burnRow);
+        LinearLayout burnAutoRow = row();
+        burnAutoBtn = chipView(phoneCtx, "闲置自动黑幕：关", this::cycleAutoBurn);
+        burnAutoRow.addView(burnAutoBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(burnAutoRow);
+        TextView burnHint = new TextView(phoneCtx);
+        burnHint.setText("黑幕：手机整屏纯黑（OLED 像素熄灭），轻触手机即唤醒。熄灭面板：只关内置屏，外接桌面继续运行，在外接桌面右上角快捷面板点“手机屏幕”或拔掉 HDMI 自动恢复。镜像模式是手机画面镜像，不能用黑幕/熄屏。");
+        burnHint.setTextColor(FAINT);
+        burnHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        burnHint.setLineSpacing(dp(1), 1.05f);
+        burnHint.setPadding(0, dp(4), 0, 0);
+        panel.addView(burnHint);
 
         // keyboard / mouse focus
         panel.addView(divider());
@@ -618,22 +672,205 @@ final class PhoneCastBar {
     private void applyState(CastState s) {
         state = s;
         mirrorActive = "mirror".equals(s.mode);
+        panelOff = s.panel == 0;
         if (s.ext > 0) {
             if (lastExt != s.ext) {
                 lastExt = s.ext;
                 if (!pinnedPhone) focusWanted = -2;
             }
-            ensureHandle(true);
+            if (panelOff || burnShadeOn) {
+                if (panelOff && burnShadeOn) hideBurnShade(false);
+                if (panelOff) hideMenu();
+                removeHandle();
+            } else {
+                ensureHandle(true);
+            }
         } else {
             lastExt = -1;
             pinnedPhone = false;
             focusWanted = -2;
             saveFocusPin();
             hideMenu();
+            hideBurnShade(false);
             removeHandle();
         }
+        if (mirrorActive && burnShadeOn) hideBurnShade(false);
+        if (s.ext <= 0 || mirrorActive || panelOff) idleSince = 0;
         updateMenuState();
         ensureMirrorOverlay(s);
+    }
+
+    // ── Z50U v20.5.4: phone-screen burn-in protection ───────────────────────
+
+    /** Full-screen pure-black overlay on the phone; one tap wakes. */
+    private void toggleBurnShade() {
+        if (burnShadeOn) hideBurnShade(true);
+        else showBurnShade();
+    }
+
+    private void showBurnShade() {
+        if (phoneWm == null || phoneCtx == null || burnShadeOn) return;
+        if (!"tv".equals(state.mode) || state.ext <= 0) {
+            toast("黑幕只在 TV 模式且连接外接显示器时可用；镜像模式是手机画面镜像");
+            return;
+        }
+        if (panelOff || state.panel == 0) {
+            toast("手机面板已熄灭");
+            return;
+        }
+        hideMenu();
+        try {
+            FrameLayout root = new FrameLayout(phoneCtx);
+            root.setBackgroundColor(Color.BLACK);
+            TextView hint = new TextView(phoneCtx);
+            hint.setText("防烧屏黑幕\n轻触唤醒");
+            hint.setTextColor(0x33FFFFFF);
+            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            hint.setGravity(Gravity.CENTER);
+            root.addView(hint, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            root.setOnClickListener(v -> hideBurnShade(true));
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                    PixelFormat.OPAQUE);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = 0;
+            lp.y = 0;
+            lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            lp.setTitle("OAD Burn-in Shade");
+            phoneWm.addView(root, lp);
+            burnShade = root;
+            burnShadeOn = true;
+            idleSince = 0;
+            removeHandle();
+            main.postDelayed(() -> {
+                try {
+                    hint.setVisibility(View.GONE);
+                } catch (Throwable ignored) {
+                }
+            }, 2200);
+            updateMenuState();
+            toast("防烧屏黑幕已开启，轻触手机屏幕唤醒");
+            DexLog.warn("cast", "burn-in shade on");
+        } catch (Throwable t) {
+            burnShade = null;
+            burnShadeOn = false;
+            DexLog.warn("cast", "burn-in shade failed", t);
+            toast("黑幕开启失败");
+        }
+    }
+
+    private void hideBurnShade(boolean tapped) {
+        if (phoneWm != null && burnShade != null) {
+            try {
+                phoneWm.removeView(burnShade);
+            } catch (Throwable ignored) {
+            }
+        }
+        boolean was = burnShadeOn;
+        burnShade = null;
+        burnShadeOn = false;
+        idleSince = 0;
+        if (was && tapped) {
+            toast("已唤醒手机屏幕");
+            DexLog.warn("cast", "burn-in shade off (tap)");
+        }
+        if (attached && state.ext > 0 && state.panel != 0 && !panelOff) ensureHandle(true);
+        updateMenuState();
+    }
+
+    private void autoBurnTick() {
+        if (!attached) return;
+        boolean cond = autoBurnMin > 0 && !burnShadeOn && state.ext > 0
+                && state.panel != 0 && !panelOff && "tv".equals(state.mode)
+                && state.focus == state.ext && menuRoot == null;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (!cond) {
+            idleSince = 0;
+            return;
+        }
+        if (idleSince == 0) {
+            idleSince = now;
+            return;
+        }
+        if (now - idleSince >= autoBurnMin * 60000L) {
+            DexLog.warn("cast", "auto burn-in shade after " + autoBurnMin + " min idle");
+            showBurnShade();
+        }
+    }
+
+    private void cycleAutoBurn() {
+        int next = autoBurnMin == 0 ? 1 : autoBurnMin == 1 ? 3 : autoBurnMin == 3 ? 5 : 0;
+        autoBurnMin = next;
+        if (prefs != null) prefs.edit().putInt("burn_auto_min", next).apply();
+        idleSince = 0;
+        updateMenuState();
+        toast("闲置自动黑幕：" + (next == 0 ? "关" : next + " 分钟（仅 TV 模式、焦点在外接屏且未展开菜单时计时）"));
+    }
+
+    /** Panel power off/on through wmd SCREEN; only the built-in panel is touched. */
+    private void togglePanel() {
+        if (state.ext <= 0) return;
+        if (!"tv".equals(state.mode)) {
+            toast("镜像模式不能用面板熄屏：外接屏镜像的是手机屏幕；请切到 TV 模式");
+            return;
+        }
+        final boolean wasOff = panelOff || state.panel == 0;
+        if (wasOff) {
+            panelOff = false;
+            wm.post(() -> {
+                boolean ok = wm.screen(true);
+                main.post(() -> {
+                    if (!ok) {
+                        panelOff = true;
+                        toast("点亮手机面板失败，请检查 wmd");
+                    } else {
+                        toast("已点亮手机面板");
+                    }
+                    refreshOnce();
+                });
+            });
+            return;
+        }
+        if (burnShadeOn) hideBurnShade(false);
+        hideMenu();
+        panelOff = true;
+        removeHandle();
+        toast("手机面板已熄灭；外接桌面右上角快捷面板点“手机屏幕”可点亮");
+        wm.post(() -> {
+            boolean ok = wm.screen(false);
+            if (!ok) {
+                main.post(() -> {
+                    panelOff = false;
+                    toast("熄灭手机面板失败，请检查 wmd");
+                    refreshOnce();
+                });
+            } else {
+                DexLog.warn("cast", "panel off via SCREEN 0");
+            }
+        });
+    }
+
+    /** Move the edge tab a little every minute so the tab itself never sits on the same pixels. */
+    private void shiftHandleTick() {
+        if (!attached || !handleAdded || handle == null || handleLp == null || phoneWm == null) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - lastHandleShift < 60000L) return;
+        lastHandleShift = now;
+        handleShiftStep = (handleShiftStep + 1) % 3;
+        float frac = handleShiftStep == 1 ? 0.48f : handleShiftStep == 2 ? 0.36f : 0.42f;
+        int y = Math.max(dp(54), Math.min(screenH - dp(120), Math.round(screenH * frac)));
+        handleLp.y = y;
+        try {
+            phoneWm.updateViewLayout(handle, handleLp);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void updateMenuState() {
@@ -681,6 +918,39 @@ final class PhoneCastBar {
         if (fitBtn != null) {
             fitBtn.setText(state.fit ? "开" : "关");
             styleChip(fitBtn, state.fit);
+        }
+
+        boolean tvActive = extOn && "tv".equals(state.mode);
+        boolean pOff = panelOff || state.panel == 0;
+        if (burnStateView != null) {
+            String burn;
+            if (burnShadeOn) {
+                burn = "当前：防烧屏黑幕中（轻触手机屏幕唤醒）";
+            } else if (pOff) {
+                burn = "当前：手机面板已熄灭（外接桌面快捷面板点“手机屏幕”点亮）";
+            } else if (!tvActive) {
+                burn = "当前：手机屏幕开启（镜像模式不遮挡手机画面）";
+            } else if (autoBurnMin > 0) {
+                burn = "当前：手机屏幕开启 · 闲置 " + autoBurnMin + " 分钟自动黑幕";
+            } else {
+                burn = "当前：手机屏幕开启";
+            }
+            burnStateView.setText(burn);
+        }
+        if (burnShadeBtn != null) {
+            burnShadeBtn.setText(burnShadeOn ? "关闭黑幕" : "黑幕（轻触唤醒）");
+            styleChip(burnShadeBtn, burnShadeOn);
+            burnShadeBtn.setAlpha(tvActive && !pOff ? 1f : 0.45f);
+        }
+        if (burnPanelBtn != null) {
+            burnPanelBtn.setText(pOff ? "点亮手机面板" : "熄灭手机面板");
+            styleChip(burnPanelBtn, pOff);
+            burnPanelBtn.setAlpha(tvActive ? 1f : 0.45f);
+        }
+        if (burnAutoBtn != null) {
+            burnAutoBtn.setText("闲置自动黑幕：" + (autoBurnMin == 0 ? "关" : autoBurnMin + " 分钟"));
+            styleChip(burnAutoBtn, autoBurnMin > 0);
+            burnAutoBtn.setAlpha(tvActive ? 1f : 0.45f);
         }
 
         boolean phoneFocus = state.focus == 0;
@@ -1326,6 +1596,7 @@ final class PhoneCastBar {
         int ext = -1, extW, extH, extDpi, physW, physH, stack;
         int destL, destT, destR, destB;
         int focus = -1, extTask = -1;
+        int panel = 1;
         boolean mouse;
         String extPkg = "";
 
@@ -1355,6 +1626,7 @@ final class PhoneCastBar {
                         case "extTask": s.extTask = Integer.parseInt(v); break;
                         case "extPkg": s.extPkg = "-".equals(v) ? "" : v; break;
                         case "mouse": s.mouse = "1".equals(v); break;
+                        case "panel": s.panel = Integer.parseInt(v); break;
                         case "dest": {
                             String[] d = v.split(",");
                             if (d.length == 4) {
