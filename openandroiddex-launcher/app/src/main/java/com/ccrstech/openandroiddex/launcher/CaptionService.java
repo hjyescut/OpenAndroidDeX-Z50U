@@ -18,6 +18,7 @@ import android.util.SparseArray;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.SurfaceControl;
 import android.view.SurfaceControlViewHost;
 import android.view.View;
@@ -411,6 +412,10 @@ public final class CaptionService extends AccessibilityService {
     private volatile int desktopDisplayId = -1;
     /** Display id on which wmd's Android-13 WindowChrome is currently armed, or -1. IO thread only (volatile for the main thread's poll cadence). */
     private volatile int chromeDisplay = -1;
+    /** True while wmd reports an active non-suppressed OAD fullscreen window (FULL 1/FULL 0 events). */
+    private volatile boolean chromeFullscreen;
+    /** True between an ESC DOWN consumed while fullscreen and its matching UP. */
+    private boolean escConsumed;
     private boolean running;
     /**
      * Below API 34: no bars, strips, curtains or edges — only the windows as the daemon
@@ -588,7 +593,10 @@ public final class CaptionService extends AccessibilityService {
         }
         AccessibilityServiceInfo info = getServiceInfo();
         if (info != null) {
-            info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+            // v20.5.5: filter key events so ESC can leave an OAD fullscreen window when a
+            // physical keyboard is connected (canRequestFilterKeyEvents in caption_service.xml).
+            info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                    | AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
             info.eventTypes = AccessibilityEvent.TYPE_WINDOWS_CHANGED;
             setServiceInfo(info);
         }
@@ -707,6 +715,31 @@ public final class CaptionService extends AccessibilityService {
     public void onInterrupt() {
     }
 
+    /**
+     * v20.5.5: ESC on the external keyboard exits an OAD fullscreen window. Only consumed when
+     * wmd's chrome is armed on the event's display and an OAD fullscreen entry is active;
+     * otherwise ESC passes through to the app (e.g. HTML5 video's own fullscreen).
+     */
+    @Override
+    protected boolean onKeyEvent(KeyEvent event) {
+        if (event == null || event.getKeyCode() != KeyEvent.KEYCODE_ESCAPE) return false;
+        final int action = event.getAction();
+        if (action == KeyEvent.ACTION_DOWN) {
+            if (escConsumed) return true;
+            if (!chromeFullscreen || chromeDisplay <= 0 || wm == null) return false;
+            escConsumed = true;
+            trace("ESC exits fullscreen (chrome display=" + chromeDisplay + ")");
+            final WmClient client = wm;
+            client.post(() -> client.exitFull());
+            return true;
+        }
+        if (action == KeyEvent.ACTION_UP && escConsumed) {
+            escConsumed = false;
+            return true;
+        }
+        return false;
+    }
+
     // ── reconcile ──────────────────────────────────────────────────────────
 
     private final Runnable reconcile = new Runnable() {
@@ -748,6 +781,10 @@ public final class CaptionService extends AccessibilityService {
                 final boolean chromeArmed = wantChrome && chromeDisplay == display;
                 main.post(() -> {
                     if (!running) return;
+                    if (!chromeArmed) {
+                        chromeFullscreen = false;
+                        escConsumed = false;
+                    }
                     if (display != desktopDisplayId) {
                         trace("desktop display = " + display);
                         closeMenu();                // it is on the old display
@@ -852,6 +889,14 @@ public final class CaptionService extends AccessibilityService {
      */
     private void handleChromeEvent(String ev) {
         String[] p = ev.trim().split("\\s+");
+        if (p.length >= 2 && "FULL".equalsIgnoreCase(p[0])) {
+            boolean full = "1".equals(p[1]);
+            if (full != chromeFullscreen) {
+                chromeFullscreen = full;
+                trace("chrome FULL=" + full);
+            }
+            return;
+        }
         if (p.length >= 2 && "MIN".equalsIgnoreCase(p[0])) {
             try {
                 int id = Integer.parseInt(p[1]);

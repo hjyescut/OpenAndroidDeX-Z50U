@@ -162,6 +162,7 @@ public final class WmDaemon {
             }, "wmd-accept");
             accept.setDaemon(true);
             accept.start();
+            KeyRouter.start();
             Looper.loop();
         } catch (Throwable t) {
             System.out.println("FATAL " + t);
@@ -877,6 +878,24 @@ public final class WmDaemon {
 
             case "TOGGLEMAX": {
                 WindowChrome.toggleMaximizeTask(i(a, 1));
+                out.println("OK");
+                return;
+            }
+
+            case "EXITFULL": {
+                // v20.5.5: external keyboard ESC routed here by CaptionService's key filter.
+                WindowChrome.exitFullscreenActive();
+                out.println("OK");
+                return;
+            }
+
+            case "ESCKEY": {
+                // v20.5.5: "ESCKEY 1" from the root oad-kbd helper (ESC down). The ROM's
+                // multi-display InputDispatcher skips the default-display key filter
+                // chain, so the helper is the reliable path for a physical keyboard.
+                if (a.length > 1 && "1".equals(a[1])) {
+                    WindowChrome.exitFullscreenActive();
+                }
                 out.println("OK");
                 return;
             }

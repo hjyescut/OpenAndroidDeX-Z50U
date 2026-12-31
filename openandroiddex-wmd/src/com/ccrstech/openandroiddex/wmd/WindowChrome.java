@@ -92,7 +92,7 @@ final class WindowChrome {
     private static final int EDGE_INNER_DP = 10;   // v18: part of the grip inside the window
     private static final int TOP_EDGE_DP = 12;     // top-edge resize zone inside the title bar
     private static final int CORNER_DP = 30;
-    private static final int FULL_EXIT_W_DP = 68;  // floating exit-fullscreen pill
+    private static final int FULL_EXIT_W_DP = 48;  // transparent fullscreen toggle icon (no plate)
     private static final int FULL_EXIT_H_DP = 32;
     private static final int FULL_EXIT_TOP_DP = 8;
     private static final long POLL_MS = 150L;
@@ -156,6 +156,8 @@ final class WindowChrome {
     /** v16: entries whose removal failed during pause/stop; retried until all handles are gone. */
     private static final ArrayList<Entry> orphanEntries = new ArrayList<>();
     private static final ArrayDeque<String> pendingEvents = new ArrayDeque<>();
+    /** Last fullscreen state sent to launcher ("FULL 1"/"FULL 0") so ESC can be consumed only when needed. */
+    private static boolean fullscreenPublished;
     private static Interaction interaction;
     private static long lastOverlayErrorLog;
     // v16: immediate reconcile on task-stack changes (fallback is still the 150 ms POLL).
@@ -506,6 +508,19 @@ final class WindowChrome {
         }
     }
 
+    /** Keep CaptionService's ESC filter armed exactly while an OAD fullscreen window is active. */
+    private static void publishFullscreenState() {
+        boolean any = false;
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (!e.suppressed && e.fullscreen) { any = true; break; }
+        }
+        if (any == fullscreenPublished) return;
+        fullscreenPublished = any;
+        enqueueEvent("FULL " + (any ? "1" : "0"));
+        log("fullscreen state -> " + any);
+    }
+
     // ── lifecycle (main thread) ──────────────────────────────────────────────
 
     private static boolean enableLocked(int wanted) {
@@ -573,6 +588,7 @@ final class WindowChrome {
         interaction = null;
         desktopWasOnTop = false;
         chromeOwnerTask = -1;
+        fullscreenPublished = false;
         entries.clear();
         strippedIds.clear();
         closingUntil.clear();
@@ -609,6 +625,10 @@ final class WindowChrome {
         paused = false;
         desktopWasOnTop = false;
         chromeOwnerTask = -1;
+        if (fullscreenPublished) {
+            fullscreenPublished = false;
+            enqueueEvent("FULL 0");
+        }
     }
 
     /** Remove all chrome while the display is off or the phone is on its keyguard. */
@@ -627,6 +647,10 @@ final class WindowChrome {
         closingUntil.clear();
         desktopWasOnTop = false;
         chromeOwnerTask = -1;
+        if (fullscreenPublished) {
+            fullscreenPublished = false;
+            enqueueEvent("FULL 0");
+        }
     }
 
     /** v16: retry overlays that WindowManager refused to detach earlier (never leak handles). */
@@ -1064,6 +1088,7 @@ final class WindowChrome {
         }
         applyReflowLocked(now);
         updateTaskbarShieldLocked(tasks, frontTask, desktopOnTop);
+        publishFullscreenState();
     }
 
     /** v20: shell-uid touch catcher over the taskbar strip while a freeform app is in front. */
@@ -1413,6 +1438,25 @@ final class WindowChrome {
         });
     }
 
+    /** v20.5.5: external keyboard ESC leaves an active OAD fullscreen window. */
+    static void exitFullscreenActive() {
+        if (main == null) return;
+        main.post(() -> {
+            if (!enabled || paused || display == null) return;
+            int exited = 0;
+            for (int i = entries.size() - 1; i >= 0; i--) {
+                Entry e = entries.valueAt(i);
+                if (!e.suppressed && e.fullscreen) {
+                    log("ESC exit fullscreen task=" + e.taskId);
+                    exitFullscreen(e);
+                    exited++;
+                }
+            }
+            if (exited == 0) log("ESC ignored: no active fullscreen");
+            publishFullscreenState();
+        });
+    }
+
     /**
      * True full screen: window bounds AND app bounds cover the entire physical display
      * (including OAD's taskbar strip), and the normal title bar / resize strips are taken
@@ -1454,6 +1498,7 @@ final class WindowChrome {
         }
         e.ignorePollUntil = SystemClock.uptimeMillis() + IGNORE_MS;
         layoutOverlays(e);
+        publishFullscreenState();
     }
 
     private static void exitFullscreen(Entry e) {
@@ -1469,6 +1514,7 @@ final class WindowChrome {
         applyAnimated(e, target);
         e.ignorePollUntil = SystemClock.uptimeMillis() + IGNORE_MS;
         if (e.bar != null) e.bar.invalidate();
+        publishFullscreenState();
     }
 
     private static Rect defaultRestore(Entry e) {
@@ -1777,7 +1823,7 @@ final class WindowChrome {
         }
     }
 
-    /** Floating pill shown only in full screen: one tap restores the previous window. */
+    /** v20.5.5: transparent fullscreen toggle icon shown only in full screen; one tap restores the window. */
     private static final class FullscreenExitView extends View {
         final Entry entry;
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1791,39 +1837,37 @@ final class WindowChrome {
             setWillNotDraw(false);
         }
 
+        private void drawBrackets(Canvas canvas, float left, float top, float right, float bottom,
+                                  float arm, float stroke, int color) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke);
+            paint.setStrokeCap(Paint.Cap.SQUARE);
+            paint.setColor(color);
+            // Four inward-facing corner brackets: the familiar exit-fullscreen glyph.
+            canvas.drawLine(left, top, left + arm, top, paint);
+            canvas.drawLine(left, top, left, top + arm, paint);
+            canvas.drawLine(right, top, right - arm, top, paint);
+            canvas.drawLine(right, top, right, top + arm, paint);
+            canvas.drawLine(left, bottom, left + arm, bottom, paint);
+            canvas.drawLine(left, bottom, left, bottom - arm, paint);
+            canvas.drawLine(right, bottom, right - arm, bottom, paint);
+            canvas.drawLine(right, bottom, right, bottom - arm, paint);
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
-            float r = h / 2f;
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(pressed ? 0xF2343B4A : 0xD91A1F29);
-            canvas.drawRoundRect(1, 1, w - 1, h - 1, r, r, paint);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(Math.max(1f, density * 1.1f));
-            paint.setColor(0x55FFFFFF);
-            canvas.drawRoundRect(1, 1, w - 1, h - 1, r, r, paint);
-
-            // Four inward-facing corner brackets: the familiar exit-fullscreen glyph.
+            // v20.5.5: no plate/border at all — just a small glyph with a dark halo so it
+            // stays legible on bright video without painting a pill over the picture.
             float cx = w / 2f, cy = h / 2f;
-            float s = Math.max(5f, density * 5.2f);
-            float arm = Math.max(4f, density * 3.6f);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(Math.max(2f, density * 1.7f));
-            paint.setStrokeCap(Paint.Cap.SQUARE);
-            paint.setColor(0xF2FFFFFF);
-            // top-left
-            canvas.drawLine(cx - s, cy - s, cx - s + arm, cy - s, paint);
-            canvas.drawLine(cx - s, cy - s, cx - s, cy - s + arm, paint);
-            // top-right
-            canvas.drawLine(cx + s, cy - s, cx + s - arm, cy - s, paint);
-            canvas.drawLine(cx + s, cy - s, cx + s, cy - s + arm, paint);
-            // bottom-left
-            canvas.drawLine(cx - s, cy + s, cx - s + arm, cy + s, paint);
-            canvas.drawLine(cx - s, cy + s, cx - s, cy + s - arm, paint);
-            // bottom-right
-            canvas.drawLine(cx + s, cy + s, cx + s - arm, cy + s, paint);
-            canvas.drawLine(cx + s, cy + s, cx + s, cy + s - arm, paint);
+            float s = Math.max(6f, density * 6.6f);
+            float arm = Math.max(4f, density * 4.4f);
+            float stroke = Math.max(2f, density * 1.9f);
+            float halo = stroke + Math.max(2.2f, density * 1.8f);
+            int glyph = pressed ? 0xFFFFFFFF : 0xCCFFFFFF;
+            drawBrackets(canvas, cx - s, cy - s, cx + s, cy + s, arm, halo, 0x99000000);
+            drawBrackets(canvas, cx - s, cy - s, cx + s, cy + s, arm, stroke, glyph);
         }
 
         @Override

@@ -344,6 +344,11 @@ final class WmClient {
         return ok(request("TOGGLEMAX " + taskId));
     }
 
+    /** v20.5.5: external keyboard ESC leaves an active OAD fullscreen window. */
+    boolean exitFull() {
+        return ok(request("EXITFULL"));
+    }
+
     /**
      * Hand a launcher -> PC request to the daemon, under the id RequestProvider already
      * gave it.

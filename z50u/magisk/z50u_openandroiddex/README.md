@@ -379,3 +379,30 @@ unprivileged `shell` uid 2000; it could not read the dex or write its log from
   apps may need their own scope entry if they also create Presentation overlays);
   physical USB mouse hover cursor not confirmed via synthetic input; HDMI
   unplug/replug and full reboot not repeated remotely.
+
+## v20.5.5 fullscreen interaction (2026-12-31, module v2.8 / versionCode 19)
+
+- **Transparent fullscreen exit icon:** WindowChrome.FullscreenExitView no longer
+  draws a dark rounded pill or border. It draws four inward corner brackets with a
+  subtle dark halo for contrast and a 48x32 dp touch target at top centre; it follows
+  the smart-crop video centre when active. Verified on device: a tap at (1120, 30)
+  on the 2240x1260 logical display exits fullscreen and restores the previous bounds.
+- **Physical keyboard ESC exits OAD fullscreen:** MyOS 13's multi-display
+  InputDispatcher routes hardware key events only through the external display's
+  input chain, where the default-display accessibility KeyboardInterceptor is not
+  installed, so CaptionService.onKeyEvent() never fires. A new root helper
+  in/oad-kbd (built from z50u/keyboard/oad-kbd.c) is launched by wmd through
+  KeyRouter. It scans /dev/input/event* for keyboards exposing KEY_ESC, reads
+  them without EVIOCGRAB (normal typing is untouched), and sends ESCKEY 1 to wmd
+  on each ESC press. wmd calls WindowChrome.exitFullscreenActive(), which restores
+  every active fullscreen window and logs ESC exit fullscreen task=<id>; when no
+  window is fullscreen the message is ignored. oadctl.sh start-wmd copies the
+  helper from in/ to /data/local/tmp/z50u_openandroiddex/oad-kbd.
+  CaptionService keeps its accessibility key-filter fallback (ESC consumed only
+  while FULL 1 is active) for ROMs that do deliver filtered keys.
+- **Verified on Z50U / MyOS 13:** injecting a real evdev ESC stream into the
+  Logitech keyboard node (vent9) exited fullscreen task 692: bounds returned from
+  [0,0][2240,1260] to [85,59][1317,966], oad-kbd.log showed sc, wmd log
+  showed ESC exit fullscreen task=692 / ullscreen state -> false. The
+  launcher (ersionCode 360 / 0.3.41-z50u.24) was silently reinstalled and the
+  socket, accessibility service and helper restarted cleanly.
