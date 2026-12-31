@@ -339,6 +339,11 @@ final class WmClient {
         return ok(request("CLOSE " + taskId));
     }
 
+    /** v20.5.3: toggle maximize / restore (standalone wmd chrome, no PC needed). */
+    boolean toggleMax(int taskId) {
+        return ok(request("TOGGLEMAX " + taskId));
+    }
+
     /**
      * Hand a launcher -> PC request to the daemon, under the id RequestProvider already
      * gave it.

@@ -70,6 +70,10 @@ final class WindowChrome {
     private static final String LAUNCHER_PKG = "com.ccrstech.openandroiddex.launcher";
     private static final String LAUNCHER_ACTIVITY =
             "com.ccrstech.openandroiddex.launcher.LauncherActivity";
+    /** v20.5.2: launcher's own transparent popup task (taskbar right-click menu above
+     *  app windows on Z50U). Never gets window chrome, never counts as an app window. */
+    private static final String TASKBAR_MENU_ACTIVITY =
+            "com.ccrstech.openandroiddex.launcher.TaskbarMenuActivity";
 
     /** Must be one of the public/final system bar window types accessible to shell. */
     static final int TYPE_STATUS_BAR_PANEL = 2024;
@@ -864,6 +868,7 @@ final class WindowChrome {
             for (Wm.TaskRec t : tasks) {
                 if (!t.visible) continue;
                 if (isMirrorInputTask(t)) continue;
+                if (isTaskbarMenuTask(t)) continue;
                 boolean launcher = isDesktopTask(t) || "com.zte.mifavor.launcher".equals(t.pkg);
                 if (launcher) {
                     Rect hr = new Rect(t.bounds);
@@ -969,6 +974,11 @@ final class WindowChrome {
                     if (removeViews(oldMirror)) entries.remove(t.taskId);
                 }
                 enforceMirrorInputFull(t);
+                continue;
+            }
+            if (isTaskbarMenuTask(t)) {
+                Entry oldMenu = entries.get(t.taskId);
+                if (oldMenu != null && removeViews(oldMenu)) entries.remove(t.taskId);
                 continue;
             }
             if (isDesktopTask(t)) {
@@ -1157,6 +1167,10 @@ final class WindowChrome {
         } catch (Throwable e) {
             log("mirror input full failed: " + e);
         }
+    }
+
+    private static boolean isTaskbarMenuTask(Wm.TaskRec t) {
+        return LAUNCHER_PKG.equals(t.pkg) && TASKBAR_MENU_ACTIVITY.equals(t.activity);
     }
 
     private static boolean isDesktopTask(Wm.TaskRec t) {
@@ -1387,6 +1401,16 @@ final class WindowChrome {
         }
         e.ignorePollUntil = SystemClock.uptimeMillis() + IGNORE_MS;
         if (e.bar != null) e.bar.invalidate();
+    }
+
+    /** v20.5.3: toggle maximize/restore from the taskbar right-click menu (standalone Z50U). */
+    static void toggleMaximizeTask(int taskId) {
+        if (main == null) return;
+        main.post(() -> {
+            Entry e = entries.get(taskId);
+            if (e != null) toggleMaximize(e);
+            else log("togglemax: no entry task=" + taskId);
+        });
     }
 
     /**
@@ -1758,6 +1782,7 @@ final class WindowChrome {
         final Entry entry;
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         boolean pressed;
+        boolean ignored;
 
         FullscreenExitView(Context c, Entry e) {
             super(c);
@@ -1805,11 +1830,22 @@ final class WindowChrome {
         public boolean onTouchEvent(MotionEvent ev) {
             int action = ev.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
+                if (!primaryPointer(ev)) {
+                    pressed = false;
+                    ignored = true;
+                    invalidate();
+                    return true;
+                }
+                ignored = false;
                 pressed = true;
                 invalidate();
                 return true;
             }
             if (action == MotionEvent.ACTION_UP) {
+                if (ignored) {
+                    ignored = false;
+                    return true;
+                }
                 pressed = false;
                 invalidate();
                 toggleFullscreen(entry);
@@ -1817,6 +1853,7 @@ final class WindowChrome {
             }
             if (action == MotionEvent.ACTION_CANCEL) {
                 pressed = false;
+                ignored = false;
                 invalidate();
                 return true;
             }
@@ -1970,11 +2007,24 @@ final class WindowChrome {
         long lastTouchAt;
     }
 
+    /**
+     * A finger/pen reports no mouse button (0) and the left button reports PRIMARY.
+     * Secondary (right), tertiary (middle) and side buttons must never be mistaken for
+     * the primary press by the window chrome: before v20.5.2 a right-click on a title
+     * bar button closed/minimised the window, a right-click on the bar could drag it,
+     * and a right-click on the fullscreen exit pill restored the window.
+     */
+    private static boolean primaryPointer(MotionEvent ev) {
+        int buttons = ev.getButtonState();
+        return buttons == 0 || (buttons & MotionEvent.BUTTON_PRIMARY) != 0;
+    }
+
     private static boolean barTouch(Entry e, TitleBarView bar, MotionEvent ev) {
         int action = ev.getActionMasked();
         float rawX = ev.getRawX(), rawY = ev.getRawY();
         if (interaction != null) interaction.lastTouchAt = SystemClock.uptimeMillis();
         if (action == MotionEvent.ACTION_DOWN) {
+            if (!primaryPointer(ev)) return true;
             if (interaction != null) return false;
             Interaction d = new Interaction();
             d.e = e;
@@ -2086,6 +2136,7 @@ final class WindowChrome {
         // and every remaining MOVE was ignored — the edge grip "never caught".
         if (interaction != null) interaction.lastTouchAt = SystemClock.uptimeMillis();
         if (action == MotionEvent.ACTION_DOWN) {
+            if (!primaryPointer(ev)) return true;
             if (interaction != null) return false;
             // Bottom strip doubles as bottom-left / bottom-right corner when near the ends.
             int actualMode = mode;
@@ -2164,7 +2215,7 @@ final class WindowChrome {
             if (ts != null) {
                 for (Wm.TaskRec t : ts) {
                     if (!t.visible || t.windowingMode != 5) continue;
-                    if (isDesktopTask(t) || isMirrorInputTask(t)) continue;
+                    if (isDesktopTask(t) || isMirrorInputTask(t) || isTaskbarMenuTask(t)) continue;
                     if ("com.zte.mifavor.launcher".equals(t.pkg)) continue;
                     savedAppStack.add(t.taskId);
                 }
@@ -2189,7 +2240,7 @@ final class WindowChrome {
             if (keepNew && cur != null) {
                 for (Wm.TaskRec t : cur) {
                     if (!t.visible || t.windowingMode != 5) continue;
-                    if (isDesktopTask(t) || isMirrorInputTask(t)) continue;
+                    if (isDesktopTask(t) || isMirrorInputTask(t) || isTaskbarMenuTask(t)) continue;
                     if ("com.zte.mifavor.launcher".equals(t.pkg)) continue;
                     if (savedAppStack.contains(t.taskId)) continue;
                     newTop = t.taskId;

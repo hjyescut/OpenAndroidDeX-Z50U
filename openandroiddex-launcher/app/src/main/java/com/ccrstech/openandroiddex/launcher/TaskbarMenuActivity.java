@@ -174,6 +174,26 @@ public class TaskbarMenuActivity extends Activity {
         card.setClickable(true);
         root.addView(card, at);
         setContentView(root);
+        hideSystemCaption();
+    }
+
+    /** Z50U: MyOS adds its own maximize/close caption to every freeform activity;
+     *  wmd's chrome is suppressed for this menu, so hide that system caption here. */
+    private void hideSystemCaption() {
+        final View decor = getWindow().getDecorView();
+        final Runnable hide = () -> {
+            View cap = decor.findViewById(0x0102023d); // android:id/caption
+            if (cap != null) {
+                cap.setVisibility(View.GONE);
+                ViewGroup.LayoutParams lp = cap.getLayoutParams();
+                if (lp != null && lp.height != 0) {
+                    lp.height = 0;
+                    cap.setLayoutParams(lp);
+                }
+            }
+        };
+        hide.run();
+        decor.post(hide);
     }
 
     /** A row lit while the pointer is over it or it is pressed, as the popup's are. */

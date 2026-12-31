@@ -426,6 +426,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private boolean overlayLaunchPending;
     private Runnable overlayExitRunnable;
     private long shieldDownTime;
+    private int shieldButtons;
+    private boolean shieldTouchActive;
+    private boolean shieldContextClick;
+    /** Z50U: taskbar right-click menu opened over an app window (shield path):
+     *  show it as TaskbarMenuActivity above the app instead of a PopupMenu that
+     *  would be clipped by the freeform window covering the desktop. */
+    private boolean taskbarMenuAsWindow;
     /** Z50U: package that the phone asked to cast to the TV desktop. */
     private String pendingCastPkg;
 
@@ -4364,17 +4371,67 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     }
 
     /** v20: motion event from wmd's taskbar touch shield (already in taskbar-view coordinates). */
-    private void onShieldEvent(char kind, float x, float y) {
+    private void onShieldEvent(char kind, float x, float y, int buttons) {
         View bar = taskbarView;
         if (bar == null || bar.getWindowToken() == null) return;
         int[] sloc = new int[2];
         bar.getLocationOnScreen(sloc);
-        DexLog.step("shield", "ev " + kind + " " + x + "," + y + " bar=" + bar.getWidth()
+        DexLog.step("shield", "ev " + kind + " " + x + "," + y + " buttons="
+                + Integer.toHexString(buttons) + " bar=" + bar.getWidth()
                 + "x" + bar.getHeight() + " at " + sloc[0] + "," + sloc[1]);
         long now = SystemClock.uptimeMillis();
+        if (kind == 'D') {
+            shieldDownTime = now;
+            shieldButtons = buttons;
+            boolean primary = (buttons & MotionEvent.BUTTON_PRIMARY) != 0;
+            boolean nonPrimary = buttons != 0 && !primary;
+            shieldTouchActive = !nonPrimary;
+            shieldContextClick = nonPrimary
+                    && (buttons & MotionEvent.BUTTON_SECONDARY) != 0;
+            if (!shieldTouchActive) {
+                // Right/middle/side button: never let it fall through as a finger
+                // tap (which used to activate a taskbar button or launch a tile).
+                if (shieldContextClick) {
+                    DexLog.step("shield", "secondary click deferred to UP");
+                }
+                return;
+            }
+        } else if (kind == 'M') {
+            if (!shieldTouchActive) return;
+        } else if (kind == 'U') {
+            if (shieldContextClick) {
+                shieldContextClick = false;
+                shieldTouchActive = false;
+                shieldButtons = 0;
+                shieldDownTime = 0;
+                boolean shown;
+                taskbarMenuAsWindow = true;
+                try {
+                    shown = performTaskbarContextClick(bar, x, y);
+                } finally {
+                    taskbarMenuAsWindow = false;
+                }
+                DexLog.step("shield", "context click at " + x + "," + y + " -> " + shown);
+                return;
+            }
+            if (!shieldTouchActive) {
+                shieldButtons = 0;
+                shieldDownTime = 0;
+                return;
+            }
+            shieldTouchActive = false;
+            shieldButtons = 0;
+        } else { // C
+            boolean wasTouch = shieldTouchActive;
+            shieldTouchActive = false;
+            shieldContextClick = false;
+            shieldButtons = 0;
+            shieldDownTime = 0;
+            if (!wasTouch) return;
+        }
         int action;
         switch (kind) {
-            case 'D': action = MotionEvent.ACTION_DOWN; shieldDownTime = now; break;
+            case 'D': action = MotionEvent.ACTION_DOWN; break;
             case 'M': action = MotionEvent.ACTION_MOVE; break;
             case 'U': action = MotionEvent.ACTION_UP; break;
             default: action = MotionEvent.ACTION_CANCEL; break;
@@ -4388,6 +4445,33 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             ev.recycle();
             if (kind == 'U' || kind == 'C') shieldDownTime = 0;
         }
+    }
+
+    /**
+     * Deliver a right-click on the taskbar to the tile/view under (x, y). The
+     * taskbar tiles open their app menu through setOnContextClickListener; some
+     * of our own windows only register the same menu on long-click. The deepest
+     * matching child wins, exactly as a normal touch would hit it.
+     */
+    private boolean performTaskbarContextClick(View root, float x, float y) {
+        if (root == null || root.getVisibility() != View.VISIBLE) return false;
+        if (root instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) root;
+            float px = x + g.getScrollX();
+            float py = y + g.getScrollY();
+            for (int i = g.getChildCount() - 1; i >= 0; i--) {
+                View c = g.getChildAt(i);
+                if (c.getVisibility() != View.VISIBLE) continue;
+                float lx = px - c.getX();
+                float ly = py - c.getY();
+                if (lx >= 0 && ly >= 0 && lx < c.getWidth() && ly < c.getHeight()) {
+                    if (performTaskbarContextClick(c, lx, ly)) return true;
+                }
+            }
+        }
+        if (root.performContextClick()) return true;
+        if (root.isLongClickable() && root.performLongClick(x, y)) return true;
+        return false;
     }
 
     private static float touchScreenX(View v, MotionEvent ev) {
@@ -7789,7 +7873,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      * menu is a window of its own, which comes above them ({@link TaskbarMenuActivity}).
      */
     private void showTileMenu(View anchor, String[] items, java.util.function.IntConsumer pick) {
-        if (!onPhone() && overlaysBuried()) {
+        if (!onPhone() && (overlaysBuried() || taskbarMenuAsWindow)) {
             TaskbarMenuActivity.show(this, anchor, items, pick);
             return;
         }
@@ -7928,17 +8012,17 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         }, pick -> {
             String pkg = app.component.getPackageName();
             if (pick == 0) {
-                // The window caption's ⤢ button only ever maximizes — One UI
-                // never turns it into a restore button on this display — so
-                // this is the way back to a windowed size. The PC side knows
-                // which state the window is in, flips it, and brings the
-                // window in front.
-                RequestProvider.enqueue("window", pkg);
+                // Z50U standalone: the PC request queue has no pump here, so toggle
+                // maximize/restore directly through wmd's WindowChrome. Fall back
+                // to the upstream PC request channel only when no live task is known.
+                if (!CaptionService.toggleMaximisePkg(pkg)) {
+                    RequestProvider.enqueue("window", pkg);
+                }
             } else if (pick == 1) {
-                // executed by the PC side (adb force-stop) via the queue;
-                // drop the icon immediately — the running broadcast would
-                // only remove it a poll later
-                RequestProvider.enqueue("close", pkg);
+                // Same for Close: end the app task through wmd on-device; drop the
+                // icon immediately so the menu feels instant.
+                boolean closed = CaptionService.closePkg(pkg);
+                if (!closed) RequestProvider.enqueue("close", pkg);
                 appClosedLocally(pkg);
                 Toast.makeText(this, getString(R.string.lx_closing, app.label),
                         Toast.LENGTH_SHORT).show();

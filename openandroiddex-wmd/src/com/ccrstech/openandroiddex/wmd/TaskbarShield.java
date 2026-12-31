@@ -129,8 +129,12 @@ final class TaskbarShield {
                 case MotionEvent.ACTION_CANCEL: kind = "C"; break;
                 default: return true;
             }
-            emit(String.format(Locale.US, "%s %.2f %.2f %d", kind, ev.getX(), ev.getY(),
-                    SystemClock.uptimeMillis()));
+            // v20.5.2: carry the mouse button state (MotionEvent.BUTTON_*). The old
+            // D/M/U/C-only stream made the launcher rebuild every shield event as a
+            // plain finger touch, so a right-click on a taskbar tile arrived as a
+            // left-click and could never open the tile's context menu.
+            emit(String.format(Locale.US, "%s %.2f %.2f %d %d", kind, ev.getX(), ev.getY(),
+                    SystemClock.uptimeMillis(), ev.getButtonState()));
             return true;
         }
     }

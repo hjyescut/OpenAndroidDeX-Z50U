@@ -874,6 +874,12 @@ public final class WmDaemon {
                 return;
             }
 
+            case "TOGGLEMAX": {
+                WindowChrome.toggleMaximizeTask(i(a, 1));
+                out.println("OK");
+                return;
+            }
+
             case "CLOSE":
                 Wm.removeTask(i(a, 1));
                 out.println("OK");

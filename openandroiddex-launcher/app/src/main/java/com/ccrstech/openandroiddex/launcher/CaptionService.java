@@ -138,6 +138,39 @@ public final class CaptionService extends AccessibilityService {
         return false;
     }
 
+    /** Z50U v20.5.3: task running for {@code pkg} on the desktop, or -1. */
+    static int taskIdOfPkg(String pkg) {
+        CaptionService s = live;
+        if (s == null || pkg == null) return -1;
+        for (WmClient.Task t : s.lastShown) {
+            if (pkg.equals(t.pkg) && !s.isDesktopTask(t)) return t.taskId;
+        }
+        for (WmClient.Task t : s.tasks.values()) {
+            if (pkg.equals(t.pkg) && !s.isDesktopTask(t)) return t.taskId;
+        }
+        return -1;
+    }
+
+    /** Z50U v20.5.3: taskbar menu maximize/restore through wmd (no PC pump). */
+    static boolean toggleMaximisePkg(String pkg) {
+        CaptionService s = live;
+        if (s == null || s.wm == null) return false;
+        int id = taskIdOfPkg(pkg);
+        if (id < 0) return false;
+        s.wm.post(() -> s.wm.toggleMax(id));
+        return true;
+    }
+
+    /** Z50U v20.5.3: taskbar menu Close through wmd (no PC pump). */
+    static boolean closePkg(String pkg) {
+        CaptionService s = live;
+        if (s == null || s.wm == null) return false;
+        int id = taskIdOfPkg(pkg);
+        if (id < 0) return false;
+        s.wm.post(() -> s.wm.close(id));
+        return true;
+    }
+
     // ── what a Linux app asks of its window (LinuxWindows), main thread ──
 
     /** Minimise one task, as its caption's minimise does. */

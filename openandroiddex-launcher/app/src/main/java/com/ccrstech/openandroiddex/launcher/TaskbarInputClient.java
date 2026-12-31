@@ -18,7 +18,7 @@ import java.net.Socket;
  */
 final class TaskbarInputClient {
     interface Listener {
-        void onShieldEvent(char kind, float x, float y);
+        void onShieldEvent(char kind, float x, float y, int buttons);
     }
 
     private static final String HOST = "127.0.0.1";
@@ -75,8 +75,16 @@ final class TaskbarInputClient {
                     try {
                         float x = Float.parseFloat(p[1]);
                         float y = Float.parseFloat(p[2]);
+                        int buttons = 0;
+                        if (p.length > 4) {
+                            try {
+                                buttons = Integer.parseInt(p[4]);
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                        final int b = buttons;
                         main.post(() -> {
-                            if (running) listener.onShieldEvent(kind, x, y);
+                            if (running) listener.onShieldEvent(kind, x, y, b);
                         });
                     } catch (NumberFormatException ignored) {
                     }
