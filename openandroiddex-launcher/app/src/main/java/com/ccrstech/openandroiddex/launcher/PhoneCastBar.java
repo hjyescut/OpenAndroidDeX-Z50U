@@ -126,6 +126,18 @@ final class PhoneCastBar {
     private WindowManager.LayoutParams handleLp;
     private int handleShiftStep;
     private long lastHandleShift;
+    // v20.8: user-movable edge tab (left/right edge, up/down) + 3s auto-collapsing menu.
+    private static final long MENU_AUTO_HIDE_MS = 3000L;
+    private int handleEdge = 1;              // 0 = left edge, 1 = right edge
+    private float handleYFrac = 0.42f;
+    private boolean tabUserPlaced;
+    private boolean handleDragging;
+    private float dragDownX, dragDownY;
+    private int dragStartX, dragStartY;
+    private final Runnable menuAutoHide = () -> {
+        hideQuickMenu();
+        hideMenu();
+    };
     private LinearLayout resDrop;
     private LinearLayout dpiDrop;
     private final List<TextView> resChips = new ArrayList<>();
@@ -165,6 +177,9 @@ final class PhoneCastBar {
             focusWanted = pinnedPhone ? 0 : -2;
             autoBurnMin = prefs.getInt("burn_auto_min", 0);
             if (autoBurnMin != 1 && autoBurnMin != 3 && autoBurnMin != 5) autoBurnMin = 0;
+            handleEdge = "left".equals(prefs.getString("tab_edge", "right")) ? 0 : 1;
+            handleYFrac = Math.max(0.02f, Math.min(0.92f, prefs.getFloat("tab_y_frac", 0.42f)));
+            tabUserPlaced = prefs.contains("tab_edge") || prefs.contains("tab_y_frac");
             phoneCtx = CaptionService.overlayContext(0);
             if (phoneCtx == null) phoneCtx = service;
             phoneWm = (WindowManager) phoneCtx.getSystemService(Context.WINDOW_SERVICE);
@@ -201,26 +216,14 @@ final class PhoneCastBar {
         if (handleAdded && handle != null) return;
         try {
             handle = new TextView(phoneCtx);
-            handle.setText("◀\n投\n屏");
             handle.setTextColor(TEXT);
             handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
             handle.setGravity(Gravity.CENTER);
             handle.setLineSpacing(dp(1), 1f);
             handle.setPadding(0, dp(4), 0, dp(4));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setShape(GradientDrawable.RECTANGLE);
-            bg.setColor(0xFF1B2230);
-            bg.setStroke(dp(1), ACCENT);
-            float r = dp(12);
-            bg.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
-            handle.setBackground(bg);
             handle.setElevation(dp(6));
-            handle.setOnClickListener(v -> {
-                // v20.7: edge tab -> compact quick menu -> "更多设置" -> full details.
-                if (quickRoot != null) hideQuickMenu();
-                else if (menuRoot != null) hideMenu();
-                else showQuickMenu();
-            });
+            styleHandleForEdge();
+            handle.setOnTouchListener((v, ev) -> onHandleTouch(ev));
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                     dp(26), dp(92),
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -228,9 +231,9 @@ final class PhoneCastBar {
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT);
-            lp.gravity = Gravity.TOP | Gravity.END;
-            lp.x = 0;
-            lp.y = Math.round(screenH * 0.42f);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = handleEdgeX(dp(26));
+            lp.y = Math.max(dp(12), Math.min(screenH - dp(92) - dp(12), Math.round(screenH * handleYFrac)));
             lp.setTitle("OAD Cast Tab");
             phoneWm.addView(handle, lp);
             handleLp = lp;
@@ -254,11 +257,114 @@ final class PhoneCastBar {
         handle = null;
         handleAdded = false;
         handleLp = null;
+        handleDragging = false;
+    }
+
+    private int handleEdgeX(int w) {
+        return handleEdge == 0 ? 0 : Math.max(0, screenW - w);
+    }
+
+    /** v20.8: the pointer arrow and the rounded corners follow the edge the tab is docked to. */
+    private void styleHandleForEdge() {
+        if (handle == null) return;
+        handle.setText(handleEdge == 0 ? "▶\n投\n屏" : "◀\n投\n屏");
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setColor(0xFF1B2230);
+        bg.setStroke(dp(1), ACCENT);
+        float r = dp(12);
+        if (handleEdge == 0) bg.setCornerRadii(new float[]{0, 0, r, r, r, r, 0, 0});
+        else bg.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
+        handle.setBackground(bg);
+    }
+
+    /** v20.8: an open menu folds back to the narrow edge tab after 3 s without a touch. */
+    private void armMenuAutoHide() {
+        main.removeCallbacks(menuAutoHide);
+        main.postDelayed(menuAutoHide, MENU_AUTO_HIDE_MS);
+    }
+
+    private boolean onHandleTouch(MotionEvent ev) {
+        if (handle == null || handleLp == null) return true;
+        switch (ev.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                dragDownX = ev.getRawX();
+                dragDownY = ev.getRawY();
+                dragStartX = handleLp.x;
+                dragStartY = handleLp.y;
+                handleDragging = false;
+                return true;
+            case MotionEvent.ACTION_MOVE: {
+                float dx = ev.getRawX() - dragDownX, dy = ev.getRawY() - dragDownY;
+                if (!handleDragging && Math.hypot(dx, dy) > dp(6)) {
+                    handleDragging = true;
+                    hideQuickMenu();
+                    hideMenu();
+                }
+                if (handleDragging) {
+                    int w = handle.getWidth() > 0 ? handle.getWidth() : dp(26);
+                    int h = handle.getHeight() > 0 ? handle.getHeight() : dp(92);
+                    handleLp.x = Math.max(0, Math.min(Math.max(0, screenW - w), Math.round(dragStartX + dx)));
+                    handleLp.y = Math.max(dp(12), Math.min(screenH - h - dp(12), Math.round(dragStartY + dy)));
+                    try {
+                        phoneWm.updateViewLayout(handle, handleLp);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+                if (handleDragging) {
+                    handleDragging = false;
+                    finishHandleDrag();
+                } else if (quickRoot != null) {
+                    hideQuickMenu();
+                } else if (menuRoot != null) {
+                    hideMenu();
+                } else {
+                    showQuickMenu();
+                }
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                if (handleDragging) {
+                    handleDragging = false;
+                    finishHandleDrag();
+                }
+                return true;
+        }
+        return true;
+    }
+
+    /** Snap the dragged tab to the nearer edge, clamp it vertically and remember where it is. */
+    private void finishHandleDrag() {
+        if (handle == null || handleLp == null || phoneWm == null) return;
+        int w = handle.getWidth() > 0 ? handle.getWidth() : dp(26);
+        int h = handle.getHeight() > 0 ? handle.getHeight() : dp(92);
+        int newEdge = (handleLp.x + w / 2) < screenW / 2 ? 0 : 1;
+        if (newEdge != handleEdge) {
+            handleEdge = newEdge;
+            styleHandleForEdge();
+        }
+        handleLp.x = handleEdgeX(w);
+        handleLp.y = Math.max(dp(12), Math.min(screenH - h - dp(12), handleLp.y));
+        try {
+            phoneWm.updateViewLayout(handle, handleLp);
+        } catch (Throwable ignored) {
+        }
+        handleYFrac = Math.max(0.02f, Math.min(0.92f, handleLp.y / (float) screenH));
+        tabUserPlaced = true;
+        if (prefs != null) {
+            prefs.edit().putString("tab_edge", handleEdge == 0 ? "left" : "right")
+                    .putFloat("tab_y_frac", handleYFrac).apply();
+        }
+        DexLog.warn("cast", "cast tab moved to " + (handleEdge == 0 ? "left" : "right")
+                + " y=" + handleLp.y + " (" + Math.round(handleYFrac * 100) + "%)");
     }
 
     /** Panel root: an outside tap (FLAG_WATCH_OUTSIDE_TOUCH) collapses the menu. */
     private static final class MenuPanel extends FrameLayout {
         Runnable onOutside;
+        Runnable onTouch;
 
         MenuPanel(Context ctx) {
             super(ctx);
@@ -270,6 +376,7 @@ final class PhoneCastBar {
                 if (onOutside != null) onOutside.run();
                 return true;
             }
+            if (onTouch != null) onTouch.run();
             return super.dispatchTouchEvent(ev);
         }
     }
@@ -320,12 +427,15 @@ final class PhoneCastBar {
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT);
-            lp.gravity = Gravity.TOP | Gravity.END;
-            lp.x = dp(2);
-            lp.y = dp(54);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = handleEdge == 0 ? dp(2) : Math.max(dp(2), screenW - panelW - dp(2));
+            int anchorY = handleLp != null ? handleLp.y : Math.round(screenH * 0.42f);
+            lp.y = Math.max(dp(54), Math.min(Math.max(dp(54), screenH - dp(260)), anchorY - dp(20)));
             lp.setTitle("OAD Cast Menu");
+            root.onTouch = this::armMenuAutoHide;
             phoneWm.addView(root, lp);
             menuRoot = root;
+            armMenuAutoHide();
             idleSince = 0;
             updateMenuState();
             refreshOnce();
@@ -404,13 +514,15 @@ final class PhoneCastBar {
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT);
-            lp.gravity = Gravity.TOP | Gravity.END;
-            lp.x = dp(2);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = handleEdge == 0 ? dp(2) : Math.max(dp(2), screenW - panelW - dp(2));
             int anchorY = handleLp != null ? handleLp.y : Math.round(screenH * 0.42f);
             lp.y = Math.max(dp(54), Math.min(screenH - dp(260), anchorY - dp(20)));
             lp.setTitle("OAD Cast Quick Menu");
+            root.onTouch = this::armMenuAutoHide;
             phoneWm.addView(root, lp);
             quickRoot = root;
+            armMenuAutoHide();
             idleSince = 0;
             updateMenuState();
             refreshOnce();
@@ -421,6 +533,7 @@ final class PhoneCastBar {
     }
 
     private void hideQuickMenu() {
+        main.removeCallbacks(menuAutoHide);
         if (phoneWm != null && quickRoot != null) {
             try {
                 phoneWm.removeView(quickRoot);
@@ -451,6 +564,7 @@ final class PhoneCastBar {
     }
 
     private void hideMenu() {
+        main.removeCallbacks(menuAutoHide);
         if (phoneWm != null && menuRoot != null) {
             try {
                 phoneWm.removeView(menuRoot);
@@ -578,7 +692,7 @@ final class PhoneCastBar {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(burnAutoRow);
         TextView burnHint = new TextView(phoneCtx);
-        burnHint.setText("黑幕：手机整屏纯黑（OLED 像素熄灭），轻触手机即唤醒。熄灭面板：只关内置屏，外接桌面继续运行，在外接桌面右上角快捷面板点“手机屏幕”或拔掉 HDMI 自动恢复。镜像模式是手机画面镜像，不能用黑幕/熄屏。");
+        burnHint.setText("黑幕：手机整屏纯黑（OLED 像素熄灭），轻触手机即唤醒。熄灭面板：只关内置屏，外接桌面继续运行，点亮时点外接桌面任务栏右端 ⚙（快捷设置）→“手机屏幕”，或拔掉 HDMI 自动恢复。镜像模式是手机画面镜像，不能用黑幕/熄屏。");
         burnHint.setTextColor(FAINT);
         burnHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         burnHint.setLineSpacing(dp(1), 1.05f);
@@ -967,7 +1081,7 @@ final class PhoneCastBar {
         hideMenu();
         panelOff = true;
         removeHandle();
-        toast("手机面板已熄灭；外接桌面右上角快捷面板点“手机屏幕”可点亮");
+        toast("手机面板已熄灭；点亮：外接桌面任务栏右端 ⚙ 快捷设置 →“手机屏幕”");
         wm.post(() -> {
             boolean ok = wm.screen(false);
             if (!ok) {
@@ -984,6 +1098,7 @@ final class PhoneCastBar {
 
     /** Move the edge tab a little every minute so the tab itself never sits on the same pixels. */
     private void shiftHandleTick() {
+        if (tabUserPlaced) return;
         if (!attached || !handleAdded || handle == null || handleLp == null || phoneWm == null) return;
         long now = android.os.SystemClock.uptimeMillis();
         if (now - lastHandleShift < 60000L) return;
@@ -1053,7 +1168,7 @@ final class PhoneCastBar {
             if (burnShadeOn) {
                 burn = "当前：防烧屏黑幕中（轻触手机屏幕唤醒）";
             } else if (pOff) {
-                burn = "当前：手机面板已熄灭（外接桌面快捷面板点“手机屏幕”点亮）";
+                burn = "当前：手机面板已熄灭（外接桌面任务栏右端 ⚙ 快捷设置 →“手机屏幕”点亮）";
             } else if (!tvActive) {
                 burn = "当前：手机屏幕开启（镜像模式不遮挡手机画面）";
             } else if (autoBurnMin > 0) {
