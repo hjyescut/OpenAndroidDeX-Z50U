@@ -1653,6 +1653,7 @@ final class WindowChrome {
     static final int WINDOW_SCALED = 2;      // same phone aspect, enlarged to full work height
     static final int WINDOW_LANDSCAPE = 3;   // maximised landscape desktop window
     static final int WINDOW_FULL = 4;        // true fullscreen
+    static final int WINDOW_WIDE = 5;        // v20.12: 19.5:9 landscape "wide" window (forced-landscape shaped)
 
     static void setWindowModeTask(int taskId, int mode) {
         if (main == null) return;
@@ -1695,6 +1696,19 @@ final class WindowChrome {
         return centeredInWork(w, h);
     }
 
+    /** v20.12: a wide 19.5:9 landscape window in the work area (the mirror of the phone-ratio window). */
+    private static Rect wideLandscapeRect(Entry e) {
+        Rect a = contentWork();
+        int w = a.width();
+        int h = Math.max(64, Math.round(w * 9f / 19.5f));
+        if (h > a.height()) {
+            h = a.height();
+            w = Math.round(h * 19.5f / 9f);
+        }
+        if (h < e.minH) h = Math.min(a.height(), e.minH);
+        if (w < e.minW) w = Math.min(a.width(), e.minW);
+        return centeredInWork(w, h);
+    }
     private static Rect scaledPhoneRect(Entry e) {
         Rect a = contentWork();
         float aspect = 9f / 19.5f;
@@ -1727,7 +1741,7 @@ final class WindowChrome {
     }
 
     private static void applyWindowMode(Entry e, int mode) {
-        if (mode < WINDOW_RESET || mode > WINDOW_FULL) mode = WINDOW_RESET;
+        if (mode < WINDOW_RESET || mode > WINDOW_WIDE) mode = WINDOW_RESET;
         long now = SystemClock.uptimeMillis();
         if (e.fullscreen && mode != WINDOW_FULL) exitFullscreen(e);
         if (mode == WINDOW_FULL) {
@@ -1744,6 +1758,10 @@ final class WindowChrome {
             e.maximized = false;
             e.maxRestore = null;
             target = scaledPhoneRect(e);
+        } else if (mode == WINDOW_WIDE) {
+            e.maximized = false;
+            e.maxRestore = null;
+            target = wideLandscapeRect(e);
         } else if (mode == WINDOW_LANDSCAPE) {
             target = maxRect();
             if (!e.maximized) {

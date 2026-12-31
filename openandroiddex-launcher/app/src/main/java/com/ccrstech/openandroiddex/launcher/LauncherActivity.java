@@ -8185,6 +8185,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 getString(R.string.lx_app_info),
                 pinLabel,
                 "关闭其它应用",
+                "横屏小窗（19.5:9）",
         }, pick -> {
             String pkg = app.component.getPackageName();
             if (pick == 0) {
@@ -8200,6 +8201,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 }
             } else if (pick == 5) {
                 if (!CaptionService.setWindowModePkg(pkg, 0)) {
+                    Toast.makeText(this, "窗口模式：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+                }            } else if (pick == 10) {
+                if (!CaptionService.setWindowModePkg(pkg, 5)) {
                     Toast.makeText(this, "窗口模式：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
                 }
             } else if (pick == 6) {
