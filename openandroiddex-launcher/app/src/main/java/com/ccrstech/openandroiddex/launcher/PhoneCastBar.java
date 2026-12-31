@@ -136,9 +136,7 @@ final class PhoneCastBar {
     private static final long MENU_AUTO_HIDE_MS = 15000L;
     private static final long HANDLE_IDLE_MS = 3000L;
     private static final int HANDLE_W_DP = 26, HANDLE_H_DP = 92;
-    /** v20.15: the folded strip was 7x52dp — a 19px-wide finger target on the phone screen, hard to hit.
-     *  Widened to 10x70dp (still a narrow edge sliver) for an easier tap. */
-    private static final int STRIP_W_DP = 10, STRIP_H_DP = 70;
+    private static final int STRIP_W_DP = 7, STRIP_H_DP = 52;
     private int handleEdge = 1;              // 0 = left edge, 1 = right edge
     private float handleYFrac = 0.42f;
     private boolean tabUserPlaced;
@@ -496,6 +494,9 @@ final class PhoneCastBar {
         }
         DexLog.warn("cast", "cast tab moved to " + (handleEdge == 0 ? "left" : "right")
                 + " y=" + handleLp.y + " (" + Math.round(handleYFrac * 100) + "%)");
+        // v20.16: releasing a drag pulls the tab out (instead of leaving the hidden narrow strip);
+        // it folds back into the 7x52dp strip again after the 3s idle timeout.
+        if (handleCollapsed) setHandleCollapsed(false);
         armHandleIdle();
     }
 
