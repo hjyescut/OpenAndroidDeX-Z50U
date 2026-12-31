@@ -126,17 +126,32 @@ final class PhoneCastBar {
     private WindowManager.LayoutParams handleLp;
     private int handleShiftStep;
     private long lastHandleShift;
-    // v20.8: user-movable edge tab (left/right edge, up/down) + 3s auto-collapsing menu.
-    private static final long MENU_AUTO_HIDE_MS = 3000L;
+    // v20.8: user-movable edge tab (left/right edge, up/down) + auto-collapsing menu.
+    // v20.10: the tab is a drawer. After HANDLE_IDLE_MS without a touch it slides back
+    // into its edge and only a narrow strip is left; a tap on the strip pulls the tab
+    // out again. An open menu (the quick menu, and the panel "更多设置" opens from it)
+    // stays for MENU_AUTO_HIDE_MS without a touch.
+    private static final long MENU_AUTO_HIDE_MS = 15000L;
+    private static final long HANDLE_IDLE_MS = 3000L;
+    private static final int HANDLE_W_DP = 26, HANDLE_H_DP = 92;
+    private static final int STRIP_W_DP = 7, STRIP_H_DP = 52;
     private int handleEdge = 1;              // 0 = left edge, 1 = right edge
     private float handleYFrac = 0.42f;
     private boolean tabUserPlaced;
     private boolean handleDragging;
+    /** v20.10: the tab is folded into its edge — only the narrow strip shows. */
+    private boolean handleCollapsed;
+    private android.animation.ValueAnimator handleAnim;
     private float dragDownX, dragDownY;
     private int dragStartX, dragStartY;
     private final Runnable menuAutoHide = () -> {
         hideQuickMenu();
         hideMenu();
+        armHandleIdle();
+    };
+    /** v20.10: HANDLE_IDLE_MS with no touch and no menu open: the tab slides into its edge. */
+    private final Runnable handleIdle = () -> {
+        if (quickRoot == null && menuRoot == null) setHandleCollapsed(true);
     };
     private LinearLayout resDrop;
     private LinearLayout dpiDrop;
@@ -225,21 +240,23 @@ final class PhoneCastBar {
             styleHandleForEdge();
             handle.setOnTouchListener((v, ev) -> onHandleTouch(ev));
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    dp(26), dp(92),
+                    dp(HANDLE_W_DP), dp(HANDLE_H_DP),
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT);
             lp.gravity = Gravity.TOP | Gravity.START;
-            lp.x = handleEdgeX(dp(26));
-            lp.y = Math.max(dp(12), Math.min(screenH - dp(92) - dp(12), Math.round(screenH * handleYFrac)));
+            lp.x = handleEdgeX(dp(HANDLE_W_DP));
+            lp.y = Math.max(dp(12), Math.min(screenH - dp(HANDLE_H_DP) - dp(12), Math.round(screenH * handleYFrac)));
             lp.setTitle("OAD Cast Tab");
             phoneWm.addView(handle, lp);
             handleLp = lp;
             handleShiftStep = 0;
             lastHandleShift = android.os.SystemClock.uptimeMillis();
             handleAdded = true;
+            handleCollapsed = false;
+            armHandleIdle();
         } catch (Throwable t) {
             handle = null;
             handleAdded = false;
@@ -254,6 +271,11 @@ final class PhoneCastBar {
             } catch (Throwable ignored) {
             }
         }
+        main.removeCallbacks(handleIdle);
+        if (handleAnim != null) {
+            handleAnim.cancel();
+            handleAnim = null;
+        }
         handle = null;
         handleAdded = false;
         handleLp = null;
@@ -267,27 +289,80 @@ final class PhoneCastBar {
     /** v20.8: the pointer arrow and the rounded corners follow the edge the tab is docked to. */
     private void styleHandleForEdge() {
         if (handle == null) return;
-        handle.setText(handleEdge == 0 ? "▶\n投\n屏" : "◀\n投\n屏");
+        // v20.10: the folded strip is a slim accent bar with no text; the pulled-out tab is
+        // the "◀ 投屏" plate it always was.
+        handle.setText(handleCollapsed ? "" : (handleEdge == 0 ? "▶\n投\n屏" : "◀\n投\n屏"));
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setColor(0xFF1B2230);
+        bg.setColor(handleCollapsed ? 0xFF2F6FED : 0xFF1B2230);
         bg.setStroke(dp(1), ACCENT);
-        float r = dp(12);
+        float r = dp(handleCollapsed ? 4 : 12);
         if (handleEdge == 0) bg.setCornerRadii(new float[]{0, 0, r, r, r, r, 0, 0});
         else bg.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
         handle.setBackground(bg);
     }
 
-    /** v20.8: an open menu folds back to the narrow edge tab after 3 s without a touch. */
+    /** v20.10: an open menu (and the panel it opens) stays 15 s without a touch. */
     private void armMenuAutoHide() {
         main.removeCallbacks(menuAutoHide);
         main.postDelayed(menuAutoHide, MENU_AUTO_HIDE_MS);
+        main.removeCallbacks(handleIdle);   // an open menu keeps the drawer out
+    }
+
+    /** v20.10: the tab slides into its edge HANDLE_IDLE_MS after the last touch. */
+    private void armHandleIdle() {
+        main.removeCallbacks(handleIdle);
+        main.postDelayed(handleIdle, HANDLE_IDLE_MS);
+    }
+
+    /**
+     * v20.10: fold the tab into its edge (collapsed: the narrow strip) or pull it out
+     * again (the 26×92dp tab, "◀ 投屏"). A short width animation anchored to the edge,
+     * so it reads as a drawer sliding out of it.
+     */
+    private void setHandleCollapsed(boolean collapsed) {
+        if (handle == null || handleLp == null || phoneWm == null) return;
+        if (handleCollapsed == collapsed && handleAnim == null) return;
+        handleCollapsed = collapsed;
+        styleHandleForEdge();
+        int fromW = handle.getWidth() > 0 ? handle.getWidth()
+                : dp(collapsed ? HANDLE_W_DP : STRIP_W_DP);
+        int fromH = handle.getHeight() > 0 ? handle.getHeight()
+                : dp(collapsed ? HANDLE_H_DP : STRIP_H_DP);
+        final int toW = dp(collapsed ? STRIP_W_DP : HANDLE_W_DP);
+        final int toH = dp(collapsed ? STRIP_H_DP : HANDLE_H_DP);
+        final int centerY = handleLp.y + fromH / 2;
+        if (handleAnim != null) handleAnim.cancel();
+        handleAnim = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        handleAnim.setDuration(180L);
+        handleAnim.addUpdateListener(a -> {
+            if (handle == null || handleLp == null || phoneWm == null) return;
+            float f = (float) a.getAnimatedValue();
+            int w = Math.round(fromW + (toW - fromW) * f);
+            int h = Math.round(fromH + (toH - fromH) * f);
+            handleLp.width = w;
+            handleLp.height = h;
+            handleLp.x = handleEdge == 0 ? 0 : Math.max(0, screenW - w);
+            handleLp.y = Math.max(dp(12), Math.min(screenH - h - dp(12), centerY - h / 2));
+            try {
+                phoneWm.updateViewLayout(handle, handleLp);
+            } catch (Throwable ignored) {
+            }
+        });
+        handleAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                handleAnim = null;
+            }
+        });
+        handleAnim.start();
     }
 
     private boolean onHandleTouch(MotionEvent ev) {
         if (handle == null || handleLp == null) return true;
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                main.removeCallbacks(handleIdle);
                 dragDownX = ev.getRawX();
                 dragDownY = ev.getRawY();
                 dragStartX = handleLp.x;
@@ -302,8 +377,10 @@ final class PhoneCastBar {
                     hideMenu();
                 }
                 if (handleDragging) {
-                    int w = handle.getWidth() > 0 ? handle.getWidth() : dp(26);
-                    int h = handle.getHeight() > 0 ? handle.getHeight() : dp(92);
+                    int w = handle.getWidth() > 0 ? handle.getWidth()
+                            : dp(handleCollapsed ? STRIP_W_DP : HANDLE_W_DP);
+                    int h = handle.getHeight() > 0 ? handle.getHeight()
+                            : dp(handleCollapsed ? STRIP_H_DP : HANDLE_H_DP);
                     handleLp.x = Math.max(0, Math.min(Math.max(0, screenW - w), Math.round(dragStartX + dx)));
                     handleLp.y = Math.max(dp(12), Math.min(screenH - h - dp(12), Math.round(dragStartY + dy)));
                     try {
@@ -321,6 +398,11 @@ final class PhoneCastBar {
                     hideQuickMenu();
                 } else if (menuRoot != null) {
                     hideMenu();
+                } else if (handleCollapsed) {
+                    // v20.10: the strip was tapped — the drawer slides out to the tab;
+                    // the next tap on the tab opens the quick menu.
+                    setHandleCollapsed(false);
+                    armHandleIdle();
                 } else {
                     showQuickMenu();
                 }
@@ -329,6 +411,8 @@ final class PhoneCastBar {
                 if (handleDragging) {
                     handleDragging = false;
                     finishHandleDrag();
+                } else {
+                    armHandleIdle();
                 }
                 return true;
         }
@@ -338,8 +422,10 @@ final class PhoneCastBar {
     /** Snap the dragged tab to the nearer edge, clamp it vertically and remember where it is. */
     private void finishHandleDrag() {
         if (handle == null || handleLp == null || phoneWm == null) return;
-        int w = handle.getWidth() > 0 ? handle.getWidth() : dp(26);
-        int h = handle.getHeight() > 0 ? handle.getHeight() : dp(92);
+        int w = handle.getWidth() > 0 ? handle.getWidth()
+                : dp(handleCollapsed ? STRIP_W_DP : HANDLE_W_DP);
+        int h = handle.getHeight() > 0 ? handle.getHeight()
+                : dp(handleCollapsed ? STRIP_H_DP : HANDLE_H_DP);
         int newEdge = (handleLp.x + w / 2) < screenW / 2 ? 0 : 1;
         if (newEdge != handleEdge) {
             handleEdge = newEdge;
@@ -359,6 +445,7 @@ final class PhoneCastBar {
         }
         DexLog.warn("cast", "cast tab moved to " + (handleEdge == 0 ? "left" : "right")
                 + " y=" + handleLp.y + " (" + Math.round(handleYFrac * 100) + "%)");
+        armHandleIdle();
     }
 
     /** Panel root: an outside tap (FLAG_WATCH_OUTSIDE_TOUCH) collapses the menu. */
@@ -542,6 +629,7 @@ final class PhoneCastBar {
         }
         quickRoot = null;
         qStateView = qTvBtn = qMirrorBtn = qFitBtn = null;
+        armHandleIdle();
     }
 
     private void updateQuickState() {
@@ -581,6 +669,7 @@ final class PhoneCastBar {
         dpiChips.clear();
         dpiSpecs.clear();
         customW = customH = customDpi = null;
+        armHandleIdle();
     }
 
     private void buildPanel(LinearLayout panel) {
