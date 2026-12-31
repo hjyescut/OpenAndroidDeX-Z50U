@@ -1340,4 +1340,13 @@
     <string name="te_ended">已结束，退出状态 %1$d。按回车键关闭这个终端。</string>
     <string name="te_note_program">你的程序正在运行</string>
     <string name="te_note_retry">你的程序已停止，稍后会重新启动</string>
+    <!-- v20.9: 右上角性能图条点开的是“系统加速” -->
+    <string name="boost_title">系统加速</string>
+    <string name="boost_now">一键加速</string>
+    <string name="boost_now_desc">结束后台应用，释放内存</string>
+    <string name="boost_tasks_desc">查看各应用占用，单独结束</string>
+    <string name="boost_done">已加速 · 释放 %1$s 内存</string>
+    <string name="boost_none">已加速 · 无需清理</string>
+    <string name="boost_failed">加速需要窗口守护进程 wmd</string>
+    <string name="boost_running">正在加速…</string>
 </resources>

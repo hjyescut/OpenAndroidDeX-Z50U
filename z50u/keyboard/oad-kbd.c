@@ -165,10 +165,17 @@ int main(int argc, char **argv) {
                 int slim = slot_of[k];
                 if (slim < 0) {
                     // wmd closed the control socket: exit quietly, wmd will respawn us.
+                    // recv() returning 0 IS that close: without treating it as the end,
+                    // poll() keeps reporting POLLIN for the EOF and this loop spins a
+                    // core at ~70% for ever (measured: helpers left by earlier wmd
+                    // restarts pegged the SoC at 99%).
                     if (pfds[k].revents & POLLIN) {
                         char buf[64];
-                        while (recv(sock, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
+                        ssize_t n;
+                        while ((n = recv(sock, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
                         }
+                        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK
+                                && errno != EINTR)) goto done;
                     }
                     if (pfds[k].revents & (POLLHUP | POLLERR | POLLNVAL)) goto done;
                     continue;

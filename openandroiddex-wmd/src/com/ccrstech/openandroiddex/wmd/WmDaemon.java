@@ -121,6 +121,9 @@ public final class WmDaemon {
     private static final java.util.Map<Integer, long[]> FPS = new java.util.HashMap<>();
     /** Reports come once a second; past three missed, the stream is gone. */
     private static final long FPS_FRESH_MS = 3000L;
+    /** v20.9: one 系统加速 (BOOST) at a time; the am process runs on its own thread. */
+    private static final java.util.concurrent.atomic.AtomicBoolean boostBusy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     /** A component name and nothing else: the LAUNCH verb's only input check. */
     static final java.util.regex.Pattern COMPONENT =
@@ -1082,6 +1085,28 @@ public final class WmDaemon {
                             + " " + e.getValue()[1]);
                 }
                 out.println("END");
+                return;
+            }
+
+            // "BOOST" — v20.9 系统加速 (the performance gauge's menu): let ActivityManager
+            // end every background process — the same `am kill-all` a phone manager's
+            // one-tap boost does. Answered at once: `am` boots an app_process VM
+            // (~1 s, past the launcher's 1.5 s read timeout), so the work runs on its
+            // own thread and the launcher reads memory again afterwards.
+            case "BOOST": {
+                if (boostBusy.compareAndSet(false, true)) {
+                    new Thread(() -> {
+                        try {
+                            String r = sh("/system/bin/am kill-all");
+                            log("boost: am kill-all -> " + (r.isEmpty() ? "(done)" : r));
+                        } catch (Throwable t) {
+                            log("boost: " + t);
+                        } finally {
+                            boostBusy.set(false);
+                        }
+                    }, "wmd-boost").start();
+                }
+                out.println("OK");
                 return;
             }
 
@@ -2051,6 +2076,42 @@ public final class WmDaemon {
         System.out.flush();
     }
 
+    /**
+     * v20.9: the system's own “熄屏显示” — smartcast's 正在投屏 pill on the phone's screen,
+     * 熄屏显示 in its menu — is PowerManager.goToSleep(): the whole device dozes.
+     * InputReader stops then, so the external touchscreen answers nothing, and the
+     * HDMI desktop goes into DOZE with the phone panel: the opposite of what this
+     * desktop wants. SCREEN 0 already leaves the device interactive with only the
+     * built-in panel dark, so when the device is found asleep while our desktop is
+     * up (and the sleep was not a power-button press — that one is the user asking
+     * for a dark phone) wake it with KEYCODE_WAKEUP and blank the built-in panel the
+     * way SCREEN 0 does. The smartcast toggle keeps its own state and is left alone.
+     */
+    private static void sleepGuard() {
+        if (Screen.isOff()) return;                     // already the state this would reach
+        try {
+            if (AppServer.phoneAwake()) return;         // the ordinary, awake tick
+            if (Wm.displayHosting(LAUNCHER) <= 0) return;   // no desktop: an ordinary sleep
+            if (AppServer.sleptByButton()) return;      // power button: a dark phone was wanted
+            log("sleep guard: device asleep with the desktop up — waking it, then SCREEN 0");
+            new AppInput(android.view.Display.DEFAULT_DISPLAY, null)
+                    .tap(android.view.KeyEvent.KEYCODE_WAKEUP);
+            long until = android.os.SystemClock.uptimeMillis() + 2500L;
+            while (!AppServer.phoneAwake() && android.os.SystemClock.uptimeMillis() < until) {
+                Thread.sleep(20L);
+            }
+            if (!AppServer.phoneAwake()) {
+                log("sleep guard: it did not wake within 2.5 s");
+                return;
+            }
+            Screen.power(false);
+            Screen.manualOff(true);
+            log("sleep guard: awake again; built-in panel dark (SCREEN 0 state), desktop interactive");
+        } catch (Throwable t) {
+            log("sleep guard: " + t);
+        }
+    }
+
     private static void watchdog() {
         while (true) {
             try {
@@ -2063,6 +2124,11 @@ public final class WmDaemon {
             // Keep the Z50U mirror overlay in step with hot-plug, rotation and
             // resolution changes (also re-creates the SF layer after an HDMI reset).
             DisplayMirror.tick();
+            // v20.9: the system's own "熄屏显示" (smartcast's 正在投屏 pill → 熄屏显示)
+            // is PowerManager.goToSleep(): the whole device dozes, InputReader stops (the
+            // external touchscreen answers nothing) and the HDMI desktop goes DOZE too.
+            // See sleepGuard: wake it again and blank only the built-in panel.
+            sleepGuard();
             // A panel we blanked must not outlive the desktop that asked for it, and
             // this tick is the only thing that can notice: a shutdown hook was tried and
             // does not fire — ART leaves SIGTERM to the kernel, so `pkill` takes this

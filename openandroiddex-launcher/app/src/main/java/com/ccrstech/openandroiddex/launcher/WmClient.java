@@ -504,6 +504,14 @@ final class WmClient {
     }
 
     /**
+     * v20.9: 系统加速 — ask wmd to let ActivityManager end every background process
+     * (am kill-all). The daemon answers at once and does the work on its own thread.
+     */
+    boolean boost() {
+        return ok(request("BOOST"));
+    }
+
+    /**
      * Take a window that opened on the phone and put it on the desktop.
      *
      * The other half of a start this display refused to be named in: the activity is

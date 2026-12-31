@@ -3604,7 +3604,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // Its own surface: over the wallpaper there is no panel behind it.
         wrap.setBackground(tapBackground(theme.bar(), theme.hover, 12));
         wrap.setContentDescription(getString(R.string.tm_title));
-        wrap.setOnClickListener(v -> launchTaskManager());
+        // v20.9: the gauge is the button for “系统加速” — a small menu with the live
+        // figures, 一键加速 (ends background apps) and the Task Manager.
+        wrap.setOnClickListener(v -> showBoostMenu());
         wrap.setOnLongClickListener(v -> {
             launchTaskManager();
             return true;
@@ -3727,6 +3729,140 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         } catch (Exception e) {
             Toast.makeText(this, getString(R.string.tm_cannot_open), Toast.LENGTH_SHORT).show();
         }
+    }
+
+    // ── v20.9: 系统加速 — the performance gauge, top right, is a button ─────
+
+    /** The gauge's menu (a popup) and whether a boost is in flight. */
+    private PopupWindow boostPopup;
+    private boolean boostRunning;
+
+    /**
+     * The gauge's menu: what the phone is doing right now, 一键加速 (the daemon
+     * has ActivityManager end every background process — the same am kill-all a
+     * phone manager's boost does) and the Task Manager, which used to be the
+     * gauge's only click target.
+     */
+    private void showBoostMenu() {
+        if (sysStats == null) sysStats = new SysStats(this);
+        sysStats.sample();
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), dp(14), dp(16), dp(8));
+        panel.setMinimumWidth(dp(250));
+
+        TextView title = new TextView(this);
+        title.setText("\u26a1 " + getString(R.string.boost_title));
+        title.setTextColor(theme.text);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(15));
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        panel.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText(boostFigures());
+        sub.setTextColor(theme.textDim);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(3);
+        subLp.bottomMargin = dp(10);
+        panel.addView(sub, subLp);
+
+        panel.addView(boostRow("\ud83d\ude80", getString(R.string.boost_now),
+                getString(R.string.boost_now_desc), this::runBoost));
+        panel.addView(boostRow("\ud83d\udccb", getString(R.string.tm_title),
+                getString(R.string.boost_tasks_desc), () -> {
+                    dismissPopups();
+                    launchTaskManager();
+                }));
+
+        dismissPopups();
+        boostPopup = makePopup(panel);
+        if (perfGaugeView != null) {
+            boostPopup.showAsDropDown(perfGaugeView, 0, dp(6), Gravity.END);
+        }
+    }
+
+    /** "CPU 45%  ·  内存 56%  ·  存储 11%" — the same readings the gauge shows. */
+    private String boostFigures() {
+        StringBuilder b = new StringBuilder();
+        b.append(getString(R.string.tm_cpu_short)).append(' ')
+                .append(sysStats.cpuPercent < 0 ? "—" : sysStats.cpuPercent + "%");
+        b.append("  ·  ").append(getString(R.string.tm_mem_short)).append(' ')
+                .append(sysStats.memPercent).append('%');
+        b.append("  ·  ").append(getString(R.string.tm_disk_short)).append(' ')
+                .append(sysStats.diskPercent).append('%');
+        return b.toString();
+    }
+
+    /** One row of the boost menu: a glyph, a label over a dim description, the row a tap. */
+    private View boostRow(String glyph, String label, String desc, Runnable tap) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(6), dp(8), dp(10), dp(8));
+        row.setBackground(tapBackground(0x00000000, theme.hover, 10));
+        row.setOnClickListener(v -> tap.run());
+
+        TextView icon = new TextView(this);
+        icon.setText(glyph);
+        icon.setGravity(Gravity.CENTER);
+        icon.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(18));
+        row.addView(icon, new LinearLayout.LayoutParams(dp(30), dp(30)));
+
+        LinearLayout text = new LinearLayout(this);
+        text.setOrientation(LinearLayout.VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextColor(theme.text);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(13));
+        text.addView(name);
+        TextView note = new TextView(this);
+        note.setText(desc);
+        note.setTextColor(theme.textDim);
+        note.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        text.addView(note);
+        row.addView(text, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
+    }
+
+    /** 一键加速: the daemon has ActivityManager end every background process. */
+    private void runBoost() {
+        if (boostRunning) return;
+        boostRunning = true;
+        dismissPopups();
+        if (sysStats == null) sysStats = new SysStats(this);
+        sysStats.sample();
+        final long beforeUsed = sysStats.memUsedBytes;
+        Toast.makeText(this, getString(R.string.boost_running), Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                ok = new WmClient().boost();
+            } catch (Throwable ignored) {
+            }
+            // The daemon answers before am has even started; give ActivityManager the
+            // moment it needs to reap the processes before reading memory again.
+            try {
+                Thread.sleep(1500L);
+            } catch (InterruptedException ignored) {
+            }
+            final boolean okFinal = ok;
+            handler.post(() -> {
+                boostRunning = false;
+                if (sysStats == null) return;
+                sysStats.sample();
+                updatePerfGauge();
+                long freed = Math.max(0L, beforeUsed - sysStats.memUsedBytes);
+                Toast.makeText(LauncherActivity.this, !okFinal
+                                ? getString(R.string.boost_failed)
+                                : freed >= 32L * 1024L * 1024L
+                                        ? getString(R.string.boost_done, SysStats.bytes(freed))
+                                        : getString(R.string.boost_none),
+                        Toast.LENGTH_SHORT).show();
+            });
+        }, "oad-boost").start();
     }
 
     /** Right-click / long-press on the Linux tile. */
@@ -5602,6 +5738,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         if (padPopup != null && padPopup.isShowing()) padPopup.dismiss();
         if (homePopup != null && homePopup.isShowing()) homePopup.dismiss();
         if (layoutPopup != null && layoutPopup.isShowing()) layoutPopup.dismiss();
+        if (boostPopup != null && boostPopup.isShowing()) boostPopup.dismiss();
         recentsPopup = null;
         calendarPopup = null;
         batteryPopup = null;
@@ -5614,6 +5751,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         padPopup = null;
         homePopup = null;
         layoutPopup = null;
+        boostPopup = null;
         if (overlayBackdropActive && !overlayLaunchPending && !drawerPending) {
             scheduleOverlayExit();
         }

@@ -28,6 +28,21 @@ final class KeyRouter {
     static void start() {
         synchronized (OWNER) {
             if (thread != null) return;
+            // v20.9: helpers left behind by an earlier wmd — a restart, a crash, a kill —
+            // do not go away by themselves. oad-kbd's poll loop reads the closed control
+            // socket as "readable" (recv() returns 0 for ever, poll reports POLLIN again)
+            // and never reaches its done: each stale helper spins a core at ~70%. Measured
+            // on the Z50U: ten of them from the day's restarts took the SoC to 99%, and the
+            // tray's processor gauge was reading that correctly. Kill them before this
+            // session's helper starts (wmd runs as shell, so su is needed to kill root
+            // helpers — the same su the helper itself is started with).
+            try {
+                Process stale = new ProcessBuilder("su", "-c", "pkill -x oad-kbd")
+                        .redirectErrorStream(true).start();
+                stale.waitFor();
+            } catch (Throwable t) {
+                log("stale helper cleanup failed: " + t);
+            }
             thread = new Thread(KeyRouter::loop, "wmd-key-helper");
             thread.setDaemon(true);
             thread.start();

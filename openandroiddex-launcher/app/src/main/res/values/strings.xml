@@ -1731,4 +1731,13 @@ If you switch this off again later, Android force-closes Linux and the desktop r
     <string name="te_ended">Ended with exit status %1$d. Press Enter to close this terminal.</string>
     <string name="te_note_program">Your program is running</string>
     <string name="te_note_retry">Your program stopped and starts again soon</string>
+    <!-- v20.9: the performance gauge is a button; its menu is 系统加速 -->
+    <string name="boost_title">System boost</string>
+    <string name="boost_now">One-tap boost</string>
+    <string name="boost_now_desc">End background apps and free memory</string>
+    <string name="boost_tasks_desc">See what every app costs, end one</string>
+    <string name="boost_done">Boosted · freed %1$s of memory</string>
+    <string name="boost_none">Boosted · nothing to free</string>
+    <string name="boost_failed">Boost needs the window daemon (wmd)</string>
+    <string name="boost_running">Boosting…</string>
 </resources>
