@@ -392,6 +392,7 @@
     <string name="st_nav_clipboard_sub">同步 · 当前内容 · 历史</string>
     <string name="st_resolution">显示分辨率</string>
     <string name="st_res_note">更改分辨率会保留你的显示尺寸预设，并按新分辨率重新计算。</string>
+    <string name="st_res_dpi_note">桌面密度（DPI）跟随「显示 → 显示大小」的比例（它乘以虚拟屏的默认密度，也同样作用于 Scrcpy 虚拟屏），可在那里整体放大/缩小界面。</string>
     <string name="st_res_auto">与电脑屏幕一致</string>
     <string name="st_res_auto_sub">默认 — 与该屏幕一样清晰</string>
     <string name="st_res_720">最省带宽</string>

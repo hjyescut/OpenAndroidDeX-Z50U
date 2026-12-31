@@ -3109,11 +3109,28 @@ public class SettingsActivity extends Activity {
         String[][] resolutions = {
                 // The desktop app makes the display the size of the computer's
                 // screen, in its own pixels, and shows it one for one.
+                // v20.12: the same ratio groups the phone cast panel offers (16:9 /
+                // 16:10 / 3:2 / 4:3 / 21:9) so the Scrcpy window can match any screen.
                 {"auto", s(R.string.st_res_auto), s(R.string.st_res_auto_sub)},
-                {"1280x720", "1280 × 720", s(R.string.st_res_720)},
-                {"1600x900", "1600 × 900", s(R.string.st_res_900)},
-                {"1920x1080", "1920 × 1080", s(R.string.st_res_1080)},
-                {"2560x1440", "2560 × 1440", s(R.string.st_res_1440)},
+                {"1280x720", "1280 × 720（16:9）", s(R.string.st_res_720)},
+                {"1600x900", "1600 × 900（16:9）", s(R.string.st_res_900)},
+                {"1920x1080", "1920 × 1080（16:9）", s(R.string.st_res_1080)},
+                {"2560x1440", "2560 × 1440（16:9）", s(R.string.st_res_1440)},
+                {"3840x2160", "3840 × 2160（16:9）", null},
+                {"1280x800", "1280 × 800（16:10）", null},
+                {"1440x900", "1440 × 900（16:10）", null},
+                {"1680x1050", "1680 × 1050（16:10）", null},
+                {"1920x1200", "1920 × 1200（16:10）", null},
+                {"2560x1600", "2560 × 1600（16:10）", null},
+                {"3840x2400", "3840 × 2400（16:10）", null},
+                {"1440x960", "1440 × 960（3:2）", null},
+                {"2160x1440", "2160 × 1440（3:2）", null},
+                {"2880x1920", "2880 × 1920（3:2）", null},
+                {"1024x768", "1024 × 768（4:3）", null},
+                {"1600x1200", "1600 × 1200（4:3）", null},
+                {"2048x1536", "2048 × 1536（4:3）", null},
+                {"2560x1080", "2560 × 1080（21:9）", null},
+                {"3440x1440", "3440 × 1440（21:9）", null},
         };
         for (String[] entry : resolutions) {
             // The Display size preset needs no carrying over: it is a multiple
@@ -3125,6 +3142,7 @@ public class SettingsActivity extends Activity {
                     });
         }
         note(body, s(R.string.st_res_note));
+        note(body, s(R.string.st_res_dpi_note));
 
         LinearLayout codecCard = card(body);
         cardHeader(codecCard, s(R.string.st_codec));
@@ -3469,6 +3487,14 @@ public class SettingsActivity extends Activity {
         version.setBackground(roundedFill(blend(theme.accent, 0x1F), 12));
         version.setPadding(dp(14), dp(6), dp(14), dp(6));
         hero.addView(version);
+        // v20.12: this fork's build stack, so 关于与更新 shows what the device actually runs.
+        TextView fork = new TextView(this);
+        fork.setText("Z50U fork（nubia NX712J / MyOS 13）· wmd v20.11 · oad-guard v1.6 · 模块 v3.2");
+        fork.setTextColor(theme.textFaint);
+        fork.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        fork.setGravity(Gravity.CENTER_HORIZONTAL);
+        fork.setPadding(0, dp(8), 0, 0);
+        hero.addView(fork);
 
         TextView display = new TextView(this);
         int displayId = getDisplay() != null ? getDisplay().getDisplayId() : 0;

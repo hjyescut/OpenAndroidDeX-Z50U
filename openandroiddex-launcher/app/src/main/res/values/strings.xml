@@ -305,6 +305,7 @@
 
     <string name="st_resolution">Display resolution</string>
     <string name="st_res_note">Changing this keeps your display-size preset, recomputed for the new resolution.</string>
+    <string name="st_res_dpi_note">Desktop density (DPI) follows the "Display size" scale in Display settings (it multiplies the virtual virtual display’s default density, so it also applies to the Scrcpy display).</string>
     <string name="st_res_auto">Match the computer’s screen</string>
     <string name="st_res_auto_sub">Default — as sharp as that screen</string>
     <string name="st_res_720">Lightest on bandwidth</string>
