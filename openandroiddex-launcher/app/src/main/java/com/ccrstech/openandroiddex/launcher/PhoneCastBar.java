@@ -985,7 +985,7 @@ final class PhoneCastBar {
         hs.setHorizontalScrollBarEnabled(false);
         LinearLayout line = new LinearLayout(phoneCtx);
         line.setOrientation(LinearLayout.HORIZONTAL);
-        int[] dpis = {160, 200, 213, 240, 280, 320};
+        int[] dpis = {160, 200, 213, 240, 280, 320, 400, 480}; // v20.18: 480 = phone density -> Douyin lays out like a phone (全屏观看 back)
         for (int d : dpis) {
             TextView c = chipView(phoneCtx, String.valueOf(d), () -> applyDpi(d));
             dpiChips.add(c);
