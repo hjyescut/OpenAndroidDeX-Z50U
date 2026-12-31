@@ -29,15 +29,32 @@ final class VideoCropDetector {
 
     private VideoCropDetector() {}
 
+    /** Pure-black letterbox padding (#000, luminance ~11) for the TV-mode desktop. */
+    static final int DARK_LIMIT = 20;
+
+    /**
+     * v20.11: mirror mode letterboxes with the app's own dark background, not #000.
+     * Douyin's landscape fullscreen player fills the pillarbox with #141C28
+     * (20,28,40 — luminance ~27); the phone's dark theme (#161823) is ~25. The
+     * mirror-mode pass therefore accepts anything below this limit as a bar while
+     * the TV-mode pass keeps the strict {@link #DARK_LIMIT}.
+     */
+    static final int DARK_LIMIT_MIRROR = 32;
+
     /** Returns null when the frame is already full-screen or detection fails. */
     static Rect detect(long physicalDisplayId, int expectW, int expectH) {
+        return detect(physicalDisplayId, expectW, expectH, DARK_LIMIT);
+    }
+
+    /** v20.11: as above with an explicit "dark bar" luminance limit (mirror mode passes 32). */
+    static Rect detect(long physicalDisplayId, int expectW, int expectH, int darkLimit) {
         try {
             byte[] raw1 = capture(physicalDisplayId, expectW, expectH);
             if (raw1 == null) return null;
             try { Thread.sleep(320L); } catch (InterruptedException ignored) {}
             byte[] raw2 = capture(physicalDisplayId, expectW, expectH);
             if (raw2 == null) return null;
-            return detectFrames(raw1, raw2, expectW, expectH);
+            return detectFrames(raw1, raw2, expectW, expectH, darkLimit);
         } catch (Throwable t) {
             log("detect failed: " + t);
             return null;
@@ -98,7 +115,7 @@ final class VideoCropDetector {
         }
     }
 
-    private static Rect detectFrames(byte[] d1, byte[] d2, int expectW, int expectH) {
+    private static Rect detectFrames(byte[] d1, byte[] d2, int expectW, int expectH, int darkLimit) {
         if (d1.length < 32 || d2.length < 32) return null;
         int w = leInt(d1, 0), h = leInt(d1, 4);
         int header1 = d1.length - w * h * 4;
@@ -124,6 +141,7 @@ final class VideoCropDetector {
         byte[] lum1 = new byte[n];
         byte[] lum2 = new byte[n];
         byte[] chroma = new byte[n];
+        short[] colKey = new short[n]; // v20.11: 3-bit/channel colour key for flat-bar test
         for (int gy = 0, y = 0; gy < gh; gy++, y += STEP) {
             int row = header1 + y * w * 4;
             int row2 = header2 + y * w2 * 4;
@@ -135,6 +153,7 @@ final class VideoCropDetector {
                 int mn = Math.min(r, Math.min(g, b));
                 lum1[gi] = (byte) ((77 * r + 150 * g + 29 * b) >> 8);
                 chroma[gi] = (byte) Math.min(255, mx - mn);
+                colKey[gi] = (short) (((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5));
                 int o2 = row2 + x * 4;
                 int r2 = d2[o2] & 255, g2 = d2[o2 + 1] & 255, b2 = d2[o2 + 2] & 255;
                 lum2[gi] = (byte) ((77 * r2 + 150 * g2 + 29 * b2) >> 8);
@@ -155,10 +174,37 @@ final class VideoCropDetector {
                 if (gy + 1 < gh) gr = Math.max(gr, Math.abs(l - (lum1[gi + gw] & 255)));
                 // v20.7: "black" means pure black (#000 letterbox padding, luminance ~11);
                 // app chrome (#161823 ~ 25) and dark film frames are NOT black bars.
-                dark[gi] = l < 20;
+                dark[gi] = l < darkLimit;
                 gray[gi] = l >= 55 && l <= 190 && c < 26 && gr < 8;
                 color[gi] = c > 24;
                 motion[gi] = Math.abs(l - (lum2[gi] & 255)) > 14;
+            }
+        }
+
+        // v20.11: In mirror mode the phone pillarbox is not pure #000 but a flat dim tint
+        // (#140C0C / #141C28, luma 19-27) that a dark film frame can also reach. A real bar
+        // column is uniform: nearly all of its dark pixels share 1-3 quantized colours.
+        // Dark columns with many colours are picture content and must not be trimmed.
+        boolean[] uniformCol = null;
+        if (darkLimit == DARK_LIMIT_MIRROR) {
+            uniformCol = new boolean[gw];
+            int[] hist = new int[512];
+            for (int gx = 0; gx < gw; gx++) {
+                java.util.Arrays.fill(hist, 0);
+                int cnt = 0;
+                for (int gy = 0; gy < gh; gy++) {
+                    int gi = gy * gw + gx;
+                    if (dark[gi]) { hist[colKey[gi] & 511]++; cnt++; }
+                }
+                if (cnt == 0) continue;
+                int m1 = 0, m2 = 0, m3 = 0;
+                for (int k = 0; k < 512; k++) {
+                    int v = hist[k];
+                    if (v > m1) { m3 = m2; m2 = m1; m1 = v; }
+                    else if (v > m2) { m3 = m2; m2 = v; }
+                    else if (v > m3) { m3 = v; }
+                }
+                uniformCol[gx] = (m1 + m2 + m3) >= 0.88f * gh;
             }
         }
 
@@ -177,6 +223,7 @@ final class VideoCropDetector {
             colDark[gx] = dk / (float) gh;
             colMot[gx] = mv / (float) gh;
         }
+        if (uniformCol != null) for (int gx = 0; gx < gw; gx++) if (!uniformCol[gx]) colDark[gx] = 0f;
         float[] colDarkS = smooth(colDark, 31);
         int x0 = 0, x1 = gw - 1;
         while (x0 < gw * 0.46f && colDarkS[x0] > 0.82f
@@ -238,6 +285,24 @@ final class VideoCropDetector {
                 }
                 colDark[gx] = dk / (float) (y1s - y0s + 1);
                 colMot[gx] = mv / (float) gh;
+            }
+            if (uniformCol != null) {
+                // v20.11 mirror: the phone's pillarbox is a flat dim backdrop whose tint
+                // follows the video (luma 19-40+ measured), so a luma limit cannot find it.
+                // Flatness (rows within +-8 of column median) is tint-independent; picture columns vary.
+                for (int gx = 0; gx < gw; gx++) {
+                    int[] histC = new int[256];
+                    for (int gy = y0s; gy <= y1s; gy++) histC[lum1[gy * gw + gx] & 255]++;
+                    int cnt2 = y1s - y0s + 1, half = (cnt2 + 1) / 2, acc = 0, med = 0;
+                    for (int k = 0; k < 256; k++) { acc += histC[k]; if (acc >= half) { med = k; break; } }
+                    int near = 0;
+                    for (int k = Math.max(0, med - 8); k <= Math.min(255, med + 8); k++) near += histC[k];
+                    // >=60% of rows within +-8 of the column median: dark scenes sit around
+                    // 0.10-0.38, bar columns stay >=0.68 under the cast tab (14% of rows) and
+                    // the Douyin landscape controls' gradients.
+                    boolean flat = near >= 0.60f * cnt2 && med < 64;
+                    colDark[gx] = flat ? 1f : 0f;
+                }
             }
             colDarkS = smooth(colDark, 31);
             while (x0 < gw * 0.46f && colDarkS[x0] > 0.82f

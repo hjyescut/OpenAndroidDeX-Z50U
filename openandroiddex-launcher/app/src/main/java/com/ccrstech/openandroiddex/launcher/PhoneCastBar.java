@@ -171,6 +171,7 @@ final class PhoneCastBar {
         @Override
         public void run() {
             if (!attached) return;
+            refreshScreenMetrics();
             refreshOnce();
             autoBurnTick();
             shiftHandleTick();
@@ -218,6 +219,52 @@ final class PhoneCastBar {
         removeMirrorOverlay();
         phoneWm = null;
         phoneCtx = null;
+    }
+
+    /**
+     * v20.11: the phone's own display can rotate while the bar is attached (e.g. Douyin
+     * landscape fullscreen in mirror mode, auto-rotate). screenW/screenH were read once in
+     * start(); after a rotation the tab sat at the old width (right-edge x = 1116-21 = 1095,
+     * i.e. mid-screen on a 2480 wide display) and drag/edge snapping were clamped to the old
+     * width, so the tab could only be dragged to the left. The poller re-reads the real
+     * display metrics every tick and re-docks the tab / re-anchors the menus to the new size.
+     */
+    private void refreshScreenMetrics() {
+        if (phoneWm == null) return;
+        try {
+            DisplayMetrics dm = new DisplayMetrics();
+            phoneWm.getDefaultDisplay().getRealMetrics(dm);
+            if (dm.widthPixels > 0 && dm.heightPixels > 0
+                    && (dm.widthPixels != screenW || dm.heightPixels != screenH)) {
+                screenW = dm.widthPixels;
+                screenH = dm.heightPixels;
+                onPhoneMetricsChanged();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** v20.11: rotation / size change — drop the open menus (anchored to the old size) and re-dock the tab. */
+    private void onPhoneMetricsChanged() {
+        DexLog.step("cast", "phone display now " + screenW + "x" + screenH + " — re-dock tab");
+        hideQuickMenu();
+        hideMenu();
+        if (handle == null || handleLp == null || phoneWm == null) return;
+        if (handleAnim != null) {
+            handleAnim.cancel();
+            handleAnim = null;
+        }
+        int w = handleCollapsed ? dp(STRIP_W_DP) : dp(HANDLE_W_DP);
+        int h = handleCollapsed ? dp(STRIP_H_DP) : dp(HANDLE_H_DP);
+        handleLp.width = w;
+        handleLp.height = h;
+        handleLp.x = handleEdge == 0 ? 0 : Math.max(0, screenW - w);
+        handleLp.y = Math.max(dp(12), Math.min(screenH - h - dp(12), Math.round(screenH * handleYFrac)));
+        try {
+            phoneWm.updateViewLayout(handle, handleLp);
+        } catch (Throwable ignored) {
+        }
+        armHandleIdle();
     }
 
     // ── right-edge collapsible tab ──────────────────────────────────────────

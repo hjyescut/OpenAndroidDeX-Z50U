@@ -654,10 +654,20 @@ final class DisplayMirror {
                 mode = "mirror";
                 WmDaemon.sh("am start --user 0 --display " + d.id + " -n "
                         + WmDaemon.LAUNCHER + "/" + WmDaemon.LAUNCHER + ".MirrorInputActivity");
+                // v20.11: video去黑边 also works over the mirror picture.
+                if (fit) {
+                    cropWantDetect = true;
+                    cropNullRetries = 0;
+                    cropRetryAt = 0;
+                    startCropWorkerLocked();
+                    wakeCropWorker();
+                }
                 return stateLine();
             }
             // TV: reveal the desktop we already keep behind the mirror layer.
             stopPicture();
+            // v20.11: the mirror crop is a display projection over the mirror picture; drop it.
+            if (videoCropActive || !videoCrop.isEmpty()) clearVideoCropLocked(d);
             mode = "tv";
             activeExt = d;
             return stateLine();
@@ -979,7 +989,8 @@ final class DisplayMirror {
     private static void inputWatchLoop() {
         while (true) {
             try {
-                java.util.List<String> paths = new java.util.ArrayList<>();
+                java.util.List<String> extPaths = new java.util.ArrayList<>();
+                java.util.List<String> phonePaths = new java.util.ArrayList<>();
                 java.io.BufferedReader br = new java.io.BufferedReader(
                         new java.io.FileReader("/proc/bus/input/devices"));
                 String line, name = "", handlers = "";
@@ -987,10 +998,13 @@ final class DisplayMirror {
                     line = br.readLine();
                     if (line == null || line.trim().isEmpty()) {
                         String ln = name.toLowerCase();
-                        if (handlers.contains("event") && !ln.contains("goodix")
-                                && (ln.contains("touch") || ln.contains("mouse"))) {
+                        boolean tntTouch = ln.contains("tnt go") && !ln.contains("keyboard");
+                        if (handlers.contains("event")
+                                && (ln.contains("touch") || ln.contains("mouse")
+                                    || ln.contains("goodix_ts") || tntTouch)) {
+                            java.util.List<String> into = ln.contains("goodix") ? phonePaths : extPaths;
                             for (String tok : handlers.split("\\s+")) {
-                                if (tok.startsWith("event")) paths.add("/dev/input/" + tok);
+                                if (tok.startsWith("event")) into.add("/dev/input/" + tok);
                             }
                         }
                         name = ""; handlers = "";
@@ -1001,47 +1015,72 @@ final class DisplayMirror {
                     else if (line.startsWith("H: Handlers=")) handlers = line.substring(12).trim();
                 }
                 br.close();
-                if (paths.isEmpty()) {
+                if (extPaths.isEmpty() && phonePaths.isEmpty()) {
                     Thread.sleep(2500L);
                     continue;
                 }
-                StringBuilder cmd = new StringBuilder();
-                for (int k = 0; k < paths.size(); k++) {
-                    if (k > 0) cmd.append(" & ");
-                    cmd.append("cat ").append(paths.get(k));
+                System.out.println("smart crop: input watcher on " + extPaths
+                        + (phonePaths.isEmpty() ? "" : " + phone " + phonePaths));
+                Thread et = new Thread(() -> watchInput(extPaths, false), "oad-input-ext");
+                et.setDaemon(true);
+                et.start();
+                Thread pt = null;
+                if (!phonePaths.isEmpty()) {
+                    pt = new Thread(() -> watchInput(phonePaths, true), "oad-input-phone");
+                    pt.setDaemon(true);
+                    pt.start();
                 }
-                cmd.append(" & wait");
-                System.out.println("smart crop: input watcher on " + paths);
-                Process p = new ProcessBuilder("su", "-c", cmd.toString())
-                        .redirectErrorStream(true).start();
-                java.io.InputStream in = p.getInputStream();
-                byte[] buf = new byte[24 * 32];
-                int carry = 0;
-                while (true) {
-                    int n = in.read(buf, carry, buf.length - carry);
-                    if (n < 0) break;
-                    int total = carry + n;
-                    int off = 0;
-                    for (; off + 24 <= total; off += 24) {
-                        int type = (buf[off + 16] & 255) | ((buf[off + 17] & 255) << 8);
-                        int code = (buf[off + 18] & 255) | ((buf[off + 19] & 255) << 8);
-                        int val = (buf[off + 20] & 255) | ((buf[off + 21] & 255) << 8)
-                                | ((buf[off + 22] & 255) << 16) | (buf[off + 23] << 24);
-                        boolean motion = (type == 2 && (code == 0 || code == 1) && val != 0)
-                                || (type == 3 && (code == 0 || code == 53 || code == 54));
-                        if (motion) {
-                            lastCropMotionAt = android.os.SystemClock.uptimeMillis();
-                            wakeCropWorker();
-                        }
-                    }
-                    carry = total - off;
-                    if (carry > 0) System.arraycopy(buf, off, buf, 0, carry);
-                }
-                try { p.waitFor(); } catch (Throwable ignored) {}
+                et.join();
+                if (pt != null) pt.join();
             } catch (Throwable t) {
                 System.out.println("smart crop: input watcher error " + t);
             }
             try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
+        }
+    }
+
+    /**
+     * v20.11: reads raw input_event structs (24 bytes) from the given devices. The phone's
+     * own goodix touchscreen is only watched to retrigger the crop in mirror mode — there
+     * the user operates the phone directly, and a swipe changes the video aspect exactly
+     * like a swipe on the external touch screen does in TV mode.
+     */
+    private static void watchInput(java.util.List<String> paths, boolean phoneTouch) {
+        try {
+            StringBuilder cmd = new StringBuilder();
+            for (int k = 0; k < paths.size(); k++) {
+                if (k > 0) cmd.append(" & ");
+                cmd.append("cat ").append(paths.get(k));
+            }
+            cmd.append(" & wait");
+            Process p = new ProcessBuilder("su", "-c", cmd.toString())
+                    .redirectErrorStream(true).start();
+            java.io.InputStream in = p.getInputStream();
+            byte[] buf = new byte[24 * 32];
+            int carry = 0;
+            while (true) {
+                int n = in.read(buf, carry, buf.length - carry);
+                if (n < 0) break;
+                int total = carry + n;
+                int off = 0;
+                for (; off + 24 <= total; off += 24) {
+                    int type = (buf[off + 16] & 255) | ((buf[off + 17] & 255) << 8);
+                    int code = (buf[off + 18] & 255) | ((buf[off + 19] & 255) << 8);
+                    int val = (buf[off + 20] & 255) | ((buf[off + 21] & 255) << 8)
+                            | ((buf[off + 22] & 255) << 16) | (buf[off + 23] << 24);
+                    boolean motion = (type == 2 && (code == 0 || code == 1) && val != 0)
+                            || (type == 3 && (code == 0 || code == 53 || code == 54));
+                    if (motion && (!phoneTouch || "mirror".equals(mode))) {
+                        lastCropMotionAt = android.os.SystemClock.uptimeMillis();
+                        wakeCropWorker();
+                    }
+                }
+                carry = total - off;
+                if (carry > 0) System.arraycopy(buf, off, buf, 0, carry);
+            }
+            try { p.waitFor(); } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            System.out.println("smart crop: input watcher error " + t);
         }
     }
 
@@ -1068,13 +1107,21 @@ final class DisplayMirror {
             long physId = 0;
             int w = 0, h = 0;
             boolean need = false;
+            boolean mirrorMode = false;
             synchronized (LOCK) {
                 d = external();
                 if (d == null || dispState != DS_READY || readyDisplayId != d.id) {
                     clearCropStateLocked();
                     continue;
                 }
-                if (!fit || !hasFullscreenHint) {
+                // v20.11: mirror mode has no WindowChrome entries on display 23 (the
+                // picture is the phone screen mirrored by a SurfaceControl layer), so
+                // the TV-mode "a fullscreen task is up" hint is never set there. The
+                // mirror picture is the phone's own screen; let the detector inspect
+                // it whenever fit is on (the gain test still rejects anything that
+                // would not get bigger).
+                mirrorMode = "mirror".equals(mode);
+                if (!fit || (!hasFullscreenHint && !mirrorMode)) {
                     if (videoCropActive) clearVideoCropLocked(d);
                     continue;
                 }
@@ -1100,12 +1147,15 @@ final class DisplayMirror {
                 need = true;
             }
             if (!need) continue;
-            System.out.println("smart crop: detecting on display phys=" + physId + " " + w + "x" + h);
-            Rect r = VideoCropDetector.detect(physId, w, h);
+            System.out.println("smart crop: detecting on display phys=" + physId + " " + w + "x" + h
+                    + (mirrorMode ? " (mirror)" : ""));
+            Rect r = VideoCropDetector.detect(physId, w, h,
+                    mirrorMode ? VideoCropDetector.DARK_LIMIT_MIRROR : VideoCropDetector.DARK_LIMIT);
             synchronized (LOCK) {
                 Ext now = external();
                 if (now == null || now.id != d.id || now.physId != physId) continue;
-                if (!fit || !hasFullscreenHint || dispState != DS_READY || readyDisplayId != now.id) {
+                if (!fit || (!hasFullscreenHint && !"mirror".equals(mode))
+                        || dispState != DS_READY || readyDisplayId != now.id) {
                     resetProjectionLocked(now);
                     clearCropStateLocked();
                     continue;
@@ -1157,6 +1207,16 @@ final class DisplayMirror {
             // The overlay reports coordinates in the display's logical space.
             float nx = clamp((ex + 0.5f) / Math.max(1, d.w), 0f, 1f) * layerW;
             float ny = clamp((ey + 0.5f) / Math.max(1, d.h), 0f, 1f) * layerH;
+            // v20.11: under an active video crop the picture is drawn through the display
+            // projection (videoCrop -> videoDest) while taps still arrive in plain logical
+            // coordinates. Map the tap back through the projection before the mirror fit.
+            if (videoCropActive && !videoCrop.isEmpty() && !videoDest.isEmpty()
+                    && videoDest.width() > 0 && videoDest.height() > 0) {
+                float kx = (videoCrop.width() - 1) / (float) Math.max(1, videoDest.width() - 1);
+                float ky = (videoCrop.height() - 1) / (float) Math.max(1, videoDest.height() - 1);
+                nx = videoCrop.left + clamp((nx - videoDest.left) * kx, 0f, videoCrop.width() - 1);
+                ny = videoCrop.top + clamp((ny - videoDest.top) * ky, 0f, videoCrop.height() - 1);
+            }
             float rx = clamp((nx - dest.left) / Math.max(1, dest.width()), 0f, 1f);
             float ry = clamp((ny - dest.top) / Math.max(1, dest.height()), 0f, 1f);
             int px = Math.round(rx * (phoneW - 1));
@@ -1727,6 +1787,21 @@ final class DisplayMirror {
                 else {
                     Rect want = fitRect(ps.width, ps.height, layerW, layerH);
                     if (!want.equals(dest)) startPicture(d, ps);
+                }
+                if (need) {
+                    // v20.11: the phone rotated (e.g. Douyin landscape fullscreen) or the
+                    // picture was rebuilt: the old crop rect belongs to the old geometry.
+                    if (videoCropActive) {
+                        resetProjectionLocked(d);
+                        clearCropStateLocked();
+                    }
+                    if (fit) {
+                        cropWantDetect = true;
+                        cropNullRetries = 0;
+                        cropRetryAt = 0;
+                        startCropWorkerLocked();
+                        wakeCropWorker();
+                    }
                 }
             }
         } catch (Throwable t) {
