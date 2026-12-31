@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Context;
+import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
@@ -684,6 +685,14 @@ public class DexNotifications extends NotificationListenerService {
         String where = pkg + " (" + what + ")";
         try {
             Bundle options = LauncherActivity.notificationLaunchOptions(pkg);
+            int desktop = LauncherActivity.notificationDesktopDisplayId();
+            if (options != null && desktop > 0) {
+                // Broadcast/service trampolines ignore ActivityOptions and start their
+                // activity on the phone; the guard follows that task, moves it to the
+                // external desktop and restores the app's remembered window rect.
+                Rect bounds = LauncherActivity.notificationLaunchBounds(pkg);
+                return NotificationLaunchGuard.send(live, intent, pkg, what, options, desktop, bounds);
+            }
             if (options != null) {
                 intent.send(live, 0, null, null, null, null, options);
             } else {

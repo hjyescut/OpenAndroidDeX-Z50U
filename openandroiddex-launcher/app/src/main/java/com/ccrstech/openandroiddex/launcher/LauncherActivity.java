@@ -8407,6 +8407,25 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         }
     }
 
+    /** Display of the live OAD desktop, or -1 when there is no external desktop. */
+    static int notificationDesktopDisplayId() {
+        LauncherActivity desktop = liveDesktop();
+        if (desktop == null) return -1;
+        int id = desktop.displayId();
+        return id > 0 ? id : -1;
+    }
+
+    /** The freeform rect a notification-opened app should get on the desktop, or null. */
+    static Rect notificationLaunchBounds(String pkg) {
+        LauncherActivity desktop = liveDesktop();
+        if (desktop == null || pkg == null || pkg.isEmpty()) return null;
+        try {
+            return desktop.windowBoundsFor(pkg);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /** Never -1 in practice; a caller holding a detached view gets "leave it unset". */
     @Override
     public int displayId() {

@@ -515,6 +515,11 @@ final class WmClient {
         }
     }
 
+    /** Z50U: move a task that opened on the phone (e.g. a notification trampoline) to another display. */
+    boolean moveDisplay(int taskId, int displayId) {
+        return ok(request("MOVEDISPLAY " + taskId + " " + displayId));
+    }
+
     // ── the phone's screen as the desktop's touchpad — see DesktopPointer ──
 
     /**
