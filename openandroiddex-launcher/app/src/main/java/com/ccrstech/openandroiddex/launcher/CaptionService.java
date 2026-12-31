@@ -162,6 +162,16 @@ public final class CaptionService extends AccessibilityService {
         return true;
     }
 
+    /** Z50U v20.6: set a window's TNT-style display strategy through wmd. */
+    static boolean setWindowModePkg(String pkg, int mode) {
+        CaptionService s = live;
+        if (s == null || s.wm == null) return false;
+        int id = taskIdOfPkg(pkg);
+        if (id < 0) return false;
+        s.wm.post(() -> s.wm.windowMode(id, mode));
+        return true;
+    }
+
     /** Z50U v20.5.3: taskbar menu Close through wmd (no PC pump). */
     static boolean closePkg(String pkg) {
         CaptionService s = live;

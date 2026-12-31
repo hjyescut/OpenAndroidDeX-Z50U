@@ -81,6 +81,10 @@ final class WindowChrome {
     private static final int CAPTION_DP = 44;
     /** v9: live caption-bar height, adjustable from the launcher's Settings (28..64 dp). */
     private static volatile float captionDp = CAPTION_DP;
+    /** v20.6 (TNT-inspired): draw the title bar below the content as a larger touch strip. */
+    private static volatile boolean barAtBottom;
+    private static final float BOTTOM_BAR_MIN_DP = 56f;
+    private static final String BAR_BOTTOM_FILE = "/data/local/tmp/oadx-bar-bottom";
     private static final int TASKBAR_DP = 52;      // LauncherActivity.TASKBAR_DP
     // v10: where the launcher docked its desktop taskbar
     private static final int EDGE_BOTTOM = 0;
@@ -128,6 +132,13 @@ final class WindowChrome {
     /** Developer overlay display (2560x1440/213): WMS reports its tasks invisible while the phone is locked; still useful for automated tests. */
     private static boolean overlayTestDisplay;
     private static boolean paused;
+
+    // v20.6 (TNT-inspired): alignment guides shown while dragging / resizing a window.
+    private static final int SNAP_DP = 10;
+    private static final int GUIDE_NONE = Integer.MIN_VALUE;
+    private static GuideView guideV, guideH;
+    private static WindowManager.LayoutParams guideVLp, guideHLp;
+    private static boolean guideVShown, guideHShown;
 
     /** Last time the OAD desktop had to be pulled back over ZTE's stock secondary launcher. */
     private static long lastOadRestoreAt;
@@ -207,6 +218,7 @@ final class WindowChrome {
     static void init() {
         try {
             main = new Handler(Looper.getMainLooper());
+            try { barAtBottom = new java.io.File(BAR_BOTTOM_FILE).exists(); } catch (Throwable ignored) {}
             registerTaskObserverLocked();
             // ActivityThread.systemMain() in an app_process started as uid 2000 gives us
             // a system Context; com.android.shell's package context is what makes
@@ -288,18 +300,42 @@ final class WindowChrome {
      * the barPx band immediately above it instead of covering the top barPx of the app.
      */
     private static Rect maxRect() {
-        int top = workTop + barPx;
-        if (top > workBottom - 64) top = workTop;
-        return new Rect(workLeft, top, workRight, workBottom);
+        int top = contentMinTop();
+        int bottom = contentMaxBottom();
+        if (bottom - top < 64) {
+            top = workTop;
+            bottom = workBottom;
+        }
+        return new Rect(workLeft, top, workRight, bottom);
     }
 
     /** Lowest y a window's content may start at so its title bar stays inside the work area. */
     private static int contentMinTop() {
-        return Math.min(workBottom - 64, workTop + barPx);
+        int top = barAtBottom ? workTop : workTop + barPx;
+        if (top > workBottom - 64) top = workTop;
+        return top;
+    }
+
+    /** Highest y a window's content may end at so a bottom touch bar stays inside the work area. */
+    private static int contentMaxBottom() {
+        if (!barAtBottom) return workBottom;
+        int bottom = workBottom - barPx;
+        if (bottom < workTop + 64) bottom = workBottom;
+        return bottom;
     }
 
     private static Rect contentWork() {
-        return new Rect(workLeft, contentMinTop(), workRight, workBottom);
+        return new Rect(workLeft, contentMinTop(), workRight, contentMaxBottom());
+    }
+
+    private static int baseBarPx() {
+        return Math.max(28, Math.round(captionDp * density));
+    }
+
+    private static int effectiveBarPx() {
+        int px = baseBarPx();
+        if (barAtBottom) px = Math.max(px, Math.round(BOTTOM_BAR_MIN_DP * density));
+        return px;
     }
 
     /** Dock edge changed from Settings or a taskbar drag: move maximized windows immediately. */
@@ -334,6 +370,69 @@ final class WindowChrome {
         }
         log("taskbar edge=" + taskbarEdge + " work=" + workLeft + "," + workTop
                 + "-" + workRight + "," + workBottom);
+    }
+
+    /** v20.6: choose the top (keyboard/mouse) or bottom (touch, larger buttons) title bar. */
+    static void setBarBottom(boolean bottom) {
+        if (main == null) {
+            barAtBottom = bottom;
+            writeBarBottomFile(bottom);
+            return;
+        }
+        main.post(() -> setBarBottomLocked(bottom));
+    }
+
+    private static void writeBarBottomFile(boolean bottom) {
+        try {
+            java.io.File f = new java.io.File(BAR_BOTTOM_FILE);
+            if (bottom) {
+                java.io.FileOutputStream out = new java.io.FileOutputStream(f);
+                try { out.write('1'); } finally { out.close(); }
+            } else {
+                if (f.exists()) f.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void setBarBottomLocked(boolean bottom) {
+        if (barAtBottom == bottom) return;
+        barAtBottom = bottom;
+        writeBarBottomFile(bottom);
+        if (!enabled || display == null || windowManager == null) {
+            log("bar position=" + (bottom ? "bottom" : "top") + " (no live display yet)");
+            return;
+        }
+        DisplayMetrics dm = new DisplayMetrics();
+        display.getRealMetrics(dm);
+        density = dm.density > 0 ? dm.density : 1f;
+        barPx = effectiveBarPx();
+        computeWorkLocked(navBottomInsetLocked());
+        long now = SystemClock.uptimeMillis();
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (e.suppressed) continue;
+            if (e.fullscreen) {
+                layoutOverlays(e);
+                continue;
+            }
+            Rect want = new Rect(e.bounds);
+            boolean changed = fitIntoWorkArea(e, want);
+            if (e.maximized) {
+                want = maxRect();
+                changed = true;
+            }
+            if (changed && !want.equals(e.bounds)) {
+                e.ignorePollUntil = now + IGNORE_MS;
+                applyAnimated(e, want);
+            } else {
+                applyStrip(e, e.bounds, false);
+            }
+            layoutOverlays(e);
+            if (e.bar != null) e.bar.invalidate();
+        }
+        log("bar position=" + (bottom ? "bottom" : "top") + " barPx=" + barPx + " work="
+                + workLeft + "," + workTop + "-" + workRight + "," + workBottom);
     }
 
     /** Socket thread: enable chrome on the desktop display. */
@@ -391,6 +490,7 @@ final class WindowChrome {
                 removeViews(e);
             }
             for (Entry e : orphanEntries) removeViews(e);
+            removeGuides();
         }
         entries.clear();
         orphanEntries.clear();
@@ -432,7 +532,7 @@ final class WindowChrome {
         DisplayMetrics dm = new DisplayMetrics();
         display.getRealMetrics(dm);
         density = dm.density > 0 ? dm.density : 1f;
-        barPx = Math.max(28, Math.round(captionDp * density));
+        barPx = effectiveBarPx();
         computeWorkLocked(navBottomInsetLocked());
         long now = SystemClock.uptimeMillis();
         for (int i = 0; i < entries.size(); i++) {
@@ -560,7 +660,7 @@ final class WindowChrome {
             displayId = -1;
             return false;
         }
-        barPx = Math.max(28, Math.round(captionDp * density));
+        barPx = effectiveBarPx();
         edgePx = Math.max(10, Math.round(EDGE_DP * density));
         topEdgePx = Math.max(8, Math.round(TOP_EDGE_DP * density));
         cornerPx = Math.max(edgePx, Math.round(CORNER_DP * density));
@@ -610,6 +710,7 @@ final class WindowChrome {
         main.removeCallbacks(POLL);
         main.removeCallbacks(TASK_KICK);
         interaction = null;
+        removeGuides();
         clearAllStrips();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
@@ -637,6 +738,7 @@ final class WindowChrome {
         TaskbarShield.hide();
         paused = true;
         interaction = null;
+        removeGuides();
         clearAllStrips();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
@@ -724,7 +826,7 @@ final class WindowChrome {
         density = dens;
         realWidth = w;
         realHeight = h;
-        barPx = Math.max(28, Math.round(captionDp * density));
+        barPx = effectiveBarPx();
         edgePx = Math.max(10, Math.round(EDGE_DP * density));
         topEdgePx = Math.max(8, Math.round(TOP_EDGE_DP * density));
         cornerPx = Math.max(edgePx, Math.round(CORNER_DP * density));
@@ -799,6 +901,7 @@ final class WindowChrome {
             // the window under the finger. Never let that freeze reconciliation forever.
             log("dropping stale interaction task=" + (interaction.e != null ? interaction.e.taskId : -1));
             interaction = null;
+            hideGuides();
         }
         if (interaction != null) return;
 
@@ -1278,8 +1381,9 @@ final class WindowChrome {
             return e;
         }
 
-        boolean wasFullWork = e.bounds.left == workLeft && e.bounds.top == workTop
-                && e.bounds.right == workRight && e.bounds.bottom == workBottom;
+        boolean wasFullWork = e.bounds.equals(maxRect())
+                || (e.bounds.left == workLeft && e.bounds.top == workTop
+                    && e.bounds.right == workRight && e.bounds.bottom == workBottom);
         if (wasFullWork) {
             migrated = true;
             e.maximized = true;
@@ -1436,6 +1540,122 @@ final class WindowChrome {
             if (e != null) toggleMaximize(e);
             else log("togglemax: no entry task=" + taskId);
         });
+    }
+
+    /** v20.6 (TNT-inspired): window display strategies chosen from a taskbar tile's menu. */
+    static final int WINDOW_RESET = 0;       // default centred 68x72% window
+    static final int WINDOW_PHONE = 1;       // 9:19.5 tall phone-shaped window (86% height)
+    static final int WINDOW_SCALED = 2;      // same phone aspect, enlarged to full work height
+    static final int WINDOW_LANDSCAPE = 3;   // maximised landscape desktop window
+    static final int WINDOW_FULL = 4;        // true fullscreen
+
+    static void setWindowModeTask(int taskId, int mode) {
+        if (main == null) return;
+        main.post(() -> {
+            if (!enabled || paused || display == null) {
+                log("windowmode ignored: chrome not live task=" + taskId + " mode=" + mode);
+                return;
+            }
+            Entry e = entries.get(taskId);
+            if (e == null || e.suppressed || e.token == null) {
+                log("windowmode: no live entry task=" + taskId + " mode=" + mode);
+                return;
+            }
+            applyWindowMode(e, mode);
+        });
+    }
+
+    private static Rect centeredInWork(int w, int h) {
+        Rect a = contentWork();
+        w = Math.max(1, Math.min(w, a.width()));
+        h = Math.max(1, Math.min(h, a.height()));
+        int left = a.left + (a.width() - w) / 2;
+        int top = a.top + (a.height() - h) / 2;
+        return new Rect(left, top, left + w, top + h);
+    }
+
+    private static Rect phoneRatioRect(Entry e, float heightFraction) {
+        Rect a = contentWork();
+        int h = Math.max(64, Math.round(a.height() * heightFraction));
+        int w = Math.round(h * 9f / 19.5f);
+        int minW = Math.min(e.minW, a.width());
+        if (w < minW) {
+            w = minW;
+            h = Math.round(w * 19.5f / 9f);
+            if (h > a.height()) {
+                h = a.height();
+                w = Math.round(h * 9f / 19.5f);
+            }
+        }
+        return centeredInWork(w, h);
+    }
+
+    private static Rect scaledPhoneRect(Entry e) {
+        Rect a = contentWork();
+        float aspect = 9f / 19.5f;
+        if (!e.maximized && !e.fullscreen && e.bounds.height() > e.bounds.width() * 1.1f) {
+            aspect = (float) e.bounds.width() / e.bounds.height();
+        }
+        if (aspect <= 0f || aspect > 1f) aspect = 9f / 19.5f;
+        int h = a.height();
+        int w = Math.round(h * aspect);
+        if (w > a.width()) {
+            w = a.width();
+            h = Math.round(w / aspect);
+        }
+        if (w < e.minW) {
+            w = Math.min(a.width(), e.minW);
+            h = Math.min(a.height(), Math.round(w / aspect));
+        }
+        Rect r = centeredInWork(w, h);
+        fitIntoWorkArea(e, r);
+        return r;
+    }
+
+    private static Rect defaultWindowRect(Entry e) {
+        Rect a = contentWork();
+        int w = Math.max(e.minW, Math.round(a.width() * 0.68f));
+        w = Math.min(w, a.width());
+        int h = Math.max(e.minH, Math.round(a.height() * 0.72f));
+        h = Math.min(h, a.height());
+        return centeredInWork(w, h);
+    }
+
+    private static void applyWindowMode(Entry e, int mode) {
+        if (mode < WINDOW_RESET || mode > WINDOW_FULL) mode = WINDOW_RESET;
+        long now = SystemClock.uptimeMillis();
+        if (e.fullscreen && mode != WINDOW_FULL) exitFullscreen(e);
+        if (mode == WINDOW_FULL) {
+            if (!e.fullscreen) enterFullscreen(e);
+            log("windowmode task=" + e.taskId + " mode=full -> " + e.bounds.toShortString());
+            return;
+        }
+        Rect target;
+        if (mode == WINDOW_PHONE) {
+            e.maximized = false;
+            e.maxRestore = null;
+            target = phoneRatioRect(e, 0.86f);
+        } else if (mode == WINDOW_SCALED) {
+            e.maximized = false;
+            e.maxRestore = null;
+            target = scaledPhoneRect(e);
+        } else if (mode == WINDOW_LANDSCAPE) {
+            target = maxRect();
+            if (!e.maximized) {
+                e.maxRestore = new Rect(e.bounds);
+                e.maximized = true;
+            }
+        } else {
+            e.maximized = false;
+            e.maxRestore = null;
+            target = defaultWindowRect(e);
+        }
+        fitIntoWorkArea(e, target);
+        applyAnimated(e, target);
+        e.ignorePollUntil = now + IGNORE_MS;
+        if (e.bar != null) e.bar.invalidate();
+        log("windowmode task=" + e.taskId + " mode=" + mode + " max=" + e.maximized
+                + " -> " + e.bounds.toShortString());
     }
 
     /** v20.5.5: external keyboard ESC leaves an active OAD fullscreen window. */
@@ -1706,8 +1926,10 @@ final class WindowChrome {
         if (e.bar == null) return;
         Rect b = e.bounds;
         int w = Math.max(1, b.width());
-        int barY = b.top - barPx;
-        // Title bar sits immediately ABOVE the content rect (never on top of the app).
+        // Top mode: bar immediately ABOVE the content. Bottom (touch) mode: bar immediately
+        // BELOW the content, like TNT's thumb-reachable bottom title strip; contentWork()
+        // reserves the strip so it never overlaps the docked taskbar.
+        int barY = barAtBottom ? b.bottom : b.top - barPx;
         if (e.barLp.width != w || e.barLp.height != barPx
                 || e.barLp.x != b.left || e.barLp.y != barY) {
             e.barLp.width = w; e.barLp.height = barPx;
@@ -1721,19 +1943,18 @@ final class WindowChrome {
         int outer = Math.max(1, edgePx - inner);
         int maxX = Math.max(0, realWidth - edgePx);
         int maxY = Math.max(0, realHeight - edgePx);
-        int topY = barY;
-        int sideH = Math.max(1, b.bottom - topY);
+        // v20.6: side and bottom resize strips stay strictly INSIDE the app content
+        // bounds so they never sit on top of the title bar. Earlier strips straddled the
+        // bar edges; with the touch-friendly bottom bar (75 px tall) the bottom strip
+        // covered the whole bar and swallowed every button tap, and the right strip
+        // covered most of the close button on both layouts.
         int leftX = Math.max(0, Math.min(maxX, b.left - outer));
         int rightX = Math.max(0, Math.min(maxX, b.right - inner));
-        // v20.3: never let the bottom resize grip cross the docked taskbar strip.
-        // Tiled/freeform windows end at workBottom, so the old b.bottom - inner strip
-        // (edgePx tall) covered the upper ~18px of the taskbar and sat above
-        // OADTaskbarShield, swallowing clicks on the top half of tray icons. Clamp the
-        // grip inside the work area so the whole taskbar strip stays reachable.
         int maxBottomY = Math.max(0, Math.min(maxY, workBottom - edgePx));
-        int bottomY = Math.max(0, Math.min(maxBottomY, b.bottom - inner));
-        layoutEdge(e.leftEdge, e.leftLp, leftX, topY, edgePx, sideH, b.left - leftX);
-        layoutEdge(e.rightEdge, e.rightLp, rightX, topY, edgePx, sideH, b.right - rightX);
+        int bottomY = Math.max(0, Math.min(maxBottomY, b.bottom - edgePx));
+        int sideH = Math.max(1, b.height());
+        layoutEdge(e.leftEdge, e.leftLp, leftX, b.top, edgePx, sideH, b.left - leftX);
+        layoutEdge(e.rightEdge, e.rightLp, rightX, b.top, edgePx, sideH, b.right - rightX);
         layoutEdge(e.bottomEdge, e.bottomLp, b.left, bottomY, w, edgePx, b.bottom - bottomY);
     }
 
@@ -1933,13 +2154,16 @@ final class WindowChrome {
             // the window buttons, which read as overlapping ghost text.
             paint.setColor(0xFF1A1F29);
             Path path = new Path();
-            path.addRoundRect(0, 0, w, h,
-                    new float[]{r, r, r, r, 0, 0, 0, 0}, Path.Direction.CW);
+            float[] radii = barAtBottom
+                    ? new float[]{0, 0, 0, 0, r, r, r, r}
+                    : new float[]{r, r, r, r, 0, 0, 0, 0};
+            path.addRoundRect(0, 0, w, h, radii, Path.Direction.CW);
             canvas.drawPath(path, paint);
 
-            // hairline bottom border
+            // hairline on the edge touching the app content
             paint.setColor(0x33FFFFFF);
-            canvas.drawRect(0, h - 1, w, h, paint);
+            if (barAtBottom) canvas.drawRect(0, 0, w, 1, paint);
+            else canvas.drawRect(0, h - 1, w, h, paint);
 
             // drag grip on the left
             paint.setColor(0xB8FFFFFF);
@@ -2011,7 +2235,7 @@ final class WindowChrome {
                 float vx = event.getX(), vy = event.getY();
                 float bw = buttonWidth(w, h);
                 float bx0 = w - 4 * bw;
-                if (vx < bx0 && vy <= topEdgePx) {
+                if (!barAtBottom && vx < bx0 && vy <= topEdgePx) {
                     int type;
                     if (vx <= cornerPx) {
                         type = PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW;
@@ -2037,6 +2261,228 @@ final class WindowChrome {
         // Four buttons (min / max / fullscreen / close), leaving 1/5 of the bar as drag area
         // even on a minimum-width window.
         return Math.max(1f, Math.min(h, w / 5f));
+    }
+
+    // ── v20.6 (TNT-inspired): alignment guides + edge/window snapping ───────
+
+    /** Thin bright guide line drawn in its own non-touchable overlay window. */
+    private static final class GuideView extends View {
+        GuideView(Context c) { super(c); setWillNotDraw(false); }
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            Paint p = new Paint();
+            p.setColor(0xCC66B8FF);
+            canvas.drawRect(0, 0, w, h, p);
+        }
+    }
+
+    private static void ensureGuides() {
+        if (windowManager == null || displayContext == null) return;
+        if (guideV == null) {
+            try {
+                GuideView v = new GuideView(displayContext);
+                WindowManager.LayoutParams lp = makeLp(1, 1, -4, -4, "OADGuideV");
+                lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                windowManager.addView(v, lp);
+                guideV = v; guideVLp = lp; guideVShown = false;
+            } catch (Throwable t) { log("guideV add: " + t); }
+        }
+        if (guideH == null) {
+            try {
+                GuideView v = new GuideView(displayContext);
+                WindowManager.LayoutParams lp = makeLp(1, 1, -4, -4, "OADGuideH");
+                lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                windowManager.addView(v, lp);
+                guideH = v; guideHLp = lp; guideHShown = false;
+            } catch (Throwable t) { log("guideH add: " + t); }
+        }
+    }
+
+    private static void showGuides(int gx, int gy) {
+        if (gx == GUIDE_NONE && gy == GUIDE_NONE && !guideVShown && !guideHShown) return;
+        ensureGuides();
+        int thick = Math.max(2, Math.round(1.5f * density));
+        if (guideV != null && guideVLp != null && windowManager != null) {
+            try {
+                if (gx != GUIDE_NONE) {
+                    guideVLp.width = thick;
+                    guideVLp.height = Math.max(1, realHeight);
+                    guideVLp.x = Math.max(0, Math.min(realWidth - thick, gx - thick / 2));
+                    guideVLp.y = 0;
+                    windowManager.updateViewLayout(guideV, guideVLp);
+                    guideVShown = true;
+                } else if (guideVShown) {
+                    guideVLp.width = 1; guideVLp.height = 1; guideVLp.x = -4; guideVLp.y = -4;
+                    windowManager.updateViewLayout(guideV, guideVLp);
+                    guideVShown = false;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (guideH != null && guideHLp != null && windowManager != null) {
+            try {
+                if (gy != GUIDE_NONE) {
+                    guideHLp.width = Math.max(1, realWidth);
+                    guideHLp.height = thick;
+                    guideHLp.x = 0;
+                    guideHLp.y = Math.max(0, Math.min(realHeight - thick, gy - thick / 2));
+                    windowManager.updateViewLayout(guideH, guideHLp);
+                    guideHShown = true;
+                } else if (guideHShown) {
+                    guideHLp.width = 1; guideHLp.height = 1; guideHLp.x = -4; guideHLp.y = -4;
+                    windowManager.updateViewLayout(guideH, guideHLp);
+                    guideHShown = false;
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void hideGuides() { showGuides(GUIDE_NONE, GUIDE_NONE); }
+
+    private static void removeGuides() {
+        if (windowManager != null) {
+            if (guideV != null) { try { windowManager.removeViewImmediate(guideV); } catch (Throwable ignored) {} }
+            if (guideH != null) { try { windowManager.removeViewImmediate(guideH); } catch (Throwable ignored) {} }
+        }
+        guideV = null; guideH = null; guideVLp = null; guideHLp = null;
+        guideVShown = false; guideHShown = false;
+    }
+
+    /** Snap anchors collected from the work area and the other on-screen windows. */
+    private static final class Anchors {
+        int[] left, centerX, right, top, centerY, bottom;
+        int nl, nc, nr, nt, ncy, nb;
+    }
+
+    private static boolean snappable(Entry o, Entry self) {
+        if (o == null || o == self || o.taskId == self.taskId) return false;
+        if (o.suppressed || o.fullscreen || o.bar == null) return false;
+        return o.bounds.width() > 0 && o.bounds.height() > 0;
+    }
+
+    private static Anchors collectAnchors(Entry self) {
+        int n = entries.size();
+        Anchors a = new Anchors();
+        a.left = new int[1 + 2 * n]; a.centerX = new int[1 + n]; a.right = new int[1 + 2 * n];
+        a.top = new int[1 + 2 * n]; a.centerY = new int[1 + n]; a.bottom = new int[1 + 2 * n];
+        int cTop = contentMinTop(), cBottom = contentMaxBottom();
+        a.left[a.nl++] = workLeft;
+        a.centerX[a.nc++] = (workLeft + workRight) / 2;
+        a.right[a.nr++] = workRight;
+        a.top[a.nt++] = cTop;
+        a.centerY[a.ncy++] = (cTop + cBottom) / 2;
+        a.bottom[a.nb++] = cBottom;
+        for (int i = 0; i < entries.size(); i++) {
+            Entry o = entries.valueAt(i);
+            if (!snappable(o, self)) continue;
+            a.left[a.nl++] = o.bounds.left;
+            a.left[a.nl++] = o.bounds.right;       // side-by-side neighbour
+            a.centerX[a.nc++] = o.bounds.centerX();
+            a.right[a.nr++] = o.bounds.right;
+            a.right[a.nr++] = o.bounds.left;       // side-by-side neighbour
+            a.top[a.nt++] = o.bounds.top;
+            a.top[a.nt++] = o.bounds.bottom;       // stacked neighbour
+            a.centerY[a.ncy++] = o.bounds.centerY();
+            a.bottom[a.nb++] = o.bounds.bottom;
+            a.bottom[a.nb++] = o.bounds.top;       // stacked neighbour
+        }
+        return a;
+    }
+
+    /** Move snap: aligns left/centre/right and top/centre/bottom to edges and centres. */
+    private static void snapDrag(Entry self, Rect r, int[] out) {
+        int th = Math.max(8, Math.round(SNAP_DP * density));
+        Anchors a = collectAnchors(self);
+        int gx = GUIDE_NONE, gy = GUIDE_NONE;
+        int bestAbs = th + 1, bestDx = 0;
+        for (int i = 0; i < a.nl; i++) {
+            int d = a.left[i] - r.left, ad = Math.abs(d);
+            if (ad < bestAbs) { bestAbs = ad; bestDx = d; gx = a.left[i]; }
+        }
+        for (int i = 0; i < a.nc; i++) {
+            int d = a.centerX[i] - r.centerX(), ad = Math.abs(d);
+            if (ad < bestAbs) { bestAbs = ad; bestDx = d; gx = a.centerX[i]; }
+        }
+        for (int i = 0; i < a.nr; i++) {
+            int d = a.right[i] - r.right, ad = Math.abs(d);
+            if (ad < bestAbs) { bestAbs = ad; bestDx = d; gx = a.right[i]; }
+        }
+        if (gx != GUIDE_NONE && (r.left + bestDx < workLeft || r.right + bestDx > workRight)) {
+            gx = GUIDE_NONE; bestDx = 0;
+        }
+        if (gx != GUIDE_NONE) r.offset(bestDx, 0);
+
+        int cTop = contentMinTop(), cBottom = contentMaxBottom();
+        bestAbs = th + 1;
+        int bestDy = 0;
+        for (int i = 0; i < a.nt; i++) {
+            int d = a.top[i] - r.top, ad = Math.abs(d);
+            if (ad < bestAbs) { bestAbs = ad; bestDy = d; gy = a.top[i]; }
+        }
+        for (int i = 0; i < a.ncy; i++) {
+            int d = a.centerY[i] - r.centerY(), ad = Math.abs(d);
+            if (ad < bestAbs) { bestAbs = ad; bestDy = d; gy = a.centerY[i]; }
+        }
+        for (int i = 0; i < a.nb; i++) {
+            int d = a.bottom[i] - r.bottom, ad = Math.abs(d);
+            if (ad < bestAbs) { bestAbs = ad; bestDy = d; gy = a.bottom[i]; }
+        }
+        if (gy != GUIDE_NONE && (r.top + bestDy < cTop || r.bottom + bestDy > cBottom)) {
+            gy = GUIDE_NONE; bestDy = 0;
+        }
+        if (gy != GUIDE_NONE) r.offset(0, bestDy);
+        out[0] = gx; out[1] = gy;
+    }
+
+    /** Resize snap: only the edge being dragged is pulled to anchors. */
+    private static void snapResize(Entry self, Rect r, int mode, int[] out) {
+        boolean left = mode == M_LEFT || mode == M_TOP_LEFT || mode == M_BOTTOM_LEFT;
+        boolean right = mode == M_RIGHT || mode == M_TOP_RIGHT || mode == M_BOTTOM_RIGHT;
+        boolean top = mode == M_TOP || mode == M_TOP_LEFT || mode == M_TOP_RIGHT;
+        boolean bottom = mode == M_BOTTOM || mode == M_BOTTOM_LEFT || mode == M_BOTTOM_RIGHT;
+        int th = Math.max(8, Math.round(SNAP_DP * density));
+        Anchors a = collectAnchors(self);
+        int gx = GUIDE_NONE, gy = GUIDE_NONE;
+        int cTop = contentMinTop(), cBottom = contentMaxBottom();
+        if (left) {
+            int bestAbs = th + 1, bestCand = 0;
+            for (int i = 0; i < a.nl; i++) {
+                int c = a.left[i];
+                if (c < workLeft || c > workRight || r.right - c < self.minW) continue;
+                int ad = Math.abs(c - r.left);
+                if (ad < bestAbs) { bestAbs = ad; bestCand = c; }
+            }
+            if (bestAbs <= th) { r.left = bestCand; gx = bestCand; }
+        } else if (right) {
+            int bestAbs = th + 1, bestCand = 0;
+            for (int i = 0; i < a.nr; i++) {
+                int c = a.right[i];
+                if (c < workLeft || c > workRight || c - r.left < self.minW) continue;
+                int ad = Math.abs(c - r.right);
+                if (ad < bestAbs) { bestAbs = ad; bestCand = c; }
+            }
+            if (bestAbs <= th) { r.right = bestCand; gx = bestCand; }
+        }
+        if (top) {
+            int bestAbs = th + 1, bestCand = 0;
+            for (int i = 0; i < a.nt; i++) {
+                int c = a.top[i];
+                if (c < cTop || c > cBottom || r.bottom - c < self.minH) continue;
+                int ad = Math.abs(c - r.top);
+                if (ad < bestAbs) { bestAbs = ad; bestCand = c; }
+            }
+            if (bestAbs <= th) { r.top = bestCand; gy = bestCand; }
+        } else if (bottom) {
+            int bestAbs = th + 1, bestCand = 0;
+            for (int i = 0; i < a.nb; i++) {
+                int c = a.bottom[i];
+                if (c < cTop || c > cBottom || c - r.top < self.minH) continue;
+                int ad = Math.abs(c - r.bottom);
+                if (ad < bestAbs) { bestAbs = ad; bestCand = c; }
+            }
+            if (bestAbs <= th) { r.bottom = bestCand; gy = bestCand; }
+        }
+        out[0] = gx; out[1] = gy;
     }
 
     // ── touch handling ──────────────────────────────────────────────────────
@@ -2086,7 +2532,7 @@ final class WindowChrome {
                 if (idx < 0) idx = 0;
                 if (idx > 3) idx = 3;
                 d.button = idx + 1;
-            } else if (vy <= topEdgePx) {
+            } else if (!barAtBottom && vy <= topEdgePx) {
                 if (vx <= cornerPx) d.mode = M_TOP_LEFT;
                 else if (vx >= w - cornerPx) d.mode = M_TOP_RIGHT;
                 else d.mode = M_TOP;
@@ -2112,8 +2558,11 @@ final class WindowChrome {
                     Rect r = e.maxRestore != null ? new Rect(e.maxRestore) : defaultRestore(e);
                     fitIntoWorkArea(e, r);
                     int left = Math.round(rawX - r.width() / 2f);
-                    // Cursor is on the title bar; content starts half a bar below it.
-                    int top = Math.round(rawY + barPx / 2f);
+                    // Top bar: content starts half a bar below the pointer. Bottom bar:
+                    // content ends half a bar above the pointer.
+                    int top = barAtBottom
+                            ? Math.round(rawY - r.height() - barPx / 2f)
+                            : Math.round(rawY + barPx / 2f);
                     r.offsetTo(left, top);
                     fitIntoWorkArea(e, r);
                     e.maximized = false;
@@ -2126,18 +2575,24 @@ final class WindowChrome {
                 }
             }
             Rect r = new Rect(d.start);
+            int[] guides = new int[]{GUIDE_NONE, GUIDE_NONE};
             if (d.mode == M_DRAG) {
                 r.offset(Math.round(rawX - d.downX), Math.round(rawY - d.downY));
                 fitIntoWorkArea(e, r);
+                snapDrag(e, r, guides);
             } else {
                 resizeDelta(r, d.mode, rawX - d.downX, rawY - d.downY);
                 clampResize(e, r, d.mode);
+                snapResize(e, r, d.mode, guides);
+                clampResize(e, r, d.mode);
             }
+            showGuides(guides[0], guides[1]);
             applyLive(e, r);
             return true;
         }
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             interaction = null;
+            hideGuides();
             if (d.button != 0) {
                 bar.pressedButton = 0;
                 bar.invalidate();
@@ -2209,13 +2664,18 @@ final class WindowChrome {
                 d.started = true;
             }
             Rect r = new Rect(d.start);
+            int[] guides = new int[]{GUIDE_NONE, GUIDE_NONE};
             resizeDelta(r, d.mode, rawX - d.downX, rawY - d.downY);
             clampResize(e, r, d.mode);
+            snapResize(e, r, d.mode, guides);
+            clampResize(e, r, d.mode);
+            showGuides(guides[0], guides[1]);
             applyLive(e, r);
             return true;
         }
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             interaction = null;
+            hideGuides();
             if (d.started) {
                 e.maximized = false;
                 e.maxRestore = null;
@@ -2243,7 +2703,7 @@ final class WindowChrome {
         if (left) r.left = Math.min(Math.max(r.left, workLeft), r.right - e.minW);
         if (right) r.right = Math.max(Math.min(r.right, workRight), r.left + e.minW);
         if (top) r.top = Math.min(Math.max(r.top, minTop), r.bottom - e.minH);
-        if (bottom) r.bottom = Math.max(Math.min(r.bottom, workBottom), r.top + e.minH);
+        if (bottom) r.bottom = Math.max(Math.min(r.bottom, contentMaxBottom()), r.top + e.minH);
         // Whatever happens, never hand WindowManager an empty / inverted rect.
         if (r.right <= r.left) r.right = r.left + e.minW;
         if (r.bottom <= r.top) r.bottom = r.top + e.minH;

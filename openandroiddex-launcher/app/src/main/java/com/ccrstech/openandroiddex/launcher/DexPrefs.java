@@ -141,6 +141,9 @@ final class DexPrefs {
     /** Window title-bar (min/max/fullscreen/close strip) height in dp, sent to wmd. */
     static final String KEY_CAPTION_BAR_DP = "caption_bar_dp";
     static final int DEF_CAPTION_BAR_DP = 44;
+    /** v20.6 (TNT-inspired): bottom touch title bar with larger buttons instead of top bar. */
+    static final String KEY_CAPTION_BAR_BOTTOM = "caption_bar_bottom";
+    static final boolean DEF_CAPTION_BAR_BOTTOM = false;
 
     // ── Z50U v10: movable desktop taskbar ──
     /** "bottom" | "top" | "left" | "right" — screen edge the desktop taskbar docks to. */
@@ -572,6 +575,10 @@ final class DexPrefs {
     static int desktopTopDp(Context ctx) {
         int v = getInt(ctx, KEY_DESKTOP_TOP_DP, DEF_DESKTOP_TOP_DP);
         return Math.max(28, Math.min(96, v));
+    }
+
+    static boolean captionBarBottom(Context ctx) {
+        return getBool(ctx, KEY_CAPTION_BAR_BOTTOM, DEF_CAPTION_BAR_BOTTOM);
     }
 
     static int captionBarDp(Context ctx) {

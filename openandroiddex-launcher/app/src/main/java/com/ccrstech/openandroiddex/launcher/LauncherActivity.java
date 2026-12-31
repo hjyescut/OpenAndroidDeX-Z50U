@@ -1430,11 +1430,15 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 ? DexPrefs.taskbarEdgeName(DexPrefs.taskbarEdge(this)) : null;
         if (qsWm == null) qsWm = new WmClient();
         final WmClient client = qsWm;
+        final boolean bottom = DexPrefs.captionBarBottom(this);
         client.post(() -> {
             client.captionBar(dp);
-            // Only the external desktop owns the dock edge. The phone activity
-            // runs at boot too and must not overwrite the saved desktop dock.
-            if (edge != null) client.taskbarDock(edge);
+            // Only the external desktop owns the dock edge and bar position. The phone
+            // activity runs at boot too and must not overwrite the saved desktop state.
+            if (edge != null) {
+                client.captionBottom(bottom);
+                client.taskbarDock(edge);
+            }
         });
     }
 
@@ -8007,8 +8011,23 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     }
 
     private void showTaskbarAppMenu(View anchor, AppEntry app) {
+        // v20.6 (TNT-inspired): the tile menu doubles as the window-mode menu.
+        // 1 phone ratio, 2 proportional enlarge, 3 landscape fit, 4 full screen,
+        // 5 restore default window; 0/6/7 keep the original window actions.
+        // v20.6: the taskbar tile menu always opens as its own window on the external
+        // desktop. A PopupMenu is attached to the launcher window, which sits BELOW the
+        // app windows, so a long-press (or right-click that doesn't come through the
+        // shield) showed the menu half-hidden behind the very app it belongs to.
+        boolean prevMenuAsWindow = taskbarMenuAsWindow;
+        taskbarMenuAsWindow = true;
+        try {
         showTileMenu(anchor, new String[]{
                 getString(R.string.lx_maximize_restore),
+                "手机比例小窗",
+                "等比放大",
+                "横屏适配（最大化）",
+                "全屏显示",
+                "恢复默认窗口",
                 getString(R.string.lx_close_app),
                 getString(R.string.lx_app_info),
         }, pick -> {
@@ -8020,7 +8039,15 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 if (!CaptionService.toggleMaximisePkg(pkg)) {
                     RequestProvider.enqueue("window", pkg);
                 }
-            } else if (pick == 1) {
+            } else if (pick >= 1 && pick <= 4) {
+                if (!CaptionService.setWindowModePkg(pkg, pick)) {
+                    Toast.makeText(this, "窗口模式：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+                }
+            } else if (pick == 5) {
+                if (!CaptionService.setWindowModePkg(pkg, 0)) {
+                    Toast.makeText(this, "窗口模式：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+                }
+            } else if (pick == 6) {
                 // Same for Close: end the app task through wmd on-device; drop the
                 // icon immediately so the menu feels instant.
                 boolean closed = CaptionService.closePkg(pkg);
@@ -8032,6 +8059,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 openAppInfo(app);
             }
         });
+        } finally {
+            taskbarMenuAsWindow = prevMenuAsWindow;
+        }
     }
 
     private void openAppInfo(AppEntry app) {

@@ -616,6 +616,17 @@ final class WmClient {
         return r != null && r.startsWith("OK") ? r : null;
     }
 
+    /** v20.6: bottom touch title bar (true) or top keyboard/mouse bar (false). */
+    String captionBottom(boolean bottom) {
+        String r = requestLong("BARBOTTOM " + (bottom ? 1 : 0));
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
+    /** v20.6: TNT-inspired window display strategy (0 reset, 1 phone, 2 scaled, 3 landscape, 4 full). */
+    boolean windowMode(int taskId, int mode) {
+        return ok(request("WINDOWMODE " + taskId + " " + mode));
+    }
+
     /** v10: tell wmd which screen edge the desktop taskbar docks to. */
     String taskbarDock(String edge) {
         String r = requestLong("TASKBAR " + edge);

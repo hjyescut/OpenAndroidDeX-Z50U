@@ -2136,7 +2136,18 @@ public class SettingsActivity extends Activity {
                     DexPrefs.put(this, DexPrefs.KEY_CAPTION_BAR_DP, v);
                     showSection(SEC_WINDOWS, false);
                 });
-        note(barCard, "桌面顶栏高度控制外接屏桌面左上角标题、性能浮窗和图标网格的起始位置；窗口标题栏高度实时作用于外接屏上的所有 OAD 自由窗口。数值越小越紧凑，默认 56 / 44 dp。");
+        boolean barBottom = DexPrefs.captionBarBottom(this);
+        choiceRow(barCard, "▔", "标题栏置顶（键鼠）", "标题栏在窗口上方，适合鼠标快速点按，默认",
+                !barBottom, () -> {
+                    DexPrefs.put(this, DexPrefs.KEY_CAPTION_BAR_BOTTOM, false);
+                    showSection(SEC_WINDOWS, false);
+                });
+        choiceRow(barCard, "▁", "标题栏置底（触控，按钮更大）", "参考锤子 TNT：标题栏在窗口下方，至少 56dp 高、按钮更宽松，适合手指点按",
+                barBottom, () -> {
+                    DexPrefs.put(this, DexPrefs.KEY_CAPTION_BAR_BOTTOM, true);
+                    showSection(SEC_WINDOWS, false);
+                });
+        note(barCard, "桌面顶栏高度控制外接屏桌面左上角标题、性能浮窗和图标网格的起始位置；窗口标题栏高度实时作用于外接屏上的所有 OAD 自由窗口。数值越小越紧凑，默认 56 / 44 dp。标题栏置底为触控模式时会自动至少保持 56dp 高度，并让窗口内容避开底部标题栏与任务栏。");
 
         // v10: movable taskbar — dock to any screen edge like the Windows taskbar
         LinearLayout dockCard = card(body);

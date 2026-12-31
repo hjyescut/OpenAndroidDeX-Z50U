@@ -882,6 +882,14 @@ public final class WmDaemon {
                 return;
             }
 
+            case "WINDOWMODE": {
+                // v20.6: WINDOWMODE <task> <0 reset|1 phone|2 scaled|3 landscape|4 full>
+                if (a.length < 3) { out.println("ERR usage: WINDOWMODE <task> <mode>"); return; }
+                WindowChrome.setWindowModeTask(i(a, 1), i(a, 2));
+                out.println("OK");
+                return;
+            }
+
             case "EXITFULL": {
                 // v20.5.5: external keyboard ESC routed here by CaptionService's key filter.
                 WindowChrome.exitFullscreenActive();
@@ -1265,6 +1273,13 @@ public final class WmDaemon {
                 }
                 WindowChrome.setCaptionDp(i(a, 1));
                 out.println("OK " + i(a, 1));
+                return;
+            }
+
+            case "BARBOTTOM": {
+                // v20.6: BARBOTTOM 1|0 — bottom touch title bar instead of top keyboard/mouse bar.
+                WindowChrome.setBarBottom(a.length > 1 && !"0".equals(a[1]));
+                out.println("OK");
                 return;
             }
 
