@@ -155,6 +155,8 @@ final class WindowChrome {
     private static int taskKickCount;
     /** v16: whether the desktop launcher is the topmost visible root task on the display. */
     private static boolean desktopWasOnTop;
+    /** v19: task currently allowed to own chrome overlays; -1 when none/desktop. */
+    private static int chromeOwnerTask = -1;
     /** v17: chrome was active before a hotplug invalidated its display; re-arm when ready. */
     private static boolean resumeAfterReplug;
 
@@ -376,6 +378,7 @@ final class WindowChrome {
         windowManager = null;
         displayId = -1;
         desktopWasOnTop = false;
+        chromeOwnerTask = -1;
         reflowUntil = 0;
         interaction = null;
         if (wasEnabled || oldEntries > 0 || oldOrphans > 0) {
@@ -543,6 +546,7 @@ final class WindowChrome {
         resumeAfterReplug = false;
         interaction = null;
         desktopWasOnTop = false;
+        chromeOwnerTask = -1;
         entries.clear();
         strippedIds.clear();
         closingUntil.clear();
@@ -577,6 +581,7 @@ final class WindowChrome {
         displayId = -1;
         paused = false;
         desktopWasOnTop = false;
+        chromeOwnerTask = -1;
     }
 
     /** Remove all chrome while the display is off or the phone is on its keyguard. */
@@ -593,6 +598,7 @@ final class WindowChrome {
         strippedIds.clear();
         closingUntil.clear();
         desktopWasOnTop = false;
+        chromeOwnerTask = -1;
     }
 
     /** v16: retry overlays that WindowManager refused to detach earlier (never leak handles). */
@@ -757,21 +763,29 @@ final class WindowChrome {
         Set<Integer> present = new HashSet<>();
         for (Wm.TaskRec t : tasks) present.add(t.taskId);
 
-        // v16: the launcher task is an opaque, full-display window. When it is the first
+        // v16/v19: the launcher task is an opaque, full-display window. When it is the first
         // visible root task (top-to-bottom order verified by LIST/dumpsys), any still-listed
         // background app is behind it: its caption bar must be down even if MyOS leaves the
-        // app's TaskInfo visible for a transition or a stale drawer state. This is the
-        // ground-truth guard that removes the OADChrome overlay left above the desktop.
-        boolean desktopOnTop = false;
+        // app's TaskInfo visible for a transition or a stale drawer state. In general only the
+        // frontmost task may own trusted-overlay chrome: overlays from a background freeform
+        // task sit ABOVE the foreground app (including its system dialogs) and swallow taps.
+        Wm.TaskRec frontTask = null;
         for (Wm.TaskRec t : tasks) {
             if (!t.visible) continue;
-            desktopOnTop = isDesktopTask(t);
+            frontTask = t;
             break;
         }
+        boolean desktopOnTop = frontTask != null && isDesktopTask(frontTask);
+        int desiredOwner = (frontTask != null && !desktopOnTop) ? frontTask.taskId : -1;
         if (desktopOnTop != desktopWasOnTop) {
             desktopWasOnTop = desktopOnTop;
             if (desktopOnTop) log("chrome suppressed: desktop on top");
             else log("chrome active: desktop behind");
+        }
+        if (desiredOwner != chromeOwnerTask) {
+            log("chrome owner " + chromeOwnerTask + " -> " + desiredOwner
+                    + (desktopOnTop ? " (desktop on top)" : ""));
+            chromeOwnerTask = desiredOwner;
         }
 
         // v11: reconcile by the UNION of entries and strippedIds, not strippedIds alone.
@@ -806,15 +820,23 @@ final class WindowChrome {
             }
         }
 
-        // v16: desktop is on top. Take down every app-chrome window while keeping its
-        // Entry as a suppressed state holder (fullscreen/maximized/bounds/token survive
-        // a trip to the desktop). Even if a task still claims visible=true, its chrome
-        // stays down until it is the top visible task again; that makes home/drawer/
-        // close transitions idempotent and stops OADChromeBar lingering over the desktop.
-        if (desktopOnTop) {
+        // v16/v19: keep chrome only for the foreground task. Background app overlays are
+        // trusted, high-z windows: if left in place they cover the foreground app's content
+        // and system dialogs and intercept their touches. Keep the Entry as the state holder
+        // so fullscreen/maximized/bounds survive until this task is frontmost again.
+        {
             int hidden = 0, pending = 0;
             for (int i = 0; i < entries.size(); i++) {
                 Entry e = entries.valueAt(i);
+                if (desiredOwner > 0 && e.taskId == desiredOwner) continue;
+                // v19.2: a background fullscreen task would stay a full-display sheet
+                // behind the foreground window, hiding the desktop/taskbar and every
+                // window below it. Leave fullscreen when the task loses foreground so
+                // it becomes an ordinary freeform window again.
+                if (e.fullscreen) {
+                    exitFullscreen(e);
+                    log("chrome auto-exit fullscreen task=" + e.taskId + " for owner=" + desiredOwner);
+                }
                 boolean hadViews = e.bar != null || e.leftEdge != null || e.rightEdge != null
                         || e.bottomEdge != null || e.fullExit != null;
                 if (!hadViews) {
@@ -823,14 +845,14 @@ final class WindowChrome {
                 }
                 if (!removeViews(e)) {
                     pending++;
-                    logThrottled("desktop cleanup retry task=" + e.taskId);
+                    logThrottled("behind cleanup retry task=" + e.taskId);
                     continue;
                 }
                 e.suppressed = true;
                 hidden++;
             }
             if (hidden > 0 || pending > 0) {
-                log("chrome desktop-on-top suppressed views=" + hidden
+                log("chrome suppressed owner=" + desiredOwner + " views=" + hidden
                         + " pending=" + pending + " kept=" + entries.size());
             }
         }
@@ -861,7 +883,14 @@ final class WindowChrome {
                 if (oldDesktop != null && removeViews(oldDesktop)) entries.remove(t.taskId);
                 continue;
             }
-            if (desktopOnTop) continue;     // covered by the desktop: no app chrome at all
+            if (desktopOnTop) {             // covered by the desktop: no app chrome at all
+                autoExitFullscreenIfNeeded(t, now);
+                continue;
+            }
+            if (desiredOwner > 0 && t.taskId != desiredOwner) {
+                autoExitFullscreenIfNeeded(t, now);
+                continue;
+            }
             boolean eligible = (t.visible || overlayTestDisplay) && t.windowingMode == 5;
             if (!eligible) {
                 Entry old = entries.get(t.taskId);
@@ -911,6 +940,30 @@ final class WindowChrome {
             layoutOverlays(e);
         }
         applyReflowLocked(now);
+    }
+
+    /**
+     * v19.2: a fullscreen task in the background would still cover the whole display
+     * behind the foreground window (hiding the desktop/taskbar and all lower windows).
+     * Restore it to an ordinary freeform window. Handles tasks with no Entry yet, e.g.
+     * a fullscreen app that was already open across a wmd restart while another app
+     * owns the foreground chrome.
+     */
+    private static void autoExitFullscreenIfNeeded(Wm.TaskRec t, long now) {
+        if (!t.visible || t.windowingMode != 5) return;
+        Entry e = entries.get(t.taskId);
+        if (e == null) {
+            boolean covers = t.bounds.left <= 0 && t.bounds.top <= 0
+                    && t.bounds.right >= realWidth && t.bounds.bottom >= realHeight;
+            if (!covers) return;
+            e = newEntry(t, now);
+            entries.put(t.taskId, e);
+        }
+        if (!e.fullscreen) return;
+        exitFullscreen(e);
+        boolean removed = removeViews(e);
+        e.suppressed = true;
+        log("chrome auto-exit fullscreen task=" + t.taskId + " removed=" + removed);
     }
 
     /** While a TV reflow is armed keep full-area/video windows filling the new work area. */
