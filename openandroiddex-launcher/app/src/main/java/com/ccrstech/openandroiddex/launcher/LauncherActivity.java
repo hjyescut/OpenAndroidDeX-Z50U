@@ -8186,6 +8186,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 pinLabel,
                 "关闭其它应用",
                 "横屏小窗（19.5:9）",
+                "外接屏旋转 0°（正向）",
+                "外接屏旋转 90°",
+                "外接屏旋转 180°",
+                "外接屏旋转 270°",
         }, pick -> {
             String pkg = app.component.getPackageName();
             if (pick == 0) {
@@ -8206,6 +8210,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 if (!CaptionService.setWindowModePkg(pkg, 5)) {
                     Toast.makeText(this, "窗口模式：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
                 }
+            } else if (pick >= 11 && pick <= 14) {
+                // v20.14: whole external display rotation (display-level, not this window).
+                final int deg = (pick - 11) * 90;
+                if (qsWm == null) qsWm = new WmClient();
+                final WmClient rotClient = qsWm;
+                rotClient.post(() -> rotClient.tvRot(deg));
+                Toast.makeText(this, "外接屏旋转 " + deg + "°", Toast.LENGTH_SHORT).show();
             } else if (pick == 6) {
                 // Same for Close: end the app task through wmd on-device; drop the
                 // icon immediately so the menu feels instant.

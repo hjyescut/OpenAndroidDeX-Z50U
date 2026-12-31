@@ -699,6 +699,13 @@ final class WmClient {
         return r != null && r.startsWith("OK ") ? r : null;
     }
 
+
+    /** v20.14: whole external display rotation (0/90/180/270 degrees). */
+    String tvRot(int deg) {
+        String r = requestLong("TVROT " + deg);
+        return r != null && r.startsWith("OK ") ? r : null;
+    }
+
     boolean mirrorTouch(int want, int x, int y) {
         return ok(request("MIRRORTOUCH " + want + " " + x + " " + y));
     }

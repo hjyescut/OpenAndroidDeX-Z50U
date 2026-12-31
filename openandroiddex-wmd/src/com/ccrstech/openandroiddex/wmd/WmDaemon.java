@@ -1453,6 +1453,26 @@ public final class WmDaemon {
                 return;
             }
 
+            case "TVROT": {
+                // v20.14: TVROT <0|90|180|270|free> — whole external display rotation
+                // (wm user-rotation -d <ext> lock N). Display-level, not per window.
+                if (a.length < 2) { out.println("ERR usage: TVROT <0|90|180|270|free>"); return; }
+                int trotExt = DisplayMirror.externalId();
+                if (trotExt < 0) { out.println("ERR no external display"); return; }
+                String tv = a[1].toLowerCase();
+                if ("free".equals(tv)) {
+                    WmDaemon.sh("wm user-rotation -d " + trotExt + " free");
+                    out.println("OK free");
+                } else {
+                    int deg;
+                    try { deg = Integer.parseInt(tv); } catch (Throwable t) { out.println("ERR bad degree"); return; }
+                    int rot = ((deg / 90) % 4 + 4) % 4;
+                    WmDaemon.sh("wm user-rotation -d " + trotExt + " lock " + rot);
+                    out.println("OK " + (rot * 90));
+                }
+                return;
+            }
+
             case "MIRRORTOUCH": {
                 // MIRRORTOUCH <want 0|1> <extX> <extY>
                 if (a.length < 4) {
