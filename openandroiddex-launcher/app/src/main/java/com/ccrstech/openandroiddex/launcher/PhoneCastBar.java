@@ -113,6 +113,8 @@ final class PhoneCastBar {
     private TextView focusExt;
     private TextView appView;
     private TextView castBtn;
+    /** v20.12: the 窗口 / 最大化 / 全屏 chips shown under the cast button. */
+    private LinearLayout castModeRow;
     private TextView extAppView;
     private TextView pullBtn;
     private TextView burnStateView;
@@ -709,6 +711,7 @@ final class PhoneCastBar {
         menuRoot = null;
         stateView = modeTv = modeMirror = fitBtn = resBtn = dpiBtn = null;
         focusNow = focusPhone = focusExt = appView = castBtn = extAppView = pullBtn = null;
+        castModeRow = null;
         burnStateView = burnShadeBtn = burnPanelBtn = burnAutoBtn = null;
         resDrop = dpiDrop = null;
         resChips.clear();
@@ -865,11 +868,25 @@ final class PhoneCastBar {
         appView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         appView.setPadding(0, dp(2), 0, dp(4));
         panel.addView(appView);
-        castBtn = chipView(phoneCtx, "把当前手机 App 投到外接屏（最大化）", this::castCurrentApp);
+        castBtn = chipView(phoneCtx, "把当前手机 App 投到外接屏…（选 窗口 / 最大化 / 全屏）", this::showCastModes);
         LinearLayout castRow = row();
         castRow.addView(castBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         panel.addView(castRow);
+        castModeRow = new LinearLayout(phoneCtx);
+        castModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        castModeRow.setVisibility(View.GONE);
+        String[] modeLabels = {"窗口", "最大化", "全屏"};
+        String[] modeIds = {"window", "max", "full"};
+        for (int k = 0; k < modeIds.length; k++) {
+            final String mode = modeIds[k];
+            TextView b = chipView(phoneCtx, modeLabels[k], () -> castCurrentApp(mode));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.rightMargin = dp(6);
+            castModeRow.addView(b, lp);
+        }
+        panel.addView(castModeRow);
 
         extAppView = new TextView(phoneCtx);
         extAppView.setTextColor(DIM);
@@ -1533,14 +1550,23 @@ final class PhoneCastBar {
         });
     }
 
-    private void castCurrentApp() {
+    /** v20.12: show the 窗口 / 最大化 / 全屏 choices for the cast button. */
+    private void showCastModes() {
+        if (castModeRow == null) return;
+        castModeRow.setVisibility(castModeRow.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+        armMenuAutoHide();
+    }
+
+    private void castCurrentApp(String mode) {
         final String pkg = phonePkg;
         if (pkg == null) {
             toast("请先在手机上打开要投送的 App");
             return;
         }
+        final String m = (mode == null || mode.isEmpty()) ? "max" : mode;
         final String label = phoneLabel == null ? pkg : phoneLabel;
-        toast("正在把 " + label + " 投到外接屏并最大化…");
+        toast("正在把 " + label + (m.equals("full") ? " 投到外接屏并全屏…"
+                : m.equals("window") ? " 投到外接屏（窗口）…" : " 投到外接屏并最大化…"));
         wm.post(() -> {
             String r = wm.castApp(pkg);
             String castState = wm.castState();
@@ -1550,7 +1576,7 @@ final class PhoneCastBar {
                     removeMirrorOverlay();
                     CastState s = CastState.parse(castState);
                     if (s != null) applyState(s);
-                    LauncherActivity.castAppFromPhone(pkg);
+                    LauncherActivity.castAppFromPhone(pkg, m);
                     hideMenu();
                 } else {
                     toast("投屏失败：" + (r == null ? "wmd 未响应" : r));

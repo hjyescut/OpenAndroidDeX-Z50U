@@ -267,6 +267,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private static WeakReference<LauncherActivity> live;
     /** Z50U: package waiting for the desktop activity to finish starting. */
     private static String queuedCastPkg;
+    /** v20.12: its cast mode: window | max | full. */
+    private static String queuedCastMode;
 
     static boolean hasLiveDesktop() {
         return liveDesktop() != null;
@@ -274,13 +276,20 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
     /** Z50U: phone-side "cast this app to TV" entry (CaptionService / overlay menu). */
     static void castAppFromPhone(String pkg) {
+        castAppFromPhone(pkg, "max");
+    }
+
+    /** v20.12: cast the phone foreground app to the TV display as a window, maximised or fullscreen. */
+    static void castAppFromPhone(String pkg, String mode) {
         if (pkg == null || pkg.isEmpty()) return;
+        final String m = (mode == null || mode.isEmpty()) ? "max" : mode;
         LauncherActivity d = liveDesktop();
         if (d == null) {
             queuedCastPkg = pkg;
+            queuedCastMode = m;
             return;
         }
-        d.runOnUiThread(() -> d.openCastApp(pkg));
+        d.runOnUiThread(() -> d.openCastApp(pkg, m));
     }
 
     private static LauncherActivity liveDesktop() {
@@ -989,8 +998,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         loadApps();
         if (queuedCastPkg != null) {
             final String pkg = queuedCastPkg;
+            final String qm = queuedCastMode == null ? "max" : queuedCastMode;
             queuedCastPkg = null;
-            handler.post(() -> openCastApp(pkg));
+            queuedCastMode = null;
+            handler.post(() -> openCastApp(pkg, qm));
         }
         IntentFilter filter = new IntentFilter(ACTION_RUNNING);
         if (android.os.Build.VERSION.SDK_INT >= 33) {
@@ -8901,7 +8912,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     }
 
     /** Z50U: fetch the launchable entry for a package and open it maximized on the TV display. */
-    private void openCastApp(String pkg) {
+    private void openCastApp(String pkg, String mode) {
         PackageManager pm = getPackageManager();
         AppEntry entry = null;
         for (AppEntry a : allApps) {
@@ -8947,9 +8958,28 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 if (isFinishing() || isDestroyed()) return;
                 Runnable launch = () -> {
                     if (isFinishing() || isDestroyed()) return;
-                    startWindowed(targetEntry, true, true);
+                    final boolean asWindow = "window".equals(mode);
+                    final boolean asFull = "full".equals(mode);
+                    startWindowed(targetEntry, !asWindow, true);
+                    if (asFull) {
+                        // v20.12: fullscreen = the OAD chrome fullscreen mode (WINDOWMODE 4);
+                        // the chrome attaches to the new task a moment after it starts, so
+                        // try a few times until the task is tracked.
+                        final int[] tries = {0};
+                        final Runnable[] arm = new Runnable[1];
+                        arm[0] = () -> {
+                            if (isFinishing() || isDestroyed() || tries[0] >= 8) return;
+                            tries[0]++;
+                            if (!CaptionService.setWindowModePkg(pkg, 4)) {
+                                handler.postDelayed(arm[0], 500);
+                            }
+                        };
+                        handler.postDelayed(arm[0], 700);
+                    }
                     String label = String.valueOf(targetEntry.label);
-                    String note = video ? "已最大化并开启智能去黑边" : "已最大化到外接屏";
+                    String how = asWindow ? "以窗口" : (asFull ? "全屏" : "最大化");
+                    String note = video ? ("已" + how + "投到外接屏并开启智能去黑边")
+                            : ("已" + how + "投到外接屏");
                     // MyOS 13 rejects TYPE_ACCESSIBILITY_OVERLAY windows on the external display
                     // (WMS BadTokenException), so the confirmation shown ON the TV is this Toast
                     // from the external-display LauncherActivity; it is the maximize/video-fit hint.
