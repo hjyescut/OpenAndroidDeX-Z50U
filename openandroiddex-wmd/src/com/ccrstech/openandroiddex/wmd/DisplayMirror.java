@@ -4,6 +4,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.os.IBinder;
 import android.os.SystemClock;
 import android.view.Display;
 import android.view.MotionEvent;
@@ -29,12 +30,10 @@ final class DisplayMirror {
 
     private static final Object LOCK = new Object();
     private static final int MIRROR_LAYER_Z = 100_000;
-    /** Scale applied by the video overscan ("去黑边") toggle. 112/128 ≈ 0.875. */
-    private static final int FIT_NUM = 112;
-    private static final int FIT_DEN = 128;
 
     private static final class Ext {
         int id, w, h, pw, ph, density, layerStack, rotation;
+        long physId;
 
         @Override
         public String toString() {
@@ -43,7 +42,28 @@ final class DisplayMirror {
     }
 
     private static String mode = "tv";
-    private static boolean fit;
+    private static boolean fit;                 // user wants smart video de-letterbox
+    private static boolean videoCropActive;     // SurfaceFlinger projection is currently cropped
+    private static final Rect videoCrop = new Rect();   // source rect in logical layerStack pixels
+    private static final Rect videoDest = new Rect();   // destination rect in physical panel pixels
+    private static volatile Rect videoCropView;          // lock-free copy for WindowChrome overlays
+    private static long videoCropSeq;
+    private static long videoCropDoneSeq = -1;
+    private static volatile boolean cropWantDetect;
+    private static volatile boolean hasFullscreenHint;
+    private static final Object CROP_LOCK = new Object();
+    private static boolean cropWorkerStarted;
+    private static boolean cropWake;
+    private static volatile long cropEventSeq;
+    private static volatile long lastCropMotionAt;
+    private static volatile long cropAppliedAt;
+    private static volatile int cropFullTaskId = -1;
+    private static int cropNullRetries;
+    private static long cropRetryAt;
+    private static long cropInnerVerifyAt;
+    private static int cropInnerVerifyLeft;
+    private static boolean inputWatchStarted;
+    private static int lastProjectionResetFor = -1;
     private static int baseW, baseH;             // 0 = display's own size
     private static Ext activeExt;
     private static SurfaceControl layer;
@@ -75,6 +95,7 @@ final class DisplayMirror {
         int tries;
         boolean relaunched;
         boolean boundsApplied;
+        boolean fullscreen;
         final Rect bounds = new Rect();
         int windowingMode;
     }
@@ -200,7 +221,19 @@ final class DisplayMirror {
                 }
             } catch (Throwable ignored) {
             }
-            if (best == null || (long) e.w * e.h > (long) best.w * best.h) best = e;
+            if (best == null || (long) e.w * e.h > (long) best.w * best.h) {
+                try {
+                    Object uid = Refl.field(info, "uniqueId");
+                    if (uid instanceof String) {
+                        String s = (String) uid;
+                        int p = s.lastIndexOf(':');
+                        if (p >= 0) e.physId = Long.parseLong(s.substring(p + 1));
+                    }
+                } catch (Throwable ignored) {
+                    e.physId = 0;
+                }
+                best = e;
+            }
         }
         return best;
     }
@@ -244,7 +277,14 @@ final class DisplayMirror {
             b.append(" dstate=").append(stateName(dispState))
                     .append(" dgen=").append(dispGen)
                     .append(" dseq=").append(dispSeq)
-                    .append(" did=").append(readyDisplayId);
+                    .append(" did=").append(readyDisplayId)
+                    .append(" cropActive=").append(videoCropActive ? 1 : 0)
+                    .append(" crop=").append(videoCropActive
+                            ? videoCrop.left + "," + videoCrop.top + "," + videoCrop.right + "," + videoCrop.bottom
+                            : "-")
+                    .append(" cropDest=").append(videoCropActive
+                            ? videoDest.left + "," + videoDest.top + "," + videoDest.right + "," + videoDest.bottom
+                            : "-");
             return b.toString();
         }
     }
@@ -590,6 +630,7 @@ final class DisplayMirror {
                         + " state=" + stateName(dispState);
             }
             if ("mirror".equals(want)) {
+                if (videoCropActive) clearVideoCropLocked(d);
                 AppKeepAlive.releaseAll("mirror_mode");
                 ensureLauncher(d);
                 PhoneScreen ps = PhoneScreen.now();
@@ -683,18 +724,20 @@ final class DisplayMirror {
     }
 
     private static void applyLogicalSize(Ext d) {
-        snapshotExternalApps(d.id);
+        snapshotExternalApps(d);
         int w = baseW, h = baseH;
         if (w <= 0 || h <= 0) {
             WmDaemon.sh("wm size reset -d " + d.id);
             return;
         }
+        // Video de-letterbox no longer shrinks the logical display (old fixed 12.5%
+        // overscan made every app relayout and did not target the video at all).
+        // It is now a SurfaceFlinger projection crop applied by the smart crop worker.
+        clearVideoCropLocked(d);
         if (fit) {
-            w = Math.max(320, w * FIT_NUM / FIT_DEN);
-            h = Math.max(240, h * FIT_NUM / FIT_DEN);
-            // Keep even numbers: some HDMI sinks reject odd modes.
-            w &= ~1;
-            h &= ~1;
+            cropWantDetect = true;
+            startCropWorkerLocked();
+            wakeCropWorker();
         }
         // Android's wm parser wants the value BEFORE -d: `wm size WxH -d ID`.
         WmDaemon.sh("wm size " + w + "x" + h + " -d " + d.id);
@@ -711,7 +754,7 @@ final class DisplayMirror {
                 return "ERR app_start_timeout: display_not_ready id=" + d.id
                         + " state=" + stateName(dispState);
             }
-            snapshotExternalApps(d.id);
+            snapshotExternalApps(d);
             if (dpi <= 0) {
                 WmDaemon.sh("wm density reset -d " + d.id);
             } else {
@@ -737,15 +780,365 @@ final class DisplayMirror {
             }
             fit = on;
             if (baseW <= 0 || baseH <= 0) {
-                // Remember the display's current logical size as the base so
-                // turning overscan off can restore it.
                 baseW = d.w;
                 baseH = d.h;
             }
-            applyLogicalSize(d);
-            WindowChrome.armTvReflow(on);
-            markLayoutPendingLocked("tvfit");
+            videoCropSeq++;
+            videoCropDoneSeq = -1;
+            if (!on) {
+                cropWantDetect = false;
+                clearVideoCropLocked(d);
+                return stateLine();
+            }
+            // Smart crop: do not touch wm size/density. The worker captures the
+            // full logical frame, finds black bars / flat UI bars, then maps the
+            // video rectangle through SurfaceFlinger's display projection.
+            if (videoCropActive) {
+                resetProjectionLocked(d);
+                clearCropStateLocked();
+            }
+            cropNullRetries = 0;
+            cropRetryAt = 0;
+            cropWantDetect = true;
+            startCropWorkerLocked();
+            wakeCropWorker();
             return stateLine();
+        }
+    }
+
+    /** Called by WindowChrome when any OAD fullscreen video task appears/disappears or changes. */
+    static void onFullscreenChanged(boolean has, int taskId) {
+        boolean taskChanged = has && taskId != cropFullTaskId;
+        if (hasFullscreenHint == has && !taskChanged) return;
+        hasFullscreenHint = has;
+        cropFullTaskId = has ? taskId : -1;
+        if (has) {
+            synchronized (LOCK) {
+                if (fit && videoCropActive) {
+                    Ext d = external();
+                    if (d != null) resetProjectionLocked(d);
+                    clearCropStateLocked();
+                }
+            }
+            cropNullRetries = 0;
+            cropRetryAt = 0;
+            cropWantDetect = true;
+        }
+        cropEventSeq++;
+        wakeCropWorker();
+    }
+
+    /** Backward-compatible single-arg form for older callers. */
+    static void onFullscreenChanged(boolean has) {
+        onFullscreenChanged(has, has ? cropFullTaskId : -1);
+    }
+
+    /** Lock-free copy of the active video crop source rect (logical pixels), or null. */
+    static Rect videoCropRect() {
+        Rect r = videoCropView;
+        return r == null ? null : new Rect(r);
+    }
+
+    private static void clearCropStateLocked() {
+        videoCropActive = false;
+        videoCrop.setEmpty();
+        videoDest.setEmpty();
+        videoCropView = null;
+        cropInnerVerifyAt = 0;
+        cropInnerVerifyLeft = 0;
+    }
+
+    private static void clearVideoCropLocked(Ext d) {
+        if (d != null) resetProjectionLocked(d);
+        clearCropStateLocked();
+    }
+
+    private static void resetProjectionLocked(Ext d) {
+        if (d == null || d.physId == 0 || d.w <= 0 || d.h <= 0 || d.pw <= 0 || d.ph <= 0) return;
+        setDisplayProjection(d, new Rect(0, 0, d.w, d.h), new Rect(0, 0, d.pw, d.ph));
+    }
+
+    private static boolean setDisplayProjection(Ext d, Rect layer, Rect display) {
+        if (d == null || d.physId == 0) return false;
+        try {
+            Class<?> control = Refl.cls("android.view.SurfaceControl");
+            IBinder token = (IBinder) Refl.callStatic(control, "getPhysicalDisplayToken",
+                    new Class<?>[]{long.class}, d.physId);
+            if (token == null) {
+                System.out.println("smart fit: no display token for " + d.physId);
+                return false;
+            }
+            Refl.callStatic(control, "openTransaction", new Class<?>[]{});
+            try {
+                Refl.callStatic(control, "setDisplayProjection",
+                        new Class<?>[]{IBinder.class, int.class, Rect.class, Rect.class},
+                        token, 0, layer, display);
+            } finally {
+                Refl.callStatic(control, "closeTransaction", new Class<?>[]{});
+            }
+            return true;
+        } catch (Throwable t) {
+            System.out.println("smart fit: setDisplayProjection failed: " + t);
+            return false;
+        }
+    }
+
+    private static boolean applyVideoCropLocked(Ext d, Rect src) {
+        if (d == null || d.pw <= 0 || d.ph <= 0) return false;
+        Rect s = new Rect(src);
+        if (!s.intersect(0, 0, d.w, d.h) || s.width() < 16 || s.height() < 16) return false;
+        double panel = d.pw / (double) d.ph;
+        double aspect = s.width() / (double) s.height();
+        Rect dest = new Rect();
+        if (Math.abs(aspect / panel - 1.0) <= 0.08) {
+            // Close to the panel aspect: centre-crop at most 8% and fill the panel.
+            if (aspect > panel) {
+                int nw = Math.round((float) (s.height() * panel));
+                int nx = s.centerX() - nw / 2;
+                s.set(nx, s.top, nx + nw, s.bottom);
+            } else {
+                int nh = Math.round((float) (s.width() / panel));
+                int ny = s.centerY() - nh / 2;
+                s.set(s.left, ny, s.right, ny + nh);
+            }
+            dest.set(0, 0, d.pw, d.ph);
+        } else {
+            int dw, dh;
+            if (aspect > panel) {
+                dw = d.pw;
+                dh = Math.round((float) (d.pw / aspect));
+            } else {
+                dh = d.ph;
+                dw = Math.round((float) (d.ph * aspect));
+            }
+            int dx = (d.pw - dw) / 2, dy = (d.ph - dh) / 2;
+            dest.set(dx, dy, dx + dw, dy + dh);
+        }
+        if (!setDisplayProjection(d, s, dest)) return false;
+        videoCrop.set(s);
+        videoDest.set(dest);
+        videoCropActive = true;
+        videoCropView = new Rect(s);
+        System.out.println("smart fit applied src=" + s.toShortString() + " dest=" + dest.toShortString()
+                + " logical=" + d.w + "x" + d.h + " phys=" + d.pw + "x" + d.ph);
+        return true;
+    }
+
+    private static void startCropWorkerLocked() {
+        synchronized (CROP_LOCK) {
+            if (cropWorkerStarted) return;
+            cropWorkerStarted = true;
+            Thread t = new Thread(DisplayMirror::cropLoop, "oad-video-crop");
+            t.setDaemon(true);
+            t.start();
+            if (!inputWatchStarted) {
+                inputWatchStarted = true;
+                Thread iw = new Thread(DisplayMirror::inputWatchLoop, "oad-video-input");
+                iw.setDaemon(true);
+                iw.start();
+            }
+        }
+    }
+
+    /**
+     * Watch USB/BT mouse and external touch devices for motion. A swipe in a video
+     * feed (Douyin etc.) changes the video aspect while the app stays fullscreen;
+     * once the gesture settles, the crop worker re-detects the new video rectangle.
+     * The phone's own goodix touchscreen is deliberately excluded.
+     */
+    private static void inputWatchLoop() {
+        while (true) {
+            try {
+                java.util.List<String> paths = new java.util.ArrayList<>();
+                java.io.BufferedReader br = new java.io.BufferedReader(
+                        new java.io.FileReader("/proc/bus/input/devices"));
+                String line, name = "", handlers = "";
+                while (true) {
+                    line = br.readLine();
+                    if (line == null || line.trim().isEmpty()) {
+                        String ln = name.toLowerCase();
+                        if (handlers.contains("event") && !ln.contains("goodix")
+                                && (ln.contains("touch") || ln.contains("mouse"))) {
+                            for (String tok : handlers.split("\\s+")) {
+                                if (tok.startsWith("event")) paths.add("/dev/input/" + tok);
+                            }
+                        }
+                        name = ""; handlers = "";
+                        if (line == null) break;
+                        continue;
+                    }
+                    if (line.startsWith("N: Name=")) name = line.substring(8).replace("\"", "").trim();
+                    else if (line.startsWith("H: Handlers=")) handlers = line.substring(12).trim();
+                }
+                br.close();
+                if (paths.isEmpty()) {
+                    Thread.sleep(2500L);
+                    continue;
+                }
+                StringBuilder cmd = new StringBuilder();
+                for (int k = 0; k < paths.size(); k++) {
+                    if (k > 0) cmd.append(" & ");
+                    cmd.append("cat ").append(paths.get(k));
+                }
+                cmd.append(" & wait");
+                System.out.println("smart crop: input watcher on " + paths);
+                Process p = new ProcessBuilder("su", "-c", cmd.toString())
+                        .redirectErrorStream(true).start();
+                java.io.InputStream in = p.getInputStream();
+                byte[] buf = new byte[24 * 32];
+                int carry = 0;
+                while (true) {
+                    int n = in.read(buf, carry, buf.length - carry);
+                    if (n < 0) break;
+                    int total = carry + n;
+                    int off = 0;
+                    for (; off + 24 <= total; off += 24) {
+                        int type = (buf[off + 16] & 255) | ((buf[off + 17] & 255) << 8);
+                        int code = (buf[off + 18] & 255) | ((buf[off + 19] & 255) << 8);
+                        int val = (buf[off + 20] & 255) | ((buf[off + 21] & 255) << 8)
+                                | ((buf[off + 22] & 255) << 16) | (buf[off + 23] << 24);
+                        boolean motion = (type == 2 && (code == 0 || code == 1) && val != 0)
+                                || (type == 3 && (code == 0 || code == 53 || code == 54));
+                        if (motion) {
+                            lastCropMotionAt = android.os.SystemClock.uptimeMillis();
+                            wakeCropWorker();
+                        }
+                    }
+                    carry = total - off;
+                    if (carry > 0) System.arraycopy(buf, off, buf, 0, carry);
+                }
+                try { p.waitFor(); } catch (Throwable ignored) {}
+            } catch (Throwable t) {
+                System.out.println("smart crop: input watcher error " + t);
+            }
+            try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
+        }
+    }
+
+    private static void wakeCropWorker() {
+        synchronized (CROP_LOCK) {
+            cropWake = true;
+            CROP_LOCK.notifyAll();
+        }
+    }
+
+    private static void cropLoop() {
+        while (true) {
+            synchronized (CROP_LOCK) {
+                if (!cropWake) {
+                    try {
+                        CROP_LOCK.wait(250L);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+                cropWake = false;
+            }
+            Ext d = null;
+            long physId = 0;
+            int w = 0, h = 0;
+            boolean need = false;
+            boolean inner = false;
+            Rect innerBase = null;
+            synchronized (LOCK) {
+                d = external();
+                if (d == null || dispState != DS_READY || readyDisplayId != d.id) {
+                    clearCropStateLocked();
+                    continue;
+                }
+                if (!fit || !hasFullscreenHint) {
+                    if (videoCropActive) clearVideoCropLocked(d);
+                    continue;
+                }
+                long nowUp = android.os.SystemClock.uptimeMillis();
+                long idle = nowUp - lastCropMotionAt;
+                boolean motionRedetect = videoCropActive && lastCropMotionAt > cropAppliedAt
+                        && idle >= 450L && idle <= 1400L;
+                boolean innerDue = videoCropActive && cropInnerVerifyAt > 0L
+                        && nowUp >= cropInnerVerifyAt && !motionRedetect;
+                boolean retryDue = !videoCropActive && cropRetryAt > 0L && nowUp >= cropRetryAt;
+                if (!cropWantDetect && !motionRedetect && !retryDue && !innerDue) continue;
+                if (d.physId == 0) continue;
+                if (innerDue) {
+                    // Verify a live crop from the already-cropped frame. If UI controls
+                    // or a startup animation left an extra black bar inside the crop,
+                    // tighten it without resetting the projection (no flicker).
+                    inner = true;
+                    innerBase = new Rect(videoCrop);
+                    physId = d.physId;
+                    w = innerBase.width();
+                    h = innerBase.height();
+                    need = true;
+                } else {
+                    // If a previous crop is live, restore full projection before
+                    // capturing so screencap returns the whole logical layerStack.
+                    if (videoCropActive) {
+                        resetProjectionLocked(d);
+                        clearCropStateLocked();
+                    }
+                    physId = d.physId;
+                    w = d.w;
+                    h = d.h;
+                    need = true;
+                }
+            }
+            if (!need) continue;
+            System.out.println("smart crop: detecting on display phys=" + physId + " " + w + "x" + h
+                    + (inner ? " (inner verify)" : ""));
+            Rect r = VideoCropDetector.detect(physId, w, h);
+            synchronized (LOCK) {
+                Ext now = external();
+                if (now == null || now.id != d.id || now.physId != physId) continue;
+                if (!fit || !hasFullscreenHint || dispState != DS_READY || readyDisplayId != now.id) {
+                    resetProjectionLocked(now);
+                    clearCropStateLocked();
+                    continue;
+                }
+                if (inner) {
+                    if (!videoCropActive || !innerBase.equals(videoCrop)) continue;
+                    cropInnerVerifyLeft--;
+                    cropInnerVerifyAt = cropInnerVerifyLeft > 0
+                            ? android.os.SystemClock.uptimeMillis() + 1100L : 0;
+                    if (r != null) {
+                        Rect nr = new Rect(innerBase.left + r.left, innerBase.top + r.top,
+                                innerBase.left + r.right, innerBase.top + r.bottom);
+                        if (nr.width() >= 16 && nr.height() >= 16) {
+                            System.out.println("smart crop: inner refine " + innerBase.toShortString()
+                                    + " -> " + nr.toShortString());
+                            applyVideoCropLocked(now, nr);
+                        }
+                    }
+                    continue;
+                }
+                if (now.w != w || now.h != h) continue;
+                if (videoCropActive) continue;
+                videoCropDoneSeq = videoCropSeq;
+                cropWantDetect = false;
+                cropAppliedAt = android.os.SystemClock.uptimeMillis();
+                if (r == null) {
+                    resetProjectionLocked(now);
+                    clearCropStateLocked();
+                    if (cropNullRetries < 3) {
+                        cropNullRetries++;
+                        cropRetryAt = android.os.SystemClock.uptimeMillis() + 750L;
+                        System.out.println("smart fit: no crop this frame, retry "
+                                + cropNullRetries + "/3 in 750ms");
+                    } else {
+                        cropRetryAt = 0;
+                        System.out.println("smart fit: frame is already full screen, no projection crop");
+                    }
+                    continue;
+                }
+                if (!applyVideoCropLocked(now, r)) {
+                    resetProjectionLocked(now);
+                    clearCropStateLocked();
+                } else {
+                    cropNullRetries = 0;
+                    cropRetryAt = 0;
+                    cropInnerVerifyLeft = 2;
+                    cropInnerVerifyAt = android.os.SystemClock.uptimeMillis() + 1000L;
+                }
+            }
         }
     }
 
@@ -857,11 +1250,15 @@ final class DisplayMirror {
         System.out.println("tv hotplug " + why + ": pending apps=" + savedApps.size());
     }
 
-    private static void snapshotExternalApps(int displayId) {
-        collectExternalApps(displayId, savedApps);
+    private static void snapshotExternalApps(Ext d) {
+        collectExternalApps(d.id, savedApps);
+        for (SavedApp s : savedApps) {
+            s.fullscreen = s.bounds.left <= 0 && s.bounds.top <= 0
+                    && s.bounds.right >= d.w - 2 && s.bounds.bottom >= d.h - 2;
+        }
         savedUntil = SystemClock.uptimeMillis() + 20000;
         if (!savedApps.isEmpty()) {
-            System.out.println("tv save apps=" + savedApps.size() + " on display " + displayId);
+            System.out.println("tv save apps=" + savedApps.size() + " on display " + d.id);
         }
     }
 
@@ -892,18 +1289,36 @@ final class DisplayMirror {
                 // Bounds may have been reset when the task was moved back from the
                 // phone after a display rebuild; re-apply the pre-unplug rectangle once.
                 if (!s.boundsApplied && found.windowingMode == 5
-                        && s.bounds.width() > 0 && s.bounds.height() > 0
-                        && !found.bounds.equals(s.bounds)) {
-                    try {
-                        Object wct = Wm.newTransaction();
-                        Wm.setBounds(wct, found.token, s.bounds);
-                        Wm.applyTransaction(wct);
-                        System.out.println("tv restore bounds task=" + found.taskId + " " + s.bounds);
-                        s.boundsApplied = true;
-                        moved = true;
-                        continue;
-                    } catch (Throwable t) {
-                        System.out.println("tv restore bounds task=" + found.taskId + ": " + t);
+                        && s.bounds.width() > 0 && s.bounds.height() > 0) {
+                    // The display may have changed logical size since the snapshot (TVFIT,
+                    // TVSIZE, TVDPI): never restore the old oversized rect. A task that was
+                    // fullscreen before the resize stays fullscreen on the new logical
+                    // panel; other windows are clamped back inside it.
+                    Rect target = new Rect(s.bounds);
+                    if (s.fullscreen) {
+                        target.set(0, 0, d.w, d.h);
+                    } else {
+                        int tw = Math.min(target.width(), d.w);
+                        int th = Math.min(target.height(), d.h);
+                        int tl = Math.max(0, Math.min(target.left, d.w - tw));
+                        int tt = Math.max(0, Math.min(target.top, d.h - th));
+                        target.set(tl, tt, tl + tw, tt + th);
+                    }
+                    if (!found.bounds.equals(target)) {
+                        try {
+                            Object wct = Wm.newTransaction();
+                            Wm.setBounds(wct, found.token, target);
+                            if (s.fullscreen) {
+                                Wm.setAppBounds(wct, found.token, new Rect(target));
+                            }
+                            Wm.applyTransaction(wct);
+                            System.out.println("tv restore bounds task=" + found.taskId + " " + target);
+                            s.boundsApplied = true;
+                            moved = true;
+                            continue;
+                        } catch (Throwable t) {
+                            System.out.println("tv restore bounds task=" + found.taskId + ": " + t);
+                        }
                     }
                 }
                 savedApps.remove(i);
@@ -979,6 +1394,9 @@ final class DisplayMirror {
                     mirrorStartedForId = -1;
                     if (layer != null) releaseLayer();
                     activeExt = null;
+                    clearCropStateLocked();
+                    hasFullscreenHint = false;
+                    lastProjectionResetFor = -1;
                     MouseRouter.stop();
                     return;
                 }
@@ -993,6 +1411,9 @@ final class DisplayMirror {
                     }
                     WindowChrome.displayInvalidated(old);
                     AppKeepAlive.releaseAll("display_replaced");
+                    clearCropStateLocked();
+                    hasFullscreenHint = false;
+                    lastProjectionResetFor = -1;
                     dispState = DS_NONE;
                     dispGen++;
                     dispStateSince = now;
@@ -1039,6 +1460,11 @@ final class DisplayMirror {
                         dispGen++;
                         lastDisplayError = "";
                         dispStateSince = now;
+                        resetProjectionLocked(d);
+                        clearCropStateLocked();
+                        cropNullRetries = 0;
+                        cropRetryAt = 0;
+                        lastProjectionResetFor = -1;
                         eventLocked("display_changed", d.id,
                                 "was=" + readySig + " now=" + sd + " gen=" + dispGen);
                     }
@@ -1081,6 +1507,21 @@ final class DisplayMirror {
                 lastExtH = d.h;
                 lastExtDpi = d.density;
                 activeExt = d;
+                if (ready && lastProjectionResetFor != d.id) {
+                    lastProjectionResetFor = d.id;
+                    resetProjectionLocked(d);
+                    clearCropStateLocked();
+                    cropNullRetries = 0;
+                    cropRetryAt = 0;
+                    if (fit) {
+                        // Re-detect on the rebuilt display once a fullscreen task is seen.
+                        videoCropSeq++;
+                        videoCropDoneSeq = -1;
+                        cropWantDetect = true;
+                        startCropWorkerLocked();
+                        wakeCropWorker();
+                    }
+                }
                 if (ready) {
                     recoverSavedApps(d);
                     restoreDesktopIfNeeded(d);

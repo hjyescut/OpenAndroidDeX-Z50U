@@ -8641,10 +8641,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         final AppEntry targetEntry = entry;
         if (qsWm == null) qsWm = new WmClient();
         final WmClient client = qsWm;
-        // Video-fit changes the TV display's logical size (wm size). The launch
-        // bounds must be computed AFTER that change lands: bounds from the old
-        // 1920x1080 display exceed the new 1680x944 work area and Android then
-        // promotes the task to fullscreen, letting a portrait splash rotate the
+        // Video-fit is content-aware: wmd captures the external display, detects the
+        // real video rectangle (black bars + flat UI bars) and applies a SurfaceFlinger
+        // projection crop; wm size is unchanged.
         // whole external display.
         client.post(() -> {
             String reply = client.tvFit(video);
@@ -8655,7 +8654,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                     if (isFinishing() || isDestroyed()) return;
                     startWindowed(targetEntry, true, true);
                     String label = String.valueOf(targetEntry.label);
-                    String note = video ? "已最大化并开启视频去黑边" : "已最大化到外接屏";
+                    String note = video ? "已最大化并开启智能去黑边" : "已最大化到外接屏";
                     // MyOS 13 rejects TYPE_ACCESSIBILITY_OVERLAY windows on the external display
                     // (WMS BadTokenException), so the confirmation shown ON the TV is this Toast
                     // from the external-display LauncherActivity; it is the maximize/video-fit hint.

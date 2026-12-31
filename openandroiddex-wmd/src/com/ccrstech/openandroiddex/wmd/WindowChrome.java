@@ -709,6 +709,26 @@ final class WindowChrome {
             Entry e = entries.valueAt(i);
             if (e.suppressed) continue;
             if (e.fullscreen) {
+                // TVSIZE/TVFIT/TVDPI can shrink or grow the logical display while a task is
+                // in true fullscreen. Keep the task exactly on the new display rect or the
+                // old bounds get cropped on the right/bottom (observed after TVFIT on a
+                // 2240x1260 display: logical size became 1960x1102 but the app stayed
+                // 2240x1260, cutting off the right-side action rail and bottom nav).
+                Rect full = new Rect(0, 0, realWidth, realHeight);
+                if (e.token != null && !full.equals(e.bounds)) {
+                    try {
+                        Object wct = Wm.newTransaction();
+                        Wm.setBounds(wct, e.token, full);
+                        Wm.setAppBounds(wct, e.token, new Rect(full));
+                        Wm.transition(wct);
+                        e.bounds.set(full);
+                        e.ignorePollUntil = now + IGNORE_MS;
+                        log("fullscreen resize task=" + e.taskId + " -> "
+                                + realWidth + "x" + realHeight);
+                    } catch (Throwable t) {
+                        logThrottled("fullscreen resize: " + t);
+                    }
+                }
                 layoutOverlays(e);
                 continue;
             }
@@ -1040,9 +1060,10 @@ final class WindowChrome {
     private static void updateTaskbarShieldLocked(List<Wm.TaskRec> tasks, Wm.TaskRec frontTask,
                                                   boolean desktopOnTop) {
         boolean anyFull = false;
+        int fullTaskId = -1;
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
-            if (!e.suppressed && e.fullscreen) { anyFull = true; break; }
+            if (!e.suppressed && e.fullscreen) { anyFull = true; fullTaskId = e.taskId; break; }
         }
         boolean active = !desktopOnTop && frontTask != null && !isDesktopTask(frontTask)
                 && !"com.zte.mifavor.launcher".equals(frontTask.pkg)
@@ -1063,6 +1084,8 @@ final class WindowChrome {
             }
         }
         TaskbarShield.update(displayContext, windowManager, displayId, x, y, w, h, active);
+        // Keep the smart video crop worker in sync with whether any task is fullscreen.
+        DisplayMirror.onFullscreenChanged(anyFull, fullTaskId);
     }
 
     /**
@@ -1596,6 +1619,13 @@ final class WindowChrome {
             int ch = Math.max(1, Math.round(FULL_EXIT_H_DP * density));
             int cx = Math.max(0, (realWidth - cw) / 2);
             int cy = Math.max(0, Math.round(FULL_EXIT_TOP_DP * density));
+            // Smart video crop maps a cropped layerStack rect onto the panel; keep the
+            // exit pill inside that rect so it stays visible (and centred on physical).
+            Rect crop = DisplayMirror.videoCropRect();
+            if (crop != null && !crop.isEmpty()) {
+                cx = Math.max(crop.left, Math.min(crop.right - cw, crop.centerX() - cw / 2));
+                cy = Math.max(crop.top, crop.top + Math.round(FULL_EXIT_TOP_DP * density));
+            }
             WindowManager.LayoutParams lp = e.fullExitLp;
             if (lp.width != cw || lp.height != ch || lp.x != cx || lp.y != cy) {
                 lp.width = cw; lp.height = ch; lp.x = cx; lp.y = cy;

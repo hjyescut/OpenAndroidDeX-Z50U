@@ -401,7 +401,7 @@ final class PhoneCastBar {
         panel.addView(divider());
         LinearLayout fitRow = row();
         TextView fitLabel = new TextView(phoneCtx);
-        fitLabel.setText("视频去黑边（放大裁边 12.5% + 保持最大化）");
+        fitLabel.setText("视频去黑边（自动识别视频区域）");
         fitLabel.setTextColor(TEXT);
         fitLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         fitRow.addView(fitLabel, new LinearLayout.LayoutParams(0,
@@ -495,7 +495,7 @@ final class PhoneCastBar {
         custom.addView(apply);
         drop.addView(custom);
         TextView hint = new TextView(phoneCtx);
-        hint.setText("选分辨率会自动配套一个推荐 DPI，可在旁边单独改 DPI。");
+        hint.setText("选分辨率会自动配套一个推荐 DPI（1440p / 2240×1260 推荐 213），可在旁边单独改 DPI。160 在 2K 级外接屏上会让抖音等 App 进入超大宽屏布局，出现顶栏大字/裁切。");
         hint.setTextColor(FAINT);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         hint.setPadding(0, dp(4), 0, 0);
@@ -516,7 +516,7 @@ final class PhoneCastBar {
         for (int[] it : items) {
             int w = it[0], h = it[1];
             String tag = w + "×" + h + " " + shortName(w, h);
-            TextView c = chipView(phoneCtx, tag, () -> applyResolution(w, h, recommendedDpi(h)));
+            TextView c = chipView(phoneCtx, tag, () -> applyResolution(w, h, recommendedDpi(w, h)));
             resChips.add(c);
             resSpecs.add(new int[]{w, h});
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -531,7 +531,7 @@ final class PhoneCastBar {
     private void buildDpiDropdown(LinearLayout drop) {
         drop.setPadding(0, dp(2), 0, dp(2));
         TextView label = new TextView(phoneCtx);
-        label.setText("常用 DPI（数字越大界面越小）");
+        label.setText("常用 DPI（数字越大界面越小；1440p / 2240×1260 推荐 213）");
         label.setTextColor(FAINT);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         label.setPadding(dp(2), dp(4), 0, dp(3));
@@ -653,7 +653,7 @@ final class PhoneCastBar {
                 if (state.physW > 0) {
                     sb.append("\n面板 ").append(state.physW).append("×").append(state.physH);
                 }
-                sb.append(" · 去黑边 ").append(state.fit ? "开" : "关");
+                sb.append(" · 智能去黑边 ").append(state.fit ? "开" : "关");
                 stateView.setText(sb.toString());
             }
         }
@@ -667,7 +667,9 @@ final class PhoneCastBar {
                     resOpen() ? "▴" : "▾"));
         }
         if (dpiBtn != null) {
-            dpiBtn.setText("DPI：" + state.extDpi + (dpiOpen() ? " ▴" : " ▾"));
+            dpiBtn.setText("DPI：" + state.extDpi
+                    + (dpiTooLowForPanel() ? "（建议 213）" : "")
+                    + (dpiOpen() ? " ▴" : " ▾"));
         }
         for (int i = 0; i < resChips.size() && i < resSpecs.size(); i++) {
             int[] r = resSpecs.get(i);
@@ -804,7 +806,10 @@ final class PhoneCastBar {
             toast("DPI 需在 72–640 之间");
             return;
         }
-        toast(dpi == 0 ? "DPI 重置为显示器默认" : "外接屏 DPI → " + dpi);
+        if (dpi == 0) toast("DPI 重置为显示器默认");
+        else if (dpi <= 160 && state != null && state.extW > 0 && (long) state.extW * 160L / dpi >= 1900L)
+            toast("外接屏 DPI → " + dpi + "；此分辨率下 160 会让抖音等出现超大字体/裁切，建议 213");
+        else toast("外接屏 DPI → " + dpi);
         if (dpiDrop != null) dpiDrop.setVisibility(View.GONE);
         wm.post(() -> {
             wm.tvDpi(dpi);
@@ -827,7 +832,7 @@ final class PhoneCastBar {
             toast("宽 320–7680，高 240–4320");
             return;
         }
-        applyResolution(w, h, recommendedDpi(h));
+        applyResolution(w, h, recommendedDpi(w, h));
     }
 
     private void applyCustomDpi() {
@@ -841,7 +846,7 @@ final class PhoneCastBar {
 
     private void toggleFit() {
         final boolean target = !state.fit;
-        toast(target ? "已开启视频去黑边与窗口最大化保持" : "已关闭视频去黑边");
+        toast(target ? "已开启智能去黑边：自动识别视频区域并铺满" : "已关闭视频去黑边");
         wm.post(() -> {
             wm.tvFit(target);
             main.postDelayed(() -> {
@@ -1244,13 +1249,23 @@ final class PhoneCastBar {
         return e;
     }
 
-    private static int recommendedDpi(int h) {
+    private static int recommendedDpi(int w, int h) {
         if (h <= 0) return 213;
         if (h >= 2000) return 320;
-        if (h >= 1350) return 213;
+        // 2240x1260 / 1440p 级面板按 1080p 等效缩放取 213。
+        // 低于 200（尤其 160）会让 App 看到 1900dp 以上的超宽画布，
+        // 抖音等会进入异常的大屏字体/裁切分支（实测 160 顶栏大字被裁，213 正常）。
+        if (h >= 1200) return 213;
         if (h >= 1050) return 240;
         if (h >= 860) return 240;
         return 213;
+    }
+
+    /** 当前 DPI 在 2K 级面板上是否落入会让 App 误判成超宽屏的区间。 */
+    private boolean dpiTooLowForPanel() {
+        if (state == null || state.extDpi <= 0 || state.extW <= 0) return false;
+        long widthDp = (long) state.extW * 160L / state.extDpi;
+        return state.extDpi <= 160 && widthDp >= 1900L;
     }
 
     private static String shortName(int w, int h) {
