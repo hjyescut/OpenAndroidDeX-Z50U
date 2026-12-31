@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ccrstech.oad.guard"
-    android:versionCode="3"
-    android:versionName="1.2">
+    android:versionCode="6"
+    android:versionName="1.5">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="33" />
     <application android:label="OAD Presentation Guard" android:hasCode="true">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="OAD Z50U: neutralize external-display Presentation windows that steal input" />
+        <meta-data android:name="xposeddescription" android:value="OAD Z50U: neutralize Presentation input stealers and hide duplicate native freeform captions" />
     </application>
 </manifest>
 

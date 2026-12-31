@@ -414,6 +414,18 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private PopupWindow mediaPopup;
     /** Z50U: tray sound flyout — output switch + volume sliders. */
     private PopupWindow audioPopup;
+    /** Z50U v20: taskbar layout flyout (side-by-side / stacked / grid / cascade). */
+    private PopupWindow layoutPopup;
+    /** Z50U v20: overlay desktop backdrop + stack preservation for taskbar flyouts/drawer. */
+    private WmClient overlayWm;
+    private TaskbarInputClient taskbarInput;
+    private boolean overlayBackdropActive;
+    private Drawable overlaySavedBg;
+    private Drawable overlaySavedWindowBg;
+    private boolean drawerPending;
+    private boolean overlayLaunchPending;
+    private Runnable overlayExitRunnable;
+    private long shieldDownTime;
     /** Z50U: package that the phone asked to cast to the TV desktop. */
     private String pendingCastPkg;
 
@@ -915,6 +927,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         super.onCreate(savedInstanceState);
         refreshDisplayMetrics();
         Z50UCompat.prepareStandalone(this);
+        // v20: the external desktop can become translucent while a tray flyout or the
+        // drawer floats over the freeform apps; keep a translucent surface for its life.
+        if (!onPhone()) {
+            try { getWindow().setFormat(PixelFormat.TRANSLUCENT); } catch (Throwable ignored) {}
+        }
         // First line the PC sees from us: which display we actually landed on
         // (it asked for one specific id), at what scale, and which of the two
         // chrome layouts that width bought.
@@ -954,6 +971,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         releaseOrphanedAdd();
         buildUi();
         setupTaskbar();
+        taskbarInput = new TaskbarInputClient(handler, this::onShieldEvent);
+        taskbarInput.start();
         // After the dock, which is what its button reports into.
         restorePad();
         // Posted, and late: this is a flyout anchored to the dock, and onCreate
@@ -1278,6 +1297,14 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // Drops the sampler's view references. The gauge lives in the
         // activity's own view tree now, so it goes with the window either way.
         detachPerfGauge();
+        if (taskbarInput != null) {
+            taskbarInput.stop();
+            taskbarInput = null;
+        }
+        if (overlayWm != null) {
+            overlayWm.shutdown();
+            overlayWm = null;
+        }
         if (qsWm != null) qsWm.shutdown();
         try {
             if (widgetHost != null) widgetHost.stopListening();
@@ -4336,18 +4363,57 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         return grip;
     }
 
+    /** v20: motion event from wmd's taskbar touch shield (already in taskbar-view coordinates). */
+    private void onShieldEvent(char kind, float x, float y) {
+        View bar = taskbarView;
+        if (bar == null || bar.getWindowToken() == null) return;
+        int[] sloc = new int[2];
+        bar.getLocationOnScreen(sloc);
+        DexLog.step("shield", "ev " + kind + " " + x + "," + y + " bar=" + bar.getWidth()
+                + "x" + bar.getHeight() + " at " + sloc[0] + "," + sloc[1]);
+        long now = SystemClock.uptimeMillis();
+        int action;
+        switch (kind) {
+            case 'D': action = MotionEvent.ACTION_DOWN; shieldDownTime = now; break;
+            case 'M': action = MotionEvent.ACTION_MOVE; break;
+            case 'U': action = MotionEvent.ACTION_UP; break;
+            default: action = MotionEvent.ACTION_CANCEL; break;
+        }
+        long down = shieldDownTime != 0 ? shieldDownTime : now;
+        MotionEvent ev = MotionEvent.obtain(down, now, action, x, y, 0);
+        try {
+            bar.dispatchTouchEvent(ev);
+        } catch (Throwable ignored) {
+        } finally {
+            ev.recycle();
+            if (kind == 'U' || kind == 'C') shieldDownTime = 0;
+        }
+    }
+
+    private static float touchScreenX(View v, MotionEvent ev) {
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return loc[0] + ev.getX();
+    }
+
+    private static float touchScreenY(View v, MotionEvent ev) {
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return loc[1] + ev.getY();
+    }
+
     /** Drag a grip or empty taskbar area; release near the closest edge to dock there. */
     private void attachTaskbarDrag(View handle) {
         handle.setOnTouchListener((v, ev) -> {
             switch (ev.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN:
-                    tbDragDownX = ev.getRawX();
-                    tbDragDownY = ev.getRawY();
+                    tbDragDownX = touchScreenX(v, ev);
+                    tbDragDownY = touchScreenY(v, ev);
                     tbDragMoved = false;
                     return true;
                 case android.view.MotionEvent.ACTION_MOVE:
-                    if (!tbDragMoved && Math.hypot(ev.getRawX() - tbDragDownX,
-                            ev.getRawY() - tbDragDownY) > dp(18)) {
+                    if (!tbDragMoved && Math.hypot(touchScreenX(v, ev) - tbDragDownX,
+                            touchScreenY(v, ev) - tbDragDownY) > dp(18)) {
                         tbDragMoved = true;
                         if (taskbarView != null) taskbarView.setAlpha(0.82f);
                     }
@@ -4357,7 +4423,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                     if (taskbarView != null) taskbarView.setAlpha(1f);
                     if (ev.getActionMasked() == android.view.MotionEvent.ACTION_UP
                             && tbDragMoved) {
-                        dockTaskbarAt(nearestTaskbarEdge(ev.getRawX(), ev.getRawY()));
+                        dockTaskbarAt(nearestTaskbarEdge(touchScreenX(v, ev), touchScreenY(v, ev)));
                     }
                     tbDragMoved = false;
                     return true;
@@ -4548,14 +4614,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         gearLp.bottomMargin = gap;
         tray.addView(gear, gearLp);
 
-        fsButton = navButton("⛶", getString(R.string.lx_fullscreen), v -> {
-            RequestProvider.enqueue("fullscreen", "toggle");
-            setPcFullscreen(!pcFullscreen);
-        });
-        LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(square, square);
-        fsLp.bottomMargin = gap;
-        tray.addView(fsButton, fsLp);
-        setPcFullscreen(pcFullscreen);
+        // Z50U fork v20.3: the PC-only "fullscreen toggle" button is intentionally omitted.
+        // It only enqueued RequestProvider("fullscreen","toggle") for a desktop PC pump that
+        // does not exist on the standalone phone session, so the icon flipped but nothing
+        // happened. Each OAD window already has its own fullscreen button in the title bar.
+        fsButton = null;
 
         ImageView exit = new ImageView(this);
         exit.setImageResource(android.R.drawable.ic_lock_power_off);
@@ -4922,6 +4985,19 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         soundLp.setMargins(0, 0, gap, 0);
         tray.addView(sound, soundLp);
 
+        // v20: window layout menu (side by side / stacked / grid / cascade).
+        TextView layoutBtn = new TextView(this);
+        layoutBtn.setText("▦");
+        layoutBtn.setTextColor(theme.textDim);
+        layoutBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(compact ? 13 : 15));
+        layoutBtn.setGravity(Gravity.CENTER);
+        layoutBtn.setBackground(tapBackground(0x00000000, theme.hover, 10));
+        layoutBtn.setContentDescription("窗口布局");
+        layoutBtn.setOnClickListener(v -> toggleLayoutPopup());
+        LinearLayout.LayoutParams layoutLp = new LinearLayout.LayoutParams(square, square);
+        layoutLp.setMargins(0, 0, gap, 0);
+        tray.addView(layoutBtn, layoutLp);
+
         ImageView gear = new ImageView(this);
         gear.setImageResource(android.R.drawable.ic_menu_preferences);
         gear.setColorFilter(theme.textDim);
@@ -4934,13 +5010,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         gearLp.setMargins(0, 0, gap, 0);
         tray.addView(gear, gearLp);
 
-        // PC-window fullscreen toggle; executed by the PC via the request
-        // queue, icon confirmed by the running broadcast's "fs" extra
-        fsButton = navButton("⛶", getString(R.string.lx_fullscreen), v -> {
-            RequestProvider.enqueue("fullscreen", "toggle");
-            setPcFullscreen(!pcFullscreen); // optimistic — broadcast re-syncs
-        });
-        tray.addView(fsButton, new LinearLayout.LayoutParams(square, square));
+        // Z50U fork v20.3: omit the dead PC-only fullscreen request button (see vertical
+        // rail builder above). Window fullscreen lives on each title bar's ⛶ button.
+        fsButton = null;
         setPcFullscreen(pcFullscreen);
 
         // Leaving DeX is the one taskbar action that ends the whole session, so
@@ -5122,6 +5194,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private void goHome() {
         dismissPopups();
         hideDrawer();
+        abandonOverlayBackdrop();
         // The desktop cannot be raised over a window: the windows stay above the desktop's
         // own task whatever reorder it is given (Galaxy A13, Android 12, and Galaxy S25
         // Ultra, Android 17, 2026-11-17), so Home did nothing at all with an app open.
@@ -5219,7 +5292,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** Whether any of the taskbar's flyouts is open. */
     private boolean popupShowing() {
         PopupWindow[] all = {recentsPopup, calendarPopup, batteryPopup, qsPopup, notifPopup,
-                exitPopup, widgetPicker, mediaPopup, audioPopup, padPopup, homePopup};
+                exitPopup, widgetPicker, mediaPopup, audioPopup, padPopup, homePopup, layoutPopup};
         for (PopupWindow p : all) {
             if (p != null && p.isShowing()) return true;
         }
@@ -5303,37 +5376,38 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         if (!drawerShown) {
             // no overlay: the drawer rides inside the activity, so the whole
             // desktop task has to come forward for it to be seen
+            if (!onPhone() && CaptionService.hasVisibleApp()) {
+                if (drawerPending) return;
+                drawerPending = true;
+                beginOverlayThen(() -> {
+                    drawerPending = false;
+                    if (isFinishing() || drawerShown) return;
+                    presentDrawerInActivity(pad);
+                });
+                return;
+            }
             bringDesktopForward();
-            // …which it cannot do over a window where overlays are buried: the windows
-            // stay above the desktop's own task (goHome), and the drawer opened behind
-            // the Gallery window over it (Galaxy A13, 2026-11-24). So the windows on
-            // screen are put away while it is open, as Show desktop puts them, and come
-            // back when it closes with nothing opened from it (hideDrawer).
-            // v13: always put the visible app windows away while the drawer is
-            // open, also when overlays are not buried. Otherwise the desktop is
-            // raised over the app and the app's system chrome bar stays on top
-            // as a ghost once the drawer/new app closes (seen with Douyin max).
-            if (!onPhone() && !drawerClearedDesktop) {
-                sendBroadcast(new Intent(ACTION_SHOW_DESKTOP).setPackage(getPackageName())
-                        .putExtra(EXTRA_DESKTOP_WAY, DESKTOP_CLEAR_FOR_DRAWER));
-                drawerClearedDesktop = true;
-            }
-            // Inside the activity nothing insets us: this one pays for both
-            // system bars as well as the taskbar strip. The Start menu pays it
-            // as a margin instead, since its panel does not fill the window.
-            if (theme.win11) {
-                startPanelBottomMargin(bottomReserve() + dp(8));
-            } else {
-                styleDrawerPanel(drawerPanel, pad, false);
-            }
-            if (drawer.getParent() == null) {
-                rootFrame.addView(drawer, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            }
-            drawer.setVisibility(View.VISIBLE);
-            drawerOverlay = false;
-            drawerShown = true;
+            presentDrawerInActivity(pad);
         }
+    }
+
+    /** Attach the in-activity drawer panel; the desktop is already in front (v20 overlay or normal). */
+    private void presentDrawerInActivity(int pad) {
+        // Inside the activity nothing insets us: this one pays for both
+        // system bars as well as the taskbar strip. The Start menu pays it
+        // as a margin instead, since its panel does not fill the window.
+        if (theme.win11) {
+            startPanelBottomMargin(bottomReserve() + dp(8));
+        } else {
+            styleDrawerPanel(drawerPanel, pad, false);
+        }
+        if (drawer.getParent() == null) {
+            rootFrame.addView(drawer, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        drawer.setVisibility(View.VISIBLE);
+        drawerOverlay = false;
+        drawerShown = true;
         searchField.setText("");
         searchField.requestFocus();
     }
@@ -5390,6 +5464,20 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                             .putExtra(EXTRA_DESKTOP_WAY, DESKTOP_BACK_FROM_DRAWER));
                 }
             }, 400);
+        } else if (overlayBackdropActive) {
+            if (overlayLaunchPending) {
+                cancelScheduledOverlayExit();
+                handler.postDelayed(() -> {
+                    if (!overlayBackdropActive) {
+                        overlayLaunchPending = false;
+                        return;
+                    }
+                    overlayLaunchPending = false;
+                    endOverlayMode(true);
+                }, 520);
+            } else {
+                scheduleOverlayExit();
+            }
         }
         // put back the chrome a drag hid, so the next open is a clean drawer
         if (drawerPanel != null) drawerPanel.setVisibility(View.VISIBLE);
@@ -5425,6 +5513,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         if (audioPopup != null && audioPopup.isShowing()) audioPopup.dismiss();
         if (padPopup != null && padPopup.isShowing()) padPopup.dismiss();
         if (homePopup != null && homePopup.isShowing()) homePopup.dismiss();
+        if (layoutPopup != null && layoutPopup.isShowing()) layoutPopup.dismiss();
         recentsPopup = null;
         calendarPopup = null;
         batteryPopup = null;
@@ -5436,6 +5525,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         audioPopup = null;
         padPopup = null;
         homePopup = null;
+        layoutPopup = null;
+        if (overlayBackdropActive && !overlayLaunchPending && !drawerPending) {
+            scheduleOverlayExit();
+        }
     }
 
     private PopupWindow makePopup(View content) {
@@ -5454,8 +5547,27 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      * Show a tray flyout above the taskbar. Blur is applied after the fact
      * because a PopupWindow only owns real WindowManager params once it is on
      * screen — see {@link Glass#apply(Context, PopupWindow, float)}.
+     *
+     * v20: on the external desktop, if app windows are visible, the flyout is put on
+     * screen with the desktop raised as a transparent backdrop: the task stack is saved
+     * first and restored when the last flyout closes, so the apps stay visible behind the
+     * panel and come back in their original z-order. On MyOS a flyout attached to the
+     * desktop task cannot otherwise appear above freeform apps at all.
      */
     private void showTrayPopup(PopupWindow popup, int horizontalGravity) {
+        if (popup == null) return;
+        popup.setOnDismissListener(() -> {
+            if (overlayBackdropActive && !overlayLaunchPending) scheduleOverlayExit();
+        });
+        cancelScheduledOverlayExit();
+        if (!onPhone() && !overlayBackdropActive && CaptionService.hasVisibleApp()) {
+            beginOverlayThen(() -> showTrayPopupNow(popup, horizontalGravity));
+            return;
+        }
+        showTrayPopupNow(popup, horizontalGravity);
+    }
+
+    private void showTrayPopupNow(PopupWindow popup, int horizontalGravity) {
         // A flyout is anchored to the taskbar, and the taskbar is momentarily
         // absent while the shell rebuilds (a theme change, a density change).
         // Every OTHER caller here is a click on that very bar and cannot see
@@ -5498,6 +5610,143 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         }
         popup.showAtLocation(taskbarView, gravity, x, y);
         Glass.apply(this, popup, uiDensity);
+    }
+
+    // ── v20: overlay backdrop + stack preservation for desktop flyouts/drawer ──
+
+    private WmClient overlayWm() {
+        if (overlayWm == null) overlayWm = new WmClient();
+        return overlayWm;
+    }
+
+    /**
+     * Run {@code show} on the UI thread after the current app stack has been snapshotted
+     * and the desktop task raised (with a transparent backdrop when apps were visible).
+     */
+    private void beginOverlayThen(Runnable show) {
+        final int display = getDisplay().getDisplayId();
+        overlayWm().post(() -> {
+            boolean saved = false;
+            try {
+                saved = overlayWm().stackSave(display);
+            } catch (Throwable ignored) {
+            }
+            final boolean okSaved = saved;
+            handler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                cancelScheduledOverlayExit();
+                if (okSaved && CaptionService.hasVisibleApp()) {
+                    setOverlayBackdrop(true);
+                }
+                bringDesktopForward();
+                if (show != null) show.run();
+            });
+        });
+    }
+
+    private void setOverlayBackdrop(boolean on) {
+        if (rootFrame == null) return;
+        if (on) {
+            if (overlayBackdropActive) return;
+            overlayBackdropActive = true;
+            overlaySavedBg = rootFrame.getBackground();
+            rootFrame.setBackgroundColor(0x00000000);
+            // v20.1: the Activity window itself carries the theme's opaque windowBackground;
+            // clearing only the root FrameLayout still leaves an opaque black surface behind
+            // the flyout. Make the window transparent too so the apps stay visible behind it.
+            try {
+                android.view.Window w = getWindow();
+                if (w != null) {
+                    View decor = w.getDecorView();
+                    overlaySavedWindowBg = decor != null ? decor.getBackground() : null;
+                    w.setBackgroundDrawable(new ColorDrawable(0x00000000));
+                    w.setDimAmount(0f);
+                    if (decor != null) decor.setBackgroundColor(0x00000000);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (desktopGrid != null) desktopGrid.setVisibility(View.INVISIBLE);
+            if (deskTitleView != null) deskTitleView.setVisibility(View.INVISIBLE);
+            if (perfGaugeView != null) perfGaugeView.setVisibility(View.INVISIBLE);
+        } else {
+            if (!overlayBackdropActive) return;
+            overlayBackdropActive = false;
+            if (overlaySavedBg != null) {
+                rootFrame.setBackground(overlaySavedBg);
+            } else {
+                rootFrame.setBackgroundColor(0xFF101014);
+            }
+            try {
+                android.view.Window w = getWindow();
+                if (w != null) {
+                    w.setBackgroundDrawable(overlaySavedWindowBg);
+                    View decor = w.getDecorView();
+                    if (decor != null && overlaySavedWindowBg == null) {
+                        decor.setBackground(null);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (desktopGrid != null) desktopGrid.setVisibility(View.VISIBLE);
+            if (deskTitleView != null) deskTitleView.setVisibility(View.VISIBLE);
+            if (perfGaugeView != null) perfGaugeView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void cancelScheduledOverlayExit() {
+        if (overlayExitRunnable != null) {
+            handler.removeCallbacks(overlayExitRunnable);
+            overlayExitRunnable = null;
+        }
+    }
+
+    private void scheduleOverlayExit() {
+        if (!overlayBackdropActive) return;
+        cancelScheduledOverlayExit();
+        overlayExitRunnable = () -> {
+            overlayExitRunnable = null;
+            if (!overlayBackdropActive) return;
+            if (popupShowing() || drawerShown || drawerPending || overlayLaunchPending) return;
+            endOverlayMode(false);
+        };
+        handler.postDelayed(overlayExitRunnable, 90);
+    }
+
+    /** Restore the saved app stack above the desktop, then put the desktop wallpaper back. */
+    private void endOverlayMode(boolean keepNewApp) {
+        if (!overlayBackdropActive) return;
+        cancelScheduledOverlayExit();
+        final int display = getDisplay().getDisplayId();
+        final boolean keep = keepNewApp;
+        overlayWm().post(() -> {
+            try {
+                overlayWm().stackRestore(display, keep);
+            } catch (Throwable ignored) {
+            }
+            handler.postDelayed(() -> {
+                if (!overlayBackdropActive) return;
+                if (!keep && (popupShowing() || drawerShown || drawerPending)) {
+                    // The popup is still removing its window when the stack has already been
+                    // restored. Retry instead of returning for good: the old code left the
+                    // transparent backdrop and hidden desktop stuck until the process died.
+                    handler.postDelayed(() -> {
+                        if (overlayBackdropActive && !popupShowing() && !drawerShown && !drawerPending) {
+                            setOverlayBackdrop(false);
+                        }
+                    }, 250);
+                    return;
+                }
+                setOverlayBackdrop(false);
+            }, 70);
+        });
+    }
+
+    /** Drop the transparent backdrop without restoring the stack (the desktop stays front). */
+    private void abandonOverlayBackdrop() {
+        cancelScheduledOverlayExit();
+        drawerPending = false;
+        overlayLaunchPending = false;
+        setOverlayBackdrop(false);
     }
 
     // ── Open-apps popup: what's running on this display, most recent
@@ -5985,6 +6234,50 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         dismissPopups();
         qsPopup = makePopup(buildQuickSettingsView());
         showTrayPopup(qsPopup, Gravity.END);
+    }
+
+    /** v20: taskbar layout menu — arrange all open app windows side by side / stacked / grid / cascade. */
+    private void toggleLayoutPopup() {
+        if (layoutPopup != null && layoutPopup.isShowing()) {
+            dismissPopups();
+            return;
+        }
+        dismissPopups();
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        TextView header = new TextView(this);
+        header.setText("窗口布局");
+        header.setTextColor(theme.textFaint);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        header.setPadding(dp(10), dp(4), dp(10), dp(6));
+        panel.addView(header);
+
+        final String[][] options = {
+                {"◫  左右并排", "cols"},
+                {"⬒  上下并排", "rows"},
+                {"田  四方格", "grid"},
+                {"▤  层叠窗口", "cascade"},
+        };
+        for (String[] opt : options) {
+            final String mode = opt[1];
+            TextView row = new TextView(this);
+            row.setText(opt[0]);
+            row.setTextColor(theme.text);
+            row.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(13));
+            row.setPadding(dp(10), dp(9), dp(10), dp(9));
+            row.setBackground(tapBackground(0x00000000, theme.hover, 10));
+            row.setOnClickListener(v -> {
+                dismissPopups();
+                final int display = getDisplay().getDisplayId();
+                overlayWm().post(() -> overlayWm().tile(display, mode));
+            });
+            panel.addView(row, new LinearLayout.LayoutParams(dp(190),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        layoutPopup = makePopup(panel);
+        showTrayPopup(layoutPopup, Gravity.END);
     }
 
     /**
@@ -8250,6 +8543,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** Launch windowed from the first frame; relaunching refocuses the task. */
     void launch(AppEntry app) {
         lastLaunchUptime = SystemClock.uptimeMillis();
+        if (overlayBackdropActive) {
+            overlayLaunchPending = true;
+        }
         hideDrawer();
         dismissPopups();
         if (app.linux != null) {
@@ -8278,6 +8574,12 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 minimisedPkgs.remove(pkg);
                 startWindowed(app);
             }, RESTORE_FALLBACK_MS);
+            return;
+        }
+        // v20: an already-visible window is refocused in place instead of relaunched
+        // through startWindowed(). Relaunching from the background desktop task raises the
+        // full-screen HOME task and hides every other freeform window on MyOS.
+        if (!onPhone() && runningPkgs.contains(pkg) && CaptionService.focusPkg(pkg)) {
             return;
         }
         startWindowed(app);

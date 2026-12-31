@@ -170,9 +170,11 @@ public final class WmDaemon {
     }
 
     private static void serve(Socket socket) {
+        PrintWriter[] writerRef = new PrintWriter[1];
         try (Socket s = socket;
              BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream()));
              PrintWriter out = new PrintWriter(s.getOutputStream(), true)) {
+            writerRef[0] = out;
             Caller caller = callerOf(s);
             if (caller == null) {
                 out.println("ERR not allowed");
@@ -192,6 +194,7 @@ public final class WmDaemon {
         } catch (IOException ignored) {
             // client went away mid-command; per-connection state dies with it
         } finally {
+            TaskbarShield.clearSink(writerRef[0]);
             PadPointer.dropOwnedBy(socket);
             Shapes.dropOwnedBy(socket);
         }
@@ -313,6 +316,35 @@ public final class WmDaemon {
             case "CHROME_EVENTS": {
                 String ev = WindowChrome.nextEvent();
                 out.println(ev == null ? "OK NONE" : "OK " + ev);
+                return;
+            }
+
+            // v20: persistent touch stream from the taskbar shield (one connection per launcher).
+            case "TASKBAR_INPUT": {
+                TaskbarShield.setSink(out);
+                out.println("OK");
+                return;
+            }
+
+            // v20: overlay desktop popup/drawer stack preservation.
+            case "STACK": {
+                int d = i(a, 2);
+                if (a.length > 1 && "SAVE".equalsIgnoreCase(a[1])) {
+                    out.println(WindowChrome.saveAppStack(d));
+                } else if (a.length > 1 && "RESTORE".equalsIgnoreCase(a[1])) {
+                    boolean keepNew = a.length > 3 && "NEW".equalsIgnoreCase(a[3]);
+                    out.println(WindowChrome.restoreAppStack(d, keepNew));
+                } else {
+                    out.println("ERR usage: STACK SAVE|RESTORE <display> [NEW]");
+                }
+                return;
+            }
+
+            // v20: taskbar layout menu (cols / rows / grid / cascade).
+            case "TILE": {
+                String mode = a.length > 2 ? a[2] : "cols";
+                WindowChrome.tile(mode);
+                out.println("OK");
                 return;
             }
 
@@ -1057,53 +1089,97 @@ public final class WmDaemon {
                     return;
                 }
                 int d = i(a, 1);
-                int ext = DisplayMirror.externalId();
-                if (d != 0 && d != ext) {
-                    out.println("ERR no such display " + d);
-                    return;
-                }
-                int task;
-                if (d == 0) {
-                    // Before Android 14 setFocusedTask only raises a task inside its own
-                    // display; a cancelled touch on the phone's screen is what makes
-                    // display 0 the top focused display and moves the keyboard/pointer
-                    // there (AppInput.pressTakenBack). The press is cancelled, so it
-                    // cannot click whatever is under the centre of the screen.
-                    try {
-                        PhoneScreen ps = PhoneScreen.now();
-                        boolean sent = padInput(0).pressTakenBack(ps.width / 2, ps.height / 2);
-                        log("focusany: phone press=" + sent);
-                        if (sent) sleep(140);
-                    } catch (Throwable t) {
-                        log("focusany phone press: " + t);
+                synchronized (FOCUS_LOCK) {
+                    int ext = DisplayMirror.externalId();
+                    if (d != 0 && d != ext) {
+                        out.println("ERR no such display " + d);
+                        return;
                     }
-                    task = focusTopTask(0);
-                    // v11: the ROM binds physical mice to the external display; take
-                    // the hardware pointer over while focus is on the phone screen.
-                    MouseRouter.start(ext);
-                } else {
-                    // Give the physical mouse back to the ROM's native external
-                    // pointer before handing keyboard focus back to HDMI.
-                    MouseRouter.stop();
-                    if (AppTasks.focusedDisplay() == 0) {
+                    if (d == 0) {
+                        // Before Android 14 setFocusedTask only raises a task inside its own
+                        // display; a cancelled touch on the phone's screen is what makes
+                        // display 0 the top focused display and moves the keyboard/pointer
+                        // there (AppInput.pressTakenBack). The press is cancelled, so it
+                        // cannot click whatever is under the centre of the screen.
+                        int task = -1;
+                        int nowFocus = AppTasks.focusedDisplay();
                         try {
-                            AppTasks.Task top = AppTasks.topApp(ext, LAUNCHER);
-                            if (top != null) {
-                                Rect b = Wm.taskById(ext, top.id).bounds;
-                                // bounds are already on the external display;
-                                // padInput uses the same pixel space as its view.
-                                boolean sent = padInput(ext).pressTakenBack(b.centerX(), b.centerY());
-                                log("focusany: ext press=" + sent + " task=" + top.id);
+                            AppInput in0 = padInput(0);
+                            for (int attempt = 0; attempt < 2 && nowFocus != 0; attempt++) {
+                                PhoneScreen ps = PhoneScreen.now();
+                                boolean sent = in0.pressTakenBack(ps.width / 2, ps.height / 2);
+                                if (!sent) {
+                                    // A held or stale virtual-mouse button makes pressTakenBack
+                                    // refuse; let go of it and try the handoff once more.
+                                    in0.releaseAll();
+                                    sleep(20);
+                                    sent = in0.pressTakenBack(ps.width / 2, ps.height / 2);
+                                }
+                                log("focusany: phone press=" + sent + " attempt=" + attempt);
                                 if (sent) sleep(140);
+                                task = focusTopTask(0);
+                                nowFocus = AppTasks.focusedDisplay();
+                                if (nowFocus == 0) break;
+                                sleep(80);
                             }
                         } catch (Throwable t) {
-                            log("focusany ext press: " + t);
+                            log("focusany phone press: " + t);
                         }
+                        if (task < 0) task = focusTopTask(0);
+                        nowFocus = AppTasks.focusedDisplay();
+                        if (nowFocus == 0) {
+                            // v11: the ROM binds physical mice to the external display; take
+                            // the hardware pointer over only once the phone really owns focus.
+                            MouseRouter.start(ext);
+                            out.println("OK " + task + " focus=" + nowFocus);
+                        } else {
+                            // Never leave the physical mouse grabbed for a display that did not
+                            // take focus (that was the intermittent "switch did nothing" case).
+                            if (MouseRouter.active()) MouseRouter.stop();
+                            out.println("ERR focus-not-phone focus=" + nowFocus + " task=" + task);
+                        }
+                        return;
                     }
-                    task = giveKeyboard(d);
+                    // Give the physical mouse back to the ROM's native external pointer first.
+                    MouseRouter.stop();
+                    int task = -1;
+                    int nowFocus = AppTasks.focusedDisplay();
+                    try {
+                        for (int attempt = 0; attempt < 2 && nowFocus != d; attempt++) {
+                            if (AppTasks.focusedDisplay() == 0) {
+                                try {
+                                    AppTasks.Task top = AppTasks.topApp(ext, LAUNCHER);
+                                    if (top != null) {
+                                        Rect b = Wm.taskById(ext, top.id).bounds;
+                                        // bounds are already on the external display;
+                                        // padInput uses the same pixel space as its view.
+                                        boolean sent = padInput(ext).pressTakenBack(b.centerX(), b.centerY());
+                                        log("focusany: ext press=" + sent + " task=" + top.id
+                                                + " attempt=" + attempt);
+                                        if (sent) sleep(140);
+                                    }
+                                } catch (Throwable t) {
+                                    log("focusany ext press: " + t);
+                                }
+                            }
+                            task = giveKeyboard(d);
+                            nowFocus = AppTasks.focusedDisplay();
+                            if (nowFocus == d) break;
+                            sleep(80);
+                        }
+                    } catch (Throwable t) {
+                        log("focusany ext: " + t);
+                    }
+                    nowFocus = AppTasks.focusedDisplay();
+                    if (nowFocus == d) {
+                        out.println("OK " + task + " focus=" + nowFocus);
+                    } else {
+                        // Focus stayed on the phone: restore capture so its cursor keeps working.
+                        if (nowFocus == 0) MouseRouter.start(ext);
+                        out.println("ERR focus-not-ext focus=" + nowFocus + " task=" + task);
+                    }
+                    return;
                 }
-                out.println("OK " + task + " focus=" + AppTasks.focusedDisplay());
-                return;
             }
 
             case "PULLAPP": {
@@ -1129,10 +1205,22 @@ public final class WmDaemon {
                     Wm.TaskRec moved = Wm.taskById(0, app.id);
                     Rect full = new Rect(0, 0, ps.width, ps.height);
                     Object wct = Wm.newTransaction();
+                    // v20.4: returning from an external freeform task must also leave
+                    // freeform windowing mode. Bounds alone made apps such as Douyin render
+                    // as a full-screen freeform slab on the phone: status bar missing,
+                    // content inset by the freeform caption metrics and bottom tabs clipped.
+                    Wm.setWindowingMode(wct, moved.token, 1 /* WINDOWING_MODE_FULLSCREEN */);
                     Wm.setBounds(wct, moved.token, full);
                     Wm.setAppBounds(wct, moved.token, full);
                     Wm.transition(wct);
-                    log("pullapp: " + app.id + " -> display 0 bounds=" + full);
+                    sleep(250);
+                    try {
+                        Wm.TaskRec check = Wm.taskById(0, app.id);
+                        log("pullapp: " + app.id + " -> display 0 bounds=" + full
+                                + " mode=" + check.windowingMode + " actual=" + check.bounds.toShortString());
+                    } catch (Throwable ignored) {
+                        log("pullapp: " + app.id + " -> display 0 bounds=" + full);
+                    }
                 } catch (Throwable t) {
                     log("pullapp resize: " + t);
                 }
@@ -1510,6 +1598,12 @@ public final class WmDaemon {
                 int d = padDisplay(a, caller, out);
                 if (d < 0) return;
                 int task = giveKeyboard(d);
+                if (d > 0 && d == DisplayMirror.externalId()
+                        && AppTasks.focusedDisplay() == d && MouseRouter.active()) {
+                    // Keep capture and keyboard focus consistent: FOCUS moved the keyboard
+                    // back to HDMI, so the hardware mouse must not stay grabbed for display 0.
+                    MouseRouter.stop();
+                }
                 out.println(task > 0 ? "OK " + task : "OK");
                 return;
             }
@@ -1540,6 +1634,9 @@ public final class WmDaemon {
 
     /** One injector per display, so each keeps its own idea of what is held. */
     private static final java.util.Map<Integer, AppInput> PAD_INPUT = new java.util.HashMap<>();
+
+    /** Serializes FOCUSANY handoffs (press → verify → capture start/stop must not interleave). */
+    private static final Object FOCUS_LOCK = new Object();
 
     /** Notches in one WHEEL line, at most: a flick sends a few, never this many. */
     private static final float WHEEL_MAX = 100f;

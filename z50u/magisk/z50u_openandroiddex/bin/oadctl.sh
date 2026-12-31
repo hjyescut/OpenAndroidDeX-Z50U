@@ -86,17 +86,22 @@ start_wmd() {
 }
 
 stop_wmd() {
-    killed=""
-    for pid in $(pidof app_process 2>/dev/null); do
-        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
-        case "$cmd" in
-            *openandroiddex.wmd.WmDaemon*)
-                kill "$pid" 2>/dev/null && killed="$killed $pid"
-                ;;
-        esac
+    # v20.2: do not read /proc/<pid>/cmdline through `tr '\0'`. On MyOS 13 toybox
+    # tr can spin forever on NUL-separated proc cmdline (observed burning >80% CPU
+    # and hanging stop-wmd). pgrep/pkill -f match the class name directly.
+    killed=$(pgrep -f 'app_process.*openandroiddex.wmd.WmDaemon' 2>/dev/null | tr '\n' ' ')
+    pkill -TERM -f 'app_process.*openandroiddex.wmd.WmDaemon' 2>/dev/null
+    n=0
+    while [ "$n" -lt 15 ] && pgrep -f 'app_process.*openandroiddex.wmd.WmDaemon' >/dev/null 2>&1; do
+        sleep 0.2
+        n=$((n + 1))
     done
-    if [ -n "$killed" ]; then
-        log "wmd stopped (pids:$killed)"
+    still=$(pgrep -f 'app_process.*openandroiddex.wmd.WmDaemon' 2>/dev/null | tr '\n' ' ')
+    if [ -n "$still" ]; then
+        pkill -KILL -f 'app_process.*openandroiddex.wmd.WmDaemon' 2>/dev/null
+    fi
+    if [ -n "$killed$still" ]; then
+        log "wmd stopped (pids: $killed$still)"
     else
         log "wmd not running"
     fi

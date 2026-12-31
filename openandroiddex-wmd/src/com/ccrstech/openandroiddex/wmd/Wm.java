@@ -373,6 +373,18 @@ final class Wm {
         Refl.callSig(wct, "setAppBounds", new Class<?>[]{tokenClass(), Rect.class}, token, bounds);
     }
 
+    /**
+     * v20.4: change a single root task's windowing mode without leaving freeform behind.
+     * Used when an external-display freeform task is pulled back to the phone display:
+     * moving it while it stays WINDOWING_MODE_FREEFORM leaves it as a borderless freeform
+     * slab on the phone (no status bar, caption/freeform content insets, clipped bottom
+     * navigation). Setting WINDOWING_MODE_FULLSCREEN restores a normal phone task.
+     */
+    static void setWindowingMode(Object wct, Object token, int mode) {
+        Refl.callSig(wct, "setWindowingMode", new Class<?>[]{tokenClass(), int.class},
+                token, mode);
+    }
+
     static void reorder(Object wct, Object token, boolean onTop) {
         Refl.callSig(wct, "reorder", new Class<?>[]{tokenClass(), boolean.class}, token, onTop);
     }

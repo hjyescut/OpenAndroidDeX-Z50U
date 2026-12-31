@@ -90,6 +90,10 @@ final class PhoneCastBar {
     private boolean refreshing;
     /** -2 = auto (follow external while menu is closed), 0 = pinned to phone. */
     private int focusWanted = -2;
+    /** Persisted across PhoneCastBar/CaptionService restarts: true = user pinned focus to the phone. */
+    private boolean pinnedPhone;
+    private android.content.SharedPreferences prefs;
+    private long lastPhoneAssert;
     private int lastExt = -1;
     private int castFails;
 
@@ -138,6 +142,9 @@ final class PhoneCastBar {
         attached = true;
         this.service = service;
         try {
+            prefs = service.getSharedPreferences("oad_cast_bar", Context.MODE_PRIVATE);
+            pinnedPhone = prefs.getBoolean("pin_phone_focus", false);
+            focusWanted = pinnedPhone ? 0 : -2;
             phoneCtx = CaptionService.overlayContext(0);
             if (phoneCtx == null) phoneCtx = service;
             phoneWm = (WindowManager) phoneCtx.getSystemService(Context.WINDOW_SERVICE);
@@ -582,7 +589,7 @@ final class PhoneCastBar {
                     castFails++;
                     if (castFails >= 3 && lastExt != -1) {
                         lastExt = -1;
-                        focusWanted = -2;
+                        if (!pinnedPhone) focusWanted = -2;
                         hideMenu();
                         removeHandle();
                     }
@@ -591,7 +598,18 @@ final class PhoneCastBar {
                 if (s != null && s.ext > 0 && menuRoot == null && focusWanted != 0
                         && s.focus != s.ext) {
                     final int ext = s.ext;
-                    wm.post(() -> wm.focus(ext));
+                    // v20.2: hand over completely (stop the phone mouse capture, press the
+                    // external window and give it the keyboard). Plain FOCUS only moved ATM
+                    // bookkeeping: capture stayed active and focus remained unstable.
+                    wm.post(() -> wm.focusAny(ext));
+                } else if (s != null && s.ext > 0 && pinnedPhone && s.focus != 0) {
+                    // Pinned to phone across service restarts / HDMI id renumbering:
+                    // re-assert the phone handoff (throttled so a failing switch cannot spin).
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (now - lastPhoneAssert >= 5000L) {
+                        lastPhoneAssert = now;
+                        wm.post(() -> wm.focusAny(0));
+                    }
                 }
             });
         });
@@ -603,12 +621,14 @@ final class PhoneCastBar {
         if (s.ext > 0) {
             if (lastExt != s.ext) {
                 lastExt = s.ext;
-                focusWanted = -2;
+                if (!pinnedPhone) focusWanted = -2;
             }
             ensureHandle(true);
         } else {
             lastExt = -1;
+            pinnedPhone = false;
             focusWanted = -2;
+            saveFocusPin();
             hideMenu();
             removeHandle();
         }
@@ -753,7 +773,7 @@ final class PhoneCastBar {
             String r = wm.castMode(mode);
             main.postDelayed(() -> {
                 if (attached) {
-                    if ("mirror".equals(mode)) focusWanted = -2;
+                    if ("mirror".equals(mode) && !pinnedPhone) focusWanted = -2;
                     refreshOnce();
                 }
             }, 400);
@@ -833,15 +853,31 @@ final class PhoneCastBar {
         }, 350);
     }
 
+    private void saveFocusPin() {
+        try {
+            if (prefs != null) prefs.edit().putBoolean("pin_phone_focus", pinnedPhone).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void focusTo(int display) {
         final int target = display > 0 ? display : 0;
+        pinnedPhone = target == 0;
         focusWanted = target == 0 ? 0 : target;
+        saveFocusPin();
         toast(target == 0 ? "键盘与物理鼠标 → 手机屏幕" : "键鼠焦点 → 外接显示器（系统原生鼠标）");
         wm.post(() -> {
-            wm.focusAny(target);
+            boolean ok = wm.focusAny(target);
+            main.post(() -> {
+                if (!attached) return;
+                if (!ok) {
+                    toast(target == 0 ? "切到手机屏幕失败，请再点一次" : "切回外接显示器失败，请再点一次");
+                }
+                refreshOnce();
+            });
             main.postDelayed(() -> {
                 if (attached) refreshOnce();
-            }, 300);
+            }, 450);
         });
     }
 
@@ -885,7 +921,9 @@ final class PhoneCastBar {
                 if (!attached) return;
                 if (r != null) {
                     toast("已切回手机屏：" + label);
+                    pinnedPhone = true;
                     focusWanted = 0;
+                    saveFocusPin();
                     hideMenu();
                     main.postDelayed(() -> {
                         if (attached) refreshOnce();

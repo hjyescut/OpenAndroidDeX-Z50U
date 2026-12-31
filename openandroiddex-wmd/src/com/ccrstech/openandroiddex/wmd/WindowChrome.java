@@ -72,7 +72,7 @@ final class WindowChrome {
             "com.ccrstech.openandroiddex.launcher.LauncherActivity";
 
     /** Must be one of the public/final system bar window types accessible to shell. */
-    private static final int TYPE_STATUS_BAR_PANEL = 2024;
+    static final int TYPE_STATUS_BAR_PANEL = 2024;
 
     private static final int CAPTION_DP = 44;
     /** v9: live caption-bar height, adjustable from the launcher's Settings (28..64 dp). */
@@ -124,6 +124,11 @@ final class WindowChrome {
     /** Developer overlay display (2560x1440/213): WMS reports its tasks invisible while the phone is locked; still useful for automated tests. */
     private static boolean overlayTestDisplay;
     private static boolean paused;
+
+    /** Last time the OAD desktop had to be pulled back over ZTE's stock secondary launcher. */
+    private static long lastOadRestoreAt;
+    /** Task ids (topmost first) of the visible app windows before an overlay popup raised the desktop. */
+    private static final java.util.ArrayList<Integer> savedAppStack = new java.util.ArrayList<>();
 
     /** v9: TV reflow window — stay maximised across wm size/density changes. */
     private static volatile long reflowUntil;
@@ -271,8 +276,24 @@ final class WindowChrome {
         }
     }
 
+    /**
+     * Content rect of a maximised window: the work area minus the caption bar strip above it.
+     * Since v20 the task bounds are the app's content rect; the custom title bar is drawn in
+     * the barPx band immediately above it instead of covering the top barPx of the app.
+     */
     private static Rect maxRect() {
-        return new Rect(workLeft, workTop, workRight, workBottom);
+        int top = workTop + barPx;
+        if (top > workBottom - 64) top = workTop;
+        return new Rect(workLeft, top, workRight, workBottom);
+    }
+
+    /** Lowest y a window's content may start at so its title bar stays inside the work area. */
+    private static int contentMinTop() {
+        return Math.min(workBottom - 64, workTop + barPx);
+    }
+
+    private static Rect contentWork() {
+        return new Rect(workLeft, contentMinTop(), workRight, workBottom);
     }
 
     /** Dock edge changed from Settings or a taskbar drag: move maximized windows immediately. */
@@ -357,6 +378,7 @@ final class WindowChrome {
         if (wasEnabled) resumeAfterReplug = true;
         main.removeCallbacks(POLL);
         main.removeCallbacks(TASK_KICK);
+        TaskbarShield.hide();
         if (windowManager != null) {
             for (int i = 0; i < entries.size(); i++) {
                 Entry e = entries.valueAt(i);
@@ -564,6 +586,7 @@ final class WindowChrome {
 
     private static void stopLocked() {
         enabled = false;
+        TaskbarShield.hide();
         main.removeCallbacks(POLL);
         main.removeCallbacks(TASK_KICK);
         interaction = null;
@@ -587,6 +610,7 @@ final class WindowChrome {
     /** Remove all chrome while the display is off or the phone is on its keyguard. */
     private static void pauseLocked() {
         if (!paused) log("pausing (display off or keyguard)");
+        TaskbarShield.hide();
         paused = true;
         interaction = null;
         clearAllStrips();
@@ -663,7 +687,7 @@ final class WindowChrome {
             Entry e = entries.valueAt(i);
             if (e.suppressed || e.fullscreen) continue;
             if (e.maximized || (e.bounds.left <= oldWorkLeft + 2
-                    && e.bounds.top <= oldWorkTop + 2
+                    && e.bounds.top <= oldWorkTop + barPx + 4
                     && e.bounds.right >= oldWorkRight - 2
                     && e.bounds.bottom >= oldWorkBottom - 2)) {
                 wasFull.add(e.taskId);
@@ -776,6 +800,22 @@ final class WindowChrome {
             break;
         }
         boolean desktopOnTop = frontTask != null && isDesktopTask(frontTask);
+        // v20: MyOS restores its stock SecondaryDisplayLauncher over the external display
+        // when the phone's recents are cleared (and OAD's process/launcher task vanishes).
+        // Pull the OAD desktop back automatically instead of leaving a black/ZTE screen.
+        if (frontTask != null && "com.zte.mifavor.launcher".equals(frontTask.pkg)
+                && now - lastOadRestoreAt > 1800L) {
+            lastOadRestoreAt = now;
+            log("auto-restoring OAD desktop over ZTE launcher display=" + displayId);
+            final int d = displayId;
+            new Thread(() -> {
+                try {
+                    WmDaemon.sh("am start --user 0 --display " + d + " -n "
+                            + LAUNCHER_PKG + "/.LauncherActivity");
+                } catch (Throwable ignored) {
+                }
+            }, "oad-restore").start();
+        }
         int desiredOwner = (frontTask != null && !desktopOnTop) ? frontTask.taskId : -1;
         if (desktopOnTop != desktopWasOnTop) {
             desktopWasOnTop = desktopOnTop;
@@ -787,6 +827,47 @@ final class WindowChrome {
                     + (desktopOnTop ? " (desktop on top)" : ""));
             chromeOwnerTask = desiredOwner;
         }
+
+        // v20.2: chrome belongs on every visible freeform window whose title bar is not
+        // covered by a higher window. v19 kept only the single frontmost task's overlays
+        // (to stop stale overlays swallowing taps over the desktop); applied to tiled /
+        // side-by-side layouts that stripped the title bar from every non-front window
+        // and left a dead 44px gap above it. Compute per-task visibility from the
+        // top-to-bottom task order instead: a window's title strip is allowed when no
+        // higher visible task's occupied rectangle (content + its caption strip) touches
+        // it. The desktop / ZTE launcher occlude everything below them; a fullscreen task
+        // occludes all others (only its exit pill is shown).
+        HashSet<Integer> chromeAllowed = new HashSet<>();
+        int topAppTaskId = -1;
+        {
+            java.util.ArrayList<Rect> higher = new java.util.ArrayList<>();
+            for (Wm.TaskRec t : tasks) {
+                if (!t.visible) continue;
+                if (isMirrorInputTask(t)) continue;
+                boolean launcher = isDesktopTask(t) || "com.zte.mifavor.launcher".equals(t.pkg);
+                if (launcher) {
+                    Rect hr = new Rect(t.bounds);
+                    if (t.bounds.top > 0) hr.top -= barPx;
+                    higher.add(hr);
+                    continue;
+                }
+                if (t.windowingMode != 5) continue;
+                if (topAppTaskId < 0) topAppTaskId = t.taskId;
+                Rect bar = new Rect(t.bounds.left, t.bounds.top - barPx,
+                        t.bounds.right, t.bounds.top);
+                boolean blocked = false;
+                if (bar.height() > 0) {
+                    for (Rect hr : higher) {
+                        if (Rect.intersects(hr, bar)) { blocked = true; break; }
+                    }
+                }
+                if (!blocked) chromeAllowed.add(t.taskId);
+                Rect occ = new Rect(t.bounds);
+                if (t.bounds.top > 0) occ.top -= barPx;
+                higher.add(occ);
+            }
+        }
+        if (desktopOnTop) chromeAllowed.clear();
 
         // v11: reconcile by the UNION of entries and strippedIds, not strippedIds alone.
         // ensureViews() adds overlay windows before applyStrip() records an id; if the
@@ -820,23 +901,15 @@ final class WindowChrome {
             }
         }
 
-        // v16/v19: keep chrome only for the foreground task. Background app overlays are
-        // trusted, high-z windows: if left in place they cover the foreground app's content
-        // and system dialogs and intercept their touches. Keep the Entry as the state holder
-        // so fullscreen/maximized/bounds survive until this task is frontmost again.
+        // v20.2: an entry stays visible only while its title strip is unoccluded; every
+        // other task (desktop on top, covered by a higher overlapping window, or covered
+        // by a fullscreen task) gets its overlay views detached while its Entry state and
+        // bounds stay tracked so it comes back intact the moment it is uncovered/tiled.
         {
             int hidden = 0, pending = 0;
             for (int i = 0; i < entries.size(); i++) {
                 Entry e = entries.valueAt(i);
-                if (desiredOwner > 0 && e.taskId == desiredOwner) continue;
-                // v19.2: a background fullscreen task would stay a full-display sheet
-                // behind the foreground window, hiding the desktop/taskbar and every
-                // window below it. Leave fullscreen when the task loses foreground so
-                // it becomes an ordinary freeform window again.
-                if (e.fullscreen) {
-                    exitFullscreen(e);
-                    log("chrome auto-exit fullscreen task=" + e.taskId + " for owner=" + desiredOwner);
-                }
+                if (chromeAllowed.contains(e.taskId)) continue;
                 boolean hadViews = e.bar != null || e.leftEdge != null || e.rightEdge != null
                         || e.bottomEdge != null || e.fullExit != null;
                 if (!hadViews) {
@@ -852,8 +925,8 @@ final class WindowChrome {
                 hidden++;
             }
             if (hidden > 0 || pending > 0) {
-                log("chrome suppressed owner=" + desiredOwner + " views=" + hidden
-                        + " pending=" + pending + " kept=" + entries.size());
+                log("chrome suppressed n=" + hidden + " pending=" + pending
+                        + " kept=" + entries.size() + " allowed=" + chromeAllowed);
             }
         }
 
@@ -887,10 +960,7 @@ final class WindowChrome {
                 autoExitFullscreenIfNeeded(t, now);
                 continue;
             }
-            if (desiredOwner > 0 && t.taskId != desiredOwner) {
-                autoExitFullscreenIfNeeded(t, now);
-                continue;
-            }
+            if (t.taskId != topAppTaskId) autoExitFullscreenIfNeeded(t, now);
             boolean eligible = (t.visible || overlayTestDisplay) && t.windowingMode == 5;
             if (!eligible) {
                 Entry old = entries.get(t.taskId);
@@ -920,16 +990,39 @@ final class WindowChrome {
                     if (!e.bounds.equals(t.bounds)) e.bounds.set(t.bounds);
                     e.token = t.token;
                 }
+                if (!chromeAllowed.contains(t.taskId)) {
+                    if (e.fullExit != null && removeViews(e)) e.suppressed = true;
+                    continue;
+                }
                 if (!ensureExitChip(e)) continue;
                 layoutOverlays(e);
                 continue;
             } else if (now >= e.ignorePollUntil) {
+                boolean coversFull = t.bounds.left <= 0 && t.bounds.top <= 0
+                        && t.bounds.right >= realWidth && t.bounds.bottom >= realHeight
+                        && t.appBounds.top <= t.bounds.top;
+                if (coversFull && !e.fullscreen) {
+                    e.fullRestore = new Rect(e.bounds);
+                    e.fullRestoreMaximized = e.maximized;
+                    if (removeViews(e)) e.fullscreen = true;
+                }
                 if (!e.bounds.equals(t.bounds)) {
                     e.bounds.set(t.bounds);
                     layoutOverlays(e);
                 }
                 e.token = t.token;
             } else {
+                continue;
+            }
+            // v20.2: geom/token are tracked for every visible freeform task, but overlay
+            // views only exist while this window's title strip is unoccluded.
+            if (!chromeAllowed.contains(t.taskId)) {
+                if (e.bar != null || e.leftEdge != null || e.rightEdge != null
+                        || e.bottomEdge != null || e.fullExit != null) {
+                    if (removeViews(e)) e.suppressed = true;
+                } else {
+                    e.suppressed = true;
+                }
                 continue;
             }
             if (!ensureViews(e)) continue;
@@ -940,6 +1033,36 @@ final class WindowChrome {
             layoutOverlays(e);
         }
         applyReflowLocked(now);
+        updateTaskbarShieldLocked(tasks, frontTask, desktopOnTop);
+    }
+
+    /** v20: shell-uid touch catcher over the taskbar strip while a freeform app is in front. */
+    private static void updateTaskbarShieldLocked(List<Wm.TaskRec> tasks, Wm.TaskRec frontTask,
+                                                  boolean desktopOnTop) {
+        boolean anyFull = false;
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (!e.suppressed && e.fullscreen) { anyFull = true; break; }
+        }
+        boolean active = !desktopOnTop && frontTask != null && !isDesktopTask(frontTask)
+                && !"com.zte.mifavor.launcher".equals(frontTask.pkg)
+                && frontTask.windowingMode == 5 && !anyFull;
+        if (!enabled || paused) active = false;
+        int tb = Math.round(TASKBAR_DP * density);
+        int x = 0, y = 0, w = 0, h = 0;
+        if (active) {
+            switch (taskbarEdge) {
+                case EDGE_TOP:
+                    x = 0; y = 0; w = realWidth; h = tb; break;
+                case EDGE_LEFT:
+                    x = 0; y = 0; w = tb; h = realHeight; break;
+                case EDGE_RIGHT:
+                    x = realWidth - tb; y = 0; w = tb; h = realHeight; break;
+                default:
+                    x = 0; y = realHeight - tb; w = realWidth; h = tb; break;
+            }
+        }
+        TaskbarShield.update(displayContext, windowManager, displayId, x, y, w, h, active);
     }
 
     /**
@@ -1057,6 +1180,16 @@ final class WindowChrome {
         e.pkg = t.pkg;
         e.activity = t.activity;
         e.bounds.set(t.bounds);
+        // v20: earlier OAD versions kept the task bounds INCLUDING the caption strip and
+        // only inset appBounds. Apps drew from the task's top, so the title bar covered
+        // their top barPx (Douyin's tab row was visibly clipped). Migrate a surviving old
+        // window by moving its content bounds down to the old appBounds top: the bar stays
+        // where it was and the task now ends below it.
+        boolean legacyStrip = t.appBounds.top > t.bounds.top + 2
+                && t.appBounds.top <= t.bounds.top + barPx + 4
+                && t.appBounds.bottom == t.bounds.bottom;
+        if (legacyStrip) e.bounds.top = t.appBounds.top;
+        boolean migrated = legacyStrip;
         e.minW = t.minWidth > 0 ? t.minWidth
                 : Math.round((t.defaultMinDp > 0 ? t.defaultMinDp : 200) * density);
         e.minH = t.minHeight > 0 ? t.minHeight
@@ -1083,16 +1216,22 @@ final class WindowChrome {
             return e;
         }
 
+        boolean wasFullWork = e.bounds.left == workLeft && e.bounds.top == workTop
+                && e.bounds.right == workRight && e.bounds.bottom == workBottom;
+        if (wasFullWork) {
+            migrated = true;
+            e.maximized = true;
+            e.bounds.set(maxRect());
+        }
         boolean changed = fitIntoWorkArea(e, e.bounds);
-        // A window restored at the full work area after a daemon restart is still a
+        // A window restored at the content-maximised rect after a daemon restart is still a
         // maximised window: keep its restore button / drag-to-restore working.
-        if (e.bounds.left == workLeft && e.bounds.top == workTop
-                && e.bounds.right == workRight && e.bounds.bottom == workBottom) {
+        if (e.bounds.equals(maxRect())) {
             e.maximized = true;
             e.maxRestore = defaultRestore(e);
         }
         ensureViews(e);
-        if (changed) {
+        if (changed || migrated) {
             applyAnimated(e, e.bounds);
             e.ignorePollUntil = now + IGNORE_MS;
         } else {
@@ -1104,31 +1243,32 @@ final class WindowChrome {
         return e;
     }
 
-    /** Clamp an existing/new window inside the work rectangle, keeping at least min size. */
+    /** Clamp an existing/new window's content rect inside the usable area (title bar stays visible). */
     private static boolean fitIntoWorkArea(Entry e, Rect r) {
         Rect original = new Rect(r);
-        int ww = Math.max(1, workRight - workLeft);
-        int wh = Math.max(1, workBottom - workTop);
+        Rect area = contentWork();
+        int ww = Math.max(1, area.width());
+        int wh = Math.max(1, area.height());
         int minW = Math.min(e.minW, ww);
         int minH = Math.min(e.minH, wh);
         if (r.width() > ww) r.right = r.left + ww;
         if (r.height() > wh) r.bottom = r.top + wh;
-        if (r.left < workLeft) r.offsetTo(workLeft, r.top);
-        if (r.top < workTop) r.offsetTo(r.left, workTop);
-        if (r.right > workRight) r.offsetTo(workRight - r.width(), r.top);
-        if (r.bottom > workBottom) r.offsetTo(r.left, workBottom - r.height());
+        if (r.left < area.left) r.offsetTo(area.left, r.top);
+        if (r.top < area.top) r.offsetTo(r.left, area.top);
+        if (r.right > area.right) r.offsetTo(area.right - r.width(), r.top);
+        if (r.bottom > area.bottom) r.offsetTo(r.left, area.bottom - r.height());
         if (r.width() < minW) {
             r.right = r.left + minW;
-            if (r.right > workRight) {
-                r.right = workRight;
-                r.left = Math.max(workLeft, workRight - minW);
+            if (r.right > area.right) {
+                r.right = area.right;
+                r.left = Math.max(area.left, area.right - minW);
             }
         }
         if (r.height() < minH) {
             r.bottom = r.top + minH;
-            if (r.bottom > workBottom) {
-                r.bottom = workBottom;
-                r.top = Math.max(workTop, workBottom - minH);
+            if (r.bottom > area.bottom) {
+                r.bottom = area.bottom;
+                r.top = Math.max(area.top, area.bottom - minH);
             }
         }
         return !r.equals(original);
@@ -1136,15 +1276,14 @@ final class WindowChrome {
 
     // ── strip / geometry ─────────────────────────────────────────────────────
 
+    /** v20: app bounds now equal the content rect; no caption inset is applied anymore. */
     private static boolean hasStrip(Wm.TaskRec t, Rect b) {
-        return t.appBounds.left == b.left && t.appBounds.right == b.right
-                && t.appBounds.bottom == b.bottom && t.appBounds.top == b.top + barPx;
+        return t.appBounds.left == b.left && t.appBounds.top == b.top
+                && t.appBounds.right == b.right && t.appBounds.bottom == b.bottom;
     }
 
     private static Rect stripApp(Rect b) {
-        Rect app = new Rect(b);
-        app.top += barPx;
-        return app;
+        return new Rect(b);
     }
 
     /** Reserve (or re-reserve) the caption strip for an entry. */
@@ -1286,12 +1425,13 @@ final class WindowChrome {
     }
 
     private static Rect defaultRestore(Entry e) {
-        int ww = Math.max(1, workRight - workLeft);
-        int wh = Math.max(1, workBottom - workTop);
+        Rect area = contentWork();
+        int ww = Math.max(1, area.width());
+        int wh = Math.max(1, area.height());
         int w = Math.min(ww * 3 / 4, Math.max(e.minW, e.bounds.width()));
         int h = Math.min(wh * 3 / 4, Math.max(e.minH, e.bounds.height()));
-        int left = workLeft + Math.max(0, (ww - w) / 2);
-        int top = workTop + Math.max(0, (wh - h) / 2);
+        int left = area.left + Math.max(0, (ww - w) / 2);
+        int top = area.top + Math.max(0, (wh - h) / 2);
         return new Rect(left, top, left + w, top + h);
     }
 
@@ -1362,7 +1502,7 @@ final class WindowChrome {
         e.wm = windowManager;
         try {
             int w = Math.max(1, e.bounds.width());
-            int x = e.bounds.left, y = e.bounds.top;
+            int x = e.bounds.left, y = e.bounds.top - barPx;
             e.bar = new TitleBarView(displayContext, e);
             e.barLp = makeLp(w, barPx, x, y, "OADChromeBar-" + e.taskId);
             windowManager.addView(e.bar, e.barLp);
@@ -1466,11 +1606,12 @@ final class WindowChrome {
         if (e.bar == null) return;
         Rect b = e.bounds;
         int w = Math.max(1, b.width());
-        // Title bar.
+        int barY = b.top - barPx;
+        // Title bar sits immediately ABOVE the content rect (never on top of the app).
         if (e.barLp.width != w || e.barLp.height != barPx
-                || e.barLp.x != b.left || e.barLp.y != b.top) {
+                || e.barLp.x != b.left || e.barLp.y != barY) {
             e.barLp.width = w; e.barLp.height = barPx;
-            e.barLp.x = b.left; e.barLp.y = b.top;
+            e.barLp.x = b.left; e.barLp.y = barY;
             try { windowManager.updateViewLayout(e.bar, e.barLp); } catch (Throwable ignored) {}
         }
         // Resize strips: straddle the task boundary, biased outward so the grip is easy to hit
@@ -1480,11 +1621,17 @@ final class WindowChrome {
         int outer = Math.max(1, edgePx - inner);
         int maxX = Math.max(0, realWidth - edgePx);
         int maxY = Math.max(0, realHeight - edgePx);
-        int topY = b.top + barPx;
+        int topY = barY;
         int sideH = Math.max(1, b.bottom - topY);
         int leftX = Math.max(0, Math.min(maxX, b.left - outer));
         int rightX = Math.max(0, Math.min(maxX, b.right - inner));
-        int bottomY = Math.max(0, Math.min(maxY, b.bottom - inner));
+        // v20.3: never let the bottom resize grip cross the docked taskbar strip.
+        // Tiled/freeform windows end at workBottom, so the old b.bottom - inner strip
+        // (edgePx tall) covered the upper ~18px of the taskbar and sat above
+        // OADTaskbarShield, swallowing clicks on the top half of tray icons. Clamp the
+        // grip inside the work area so the whole taskbar strip stays reachable.
+        int maxBottomY = Math.max(0, Math.min(maxY, workBottom - edgePx));
+        int bottomY = Math.max(0, Math.min(maxBottomY, b.bottom - inner));
         layoutEdge(e.leftEdge, e.leftLp, leftX, topY, edgePx, sideH, b.left - leftX);
         layoutEdge(e.rightEdge, e.rightLp, rightX, topY, edgePx, sideH, b.right - rightX);
         layoutEdge(e.bottomEdge, e.bottomLp, b.left, bottomY, w, edgePx, b.bottom - bottomY);
@@ -1841,7 +1988,8 @@ final class WindowChrome {
                     Rect r = e.maxRestore != null ? new Rect(e.maxRestore) : defaultRestore(e);
                     fitIntoWorkArea(e, r);
                     int left = Math.round(rawX - r.width() / 2f);
-                    int top = Math.round(rawY - barPx / 2f);
+                    // Cursor is on the title bar; content starts half a bar below it.
+                    int top = Math.round(rawY + barPx / 2f);
                     r.offsetTo(left, top);
                     fitIntoWorkArea(e, r);
                     e.maximized = false;
@@ -1966,18 +2114,204 @@ final class WindowChrome {
         boolean right = mode == M_RIGHT || mode == M_TOP_RIGHT || mode == M_BOTTOM_RIGHT;
         boolean top = mode == M_TOP || mode == M_TOP_LEFT || mode == M_TOP_RIGHT;
         boolean bottom = mode == M_BOTTOM || mode == M_BOTTOM_LEFT || mode == M_BOTTOM_RIGHT;
+        int minTop = contentMinTop();
         if (left) r.left = Math.min(Math.max(r.left, workLeft), r.right - e.minW);
         if (right) r.right = Math.max(Math.min(r.right, workRight), r.left + e.minW);
-        if (top) r.top = Math.min(Math.max(r.top, workTop), r.bottom - e.minH);
+        if (top) r.top = Math.min(Math.max(r.top, minTop), r.bottom - e.minH);
         if (bottom) r.bottom = Math.max(Math.min(r.bottom, workBottom), r.top + e.minH);
         // Whatever happens, never hand WindowManager an empty / inverted rect.
         if (r.right <= r.left) r.right = r.left + e.minW;
         if (r.bottom <= r.top) r.bottom = r.top + e.minH;
     }
 
+    // ── v20: overlay desktop stack save / restore + tile layouts ──────────────
+
+    /** Snapshot visible freeform app tasks (topmost first) while the desktop is still behind them. */
+    static synchronized String saveAppStack(int d) {
+        savedAppStack.clear();
+        try {
+            List<Wm.TaskRec> ts = Wm.tasksOnDisplay(d);
+            if (ts != null) {
+                for (Wm.TaskRec t : ts) {
+                    if (!t.visible || t.windowingMode != 5) continue;
+                    if (isDesktopTask(t) || isMirrorInputTask(t)) continue;
+                    if ("com.zte.mifavor.launcher".equals(t.pkg)) continue;
+                    savedAppStack.add(t.taskId);
+                }
+            }
+        } catch (Throwable e) {
+            log("stack save failed: " + e);
+        }
+        log("stack saved " + savedAppStack);
+        return "OK " + savedAppStack.size();
+    }
+
+    /**
+     * Raise the saved app windows above the desktop again, bottom-most first so their
+     * original z-order is preserved. With {@code keepNew}, a task that appeared since the
+     * save (the app launched from the overlay drawer) is raised last and stays on top.
+     */
+    static synchronized String restoreAppStack(int d, boolean keepNew) {
+        int moved = 0;
+        try {
+            List<Wm.TaskRec> cur = Wm.tasksOnDisplay(d);
+            Integer newTop = null;
+            if (keepNew && cur != null) {
+                for (Wm.TaskRec t : cur) {
+                    if (!t.visible || t.windowingMode != 5) continue;
+                    if (isDesktopTask(t) || isMirrorInputTask(t)) continue;
+                    if ("com.zte.mifavor.launcher".equals(t.pkg)) continue;
+                    if (savedAppStack.contains(t.taskId)) continue;
+                    newTop = t.taskId;
+                    break;
+                }
+            }
+            for (int i = savedAppStack.size() - 1; i >= 0; i--) {
+                int id = savedAppStack.get(i);
+                Wm.TaskRec t = null;
+                try { t = Wm.taskById(d, id); } catch (Throwable ignored) {}
+                if (t == null || t.token == null) continue;
+                try {
+                    Object wct = Wm.newTransaction();
+                    Wm.reorder(wct, t.token, true);
+                    Wm.transition(wct);
+                    moved++;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (newTop != null) {
+                Wm.TaskRec nt = Wm.taskById(d, newTop);
+                if (nt != null && nt.token != null) {
+                    try {
+                        Object wct = Wm.newTransaction();
+                        Wm.reorder(wct, nt.token, true);
+                        Wm.transition(wct);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            log("stack restored moved=" + moved + " keepNew=" + keepNew + " newTop=" + newTop);
+        } catch (Throwable e) {
+            log("stack restore failed: " + e);
+        }
+        return "OK " + moved;
+    }
+
+    /** Tile/cascade the tracked app windows inside the usable work area (main thread). */
+    static void tile(String mode) {
+        if (main == null) return;
+        main.post(() -> {
+            try {
+                tileLocked(mode);
+            } catch (Throwable t) {
+                log("tile failed: " + t);
+            }
+        });
+    }
+
+    private static void tileLocked(String mode) {
+        if (!enabled || display == null) return;
+        ArrayList<Entry> list = new ArrayList<>();
+        final java.util.HashMap<Integer, Rect> spatial = new java.util.HashMap<>();
+        try {
+            List<Wm.TaskRec> ts = Wm.tasksOnDisplay(displayId);
+            if (ts != null) {
+                for (Wm.TaskRec t : ts) {
+                    if (t.windowingMode != 5 || closingUntil.containsKey(t.taskId)) continue;
+                    Entry e = entries.get(t.taskId);
+                    if (e == null || e.fullscreen) continue;
+                    if (t.token != null) e.token = t.token;
+                    spatial.put(t.taskId, new Rect(t.bounds));
+                    list.add(e);
+                }
+            }
+        } catch (Throwable t) {
+            log("tile list failed: " + t);
+            return;
+        }
+        int n = list.size();
+        if (n == 0) return;
+        Rect a = contentWork();
+        int gap = Math.max(4, Math.round(8 * density));
+        int W = a.width(), H = a.height();
+        final int rowBand = Math.max(1, H / 2);
+        // v20.4: order tiles by where the windows currently are, not by the task stack.
+        // cols -> left to right (top to bottom on ties), rows -> top to bottom (left to
+        // right on ties), grid/cascade -> reading order: upper half first, then left to right.
+        // Previously Wm.tasksOnDisplay order decided the slots, so a left/right pair could be
+        // swapped or a grid could reorder a row the user had already arranged.
+        list.sort((e1, e2) -> {
+            Rect r1 = spatial.get(e1.taskId), r2 = spatial.get(e2.taskId);
+            if (r1 == null || r2 == null) return Integer.compare(e1.taskId, e2.taskId);
+            int c;
+            if ("cols".equals(mode)) {
+                c = Integer.compare(r1.centerX(), r2.centerX());
+                if (c != 0) return c;
+                c = Integer.compare(r1.centerY(), r2.centerY());
+                if (c != 0) return c;
+            } else if ("rows".equals(mode)) {
+                c = Integer.compare(r1.centerY(), r2.centerY());
+                if (c != 0) return c;
+                c = Integer.compare(r1.centerX(), r2.centerX());
+                if (c != 0) return c;
+            } else {
+                c = Integer.compare(r1.top / rowBand, r2.top / rowBand);
+                if (c != 0) return c;
+                c = Integer.compare(r1.centerX(), r2.centerX());
+                if (c != 0) return c;
+                c = Integer.compare(r1.top, r2.top);
+                if (c != 0) return c;
+            }
+            return Integer.compare(e1.taskId, e2.taskId);
+        });
+        Log.i(TAG, "tile order mode=" + mode + " ids=" + list.stream()
+                .map(x -> String.valueOf(x.taskId)).collect(java.util.stream.Collectors.joining(",")));
+        int step = Math.max(16, Math.round(30 * density));
+        for (int i = 0; i < n; i++) {
+            Entry e = list.get(i);
+            Rect r;
+            if ("cols".equals(mode)) {
+                int w = (W - gap * (n - 1)) / n;
+                int x = a.left + i * (w + gap);
+                if (i == n - 1) w = a.right - x;
+                r = new Rect(x, a.top, x + w, a.bottom);
+            } else if ("rows".equals(mode)) {
+                int h = (H - gap * (n - 1)) / n;
+                int y = a.top + i * (h + gap);
+                if (i == n - 1) h = a.bottom - y;
+                r = new Rect(a.left, y, a.right, y + h);
+            } else if ("grid".equals(mode)) {
+                int cols = n <= 1 ? 1 : 2;
+                int rows = (n + cols - 1) / cols;
+                int cw = (W - gap * (cols - 1)) / cols;
+                int ch = (H - gap * (rows - 1)) / rows;
+                int col = i % cols, row = i / cols;
+                int x = a.left + col * (cw + gap);
+                int y = a.top + row * (ch + gap);
+                r = new Rect(x, y, x + cw, y + ch);
+            } else { // cascade
+                int w = Math.min(W, Math.round(W * 0.72f));
+                int h = Math.min(H, Math.round(H * 0.76f));
+                int spanX = Math.max(0, W - w);
+                int spanY = Math.max(0, H - h);
+                int offX = n == 1 ? spanX / 2 : (spanX * i) / Math.max(1, n - 1);
+                int offY = n == 1 ? spanY / 2 : (spanY * i) / Math.max(1, n - 1);
+                if (spanX > step * Math.max(0, n - 1)) offX = (spanX - step * (n - 1)) / 2 + step * i;
+                r = new Rect(a.left + offX, a.top + offY, a.left + offX + w, a.top + offY + h);
+            }
+            fitIntoWorkArea(e, r);
+            e.maximized = false;
+            e.maxRestore = null;
+            e.ignorePollUntil = SystemClock.uptimeMillis() + IGNORE_MS;
+            applyAnimated(e, r);
+            layoutOverlays(e);
+        }
+        log("tiled n=" + n + " mode=" + mode);
+    }
+
     // ── logging ─────────────────────────────────────────────────────────────
 
-    private static void log(String msg) {
+    static void log(String msg) {
         Log.i(TAG, msg);
         System.out.println("chrome: " + msg);
     }

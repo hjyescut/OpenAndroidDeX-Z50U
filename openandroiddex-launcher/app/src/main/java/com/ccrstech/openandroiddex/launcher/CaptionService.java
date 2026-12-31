@@ -108,6 +108,36 @@ public final class CaptionService extends AccessibilityService {
         return s == null ? -1 : s.desktopDisplayId;
     }
 
+    /** v20: does the desktop have any visible app window (freeform or fullscreen) right now? */
+    static boolean hasVisibleApp() {
+        CaptionService s = live;
+        if (s == null) return false;
+        for (WmClient.Task t : s.lastShown) {
+            if (!s.isDesktopTask(t)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * v20: bring an already-open app window to the front without relaunching it.
+     * Returns false when the package has no visible task tracked on the desktop, so the
+     * caller can fall back to the normal launch path.
+     */
+    static boolean focusPkg(String pkg) {
+        CaptionService s = live;
+        if (s == null || s.wm == null || pkg == null) return false;
+        final int display = s.desktopDisplayId;
+        if (display < 0) return false;
+        for (WmClient.Task t : s.lastShown) {
+            if (pkg.equals(t.pkg) && !s.isDesktopTask(t)) {
+                final int id = t.taskId;
+                s.wm.post(() -> s.wm.front(display, id));
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ── what a Linux app asks of its window (LinuxWindows), main thread ──
 
     /** Minimise one task, as its caption's minimise does. */

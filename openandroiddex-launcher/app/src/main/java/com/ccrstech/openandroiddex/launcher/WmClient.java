@@ -301,6 +301,21 @@ final class WmClient {
         return ok(request("FRONT " + displayId + " " + taskId));
     }
 
+
+    /** v20: snapshot / restore the visible app stack around an overlay desktop popup or drawer. */
+    boolean stackSave(int displayId) {
+        return ok(request("STACK SAVE " + displayId));
+    }
+
+    boolean stackRestore(int displayId, boolean keepNew) {
+        return ok(request("STACK RESTORE " + displayId + (keepNew ? " NEW" : "")));
+    }
+
+    /** v20: tile or cascade all tracked app windows (cols / rows / grid / cascade). */
+    boolean tile(int displayId, String mode) {
+        return ok(request("TILE " + displayId + " " + mode));
+    }
+
     /** Restack to the bottom. Not a minimise — see {@link #hide}. */
     boolean sendToBack(int displayId, int taskId) {
         return ok(request("BACK " + displayId + " " + taskId));
