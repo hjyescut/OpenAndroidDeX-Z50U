@@ -627,6 +627,21 @@ final class WmClient {
         return ok(request("WINDOWMODE " + taskId + " " + mode));
     }
 
+    /** v20.7 (TNT): pin/unpin a window above the other app windows. */
+    boolean pin(int taskId, boolean on) {
+        return ok(request("PIN " + taskId + " " + (on ? 1 : 0)));
+    }
+
+    /** v20.7: task ids currently pinned ("OK [id ...]"). */
+    String pins() {
+        return request("PINS");
+    }
+
+    /** v20.7 (TNT): close every other app window on the desktop, keeping keepTaskId. */
+    String closeOthers(int keepTaskId) {
+        return request("CLOSEOTHERS " + keepTaskId);
+    }
+
     /** v10: tell wmd which screen edge the desktop taskbar docks to. */
     String taskbarDock(String edge) {
         String r = requestLong("TASKBAR " + edge);

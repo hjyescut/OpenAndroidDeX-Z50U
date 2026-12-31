@@ -3,7 +3,6 @@ package com.ccrstech.openandroiddex.wmd;
 import android.graphics.Rect;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -12,15 +11,18 @@ import java.nio.ByteOrder;
  *
  * Captures two raw frames of the external display (screencap -d <physicalId>,
  * RGBA, at the logical display resolution) and estimates the visible video
- * rectangle by trimming:
- *   - pillarbox columns that stay black across the middle band of the frame,
- *   - letterbox rows that are black/monochrome (text on black) or flat UI grey
- *     (bottom navigation bars), while motion protects dark video content.
+ * rectangle by trimming only bars that are really bars:
+ *   - pillarbox columns that stay pure black top to bottom and static,
+ *   - letterbox rows that are pure black / uniform and static, or a flat grey
+ *     UI bar (bottom navigation) that is colourless and has no variance.
  *
- * The result is in logical display coordinates and is applied by
- * DisplayMirror through SurfaceControl.setDisplayProjection(): the video rect
- * is mapped to the physical panel, preserving aspect (or centre-cropping up to
- * 20% when the detected rect is already close to the panel aspect).
+ * v20.7 hardening: a black bar is only accepted when its pixels are really
+ * black (luminance < 20: letterbox padding is #000, while app chrome such as
+ * Douyin's #161823 tab row is ~25) and the row/column is static; dark film
+ * scenes, grey-scale video with detail, and big floating widgets therefore no
+ * longer get eaten as "bars". The result is in logical display coordinates;
+ * DisplayMirror decides whether the proportional maximum fit is a real gain
+ * (and never stretches or crops the video content).
  */
 final class VideoCropDetector {
     private static final int STEP = 2;
@@ -142,7 +144,7 @@ final class VideoCropDetector {
         // Per-sample masks.
         boolean[] dark = new boolean[n];
         boolean[] gray = new boolean[n];
-        boolean[] mono = new boolean[n];
+        boolean[] color = new boolean[n];
         boolean[] motion = new boolean[n];
         for (int gy = 0, gi = 0; gy < gh; gy++) {
             for (int gx = 0; gx < gw; gx++, gi++) {
@@ -151,101 +153,104 @@ final class VideoCropDetector {
                 int gr = 0;
                 if (gx + 1 < gw) gr = Math.max(gr, Math.abs(l - (lum1[gi + 1] & 255)));
                 if (gy + 1 < gh) gr = Math.max(gr, Math.abs(l - (lum1[gi + gw] & 255)));
-                dark[gi] = l < 26;
-                mono[gi] = c < 22;
-                gray[gi] = l > 45 && l < 170 && c < 25 && gr < 10;
+                // v20.7: "black" means pure black (#000 letterbox padding, luminance ~11);
+                // app chrome (#161823 ~ 25) and dark film frames are NOT black bars.
+                dark[gi] = l < 20;
+                gray[gi] = l >= 55 && l <= 190 && c < 26 && gr < 8;
+                color[gi] = c > 24;
                 motion[gi] = Math.abs(l - (lum2[gi] & 255)) > 14;
             }
         }
 
-        // 1) Pillarbox trim: columns that are dark through the middle 40% and static.
-        int yb0 = Math.max(1, (int) (gh * 0.30));
-        int yb1 = Math.min(gh - 1, (int) (gh * 0.70));
+        // 1) Pillarbox trim: columns that stay pure black top to bottom. Wide smoothing
+        //    bridges small UI marks inside a bar; the raw pass then lands on the edge.
+        //    Moving dark pictures are protected by colMot (real video is never static).
         float[] colDark = new float[gw];
         float[] colMot = new float[gw];
         for (int gx = 0; gx < gw; gx++) {
             int dk = 0, mv = 0;
             for (int gy = 0; gy < gh; gy++) {
                 int gi = gy * gw + gx;
+                if (dark[gi]) dk++;
                 if (motion[gi]) mv++;
-                if (gy >= yb0 && gy < yb1 && dark[gi]) dk++;
             }
-            colDark[gx] = dk / (float) Math.max(1, yb1 - yb0);
+            colDark[gx] = dk / (float) gh;
             colMot[gx] = mv / (float) gh;
         }
         float[] colDarkS = smooth(colDark, 31);
         int x0 = 0, x1 = gw - 1;
-        // Wide smoothing jumps over icons / labels drawn inside a black bar; the
-        // raw refine pass then lands exactly on the picture edge.
-        while (x0 < gw * 0.46f && colDarkS[x0] > 0.72f
-                && (colMot[x0] < 0.06f || colDark[x0] > 0.90f)) x0++;
-        while (x0 < gw * 0.46f && colDark[x0] > 0.72f
-                && (colMot[x0] < 0.06f || colDark[x0] > 0.90f)) x0++;
-        while (x1 > gw * 0.54f && colDarkS[x1] > 0.72f
-                && (colMot[x1] < 0.06f || colDark[x1] > 0.90f)) x1--;
-        while (x1 > gw * 0.54f && colDark[x1] > 0.72f
-                && (colMot[x1] < 0.06f || colDark[x1] > 0.90f)) x1--;
-        boolean blackTrim = avg(colDark, 0, x0) > 0.55f || avg(colDark, x1 + 1, gw) > 0.55f;
+        while (x0 < gw * 0.46f && colDarkS[x0] > 0.82f
+                && (colMot[x0] < 0.02f || colDark[x0] > 0.95f)) x0++;
+        while (x0 < gw * 0.46f && colDark[x0] > 0.82f
+                && (colMot[x0] < 0.02f || colDark[x0] > 0.95f)) x0++;
+        while (x1 > gw * 0.54f && colDarkS[x1] > 0.82f
+                && (colMot[x1] < 0.02f || colDark[x1] > 0.95f)) x1--;
+        while (x1 > gw * 0.54f && colDark[x1] > 0.82f
+                && (colMot[x1] < 0.02f || colDark[x1] > 0.95f)) x1--;
+        boolean blackTrim = avg(colDark, 0, x0) > 0.70f || avg(colDark, x1 + 1, gw) > 0.70f;
         int leftBlack = x0, rightBlack = gw - 1 - x1;
 
-        // 2) Letterbox trim inside x0..x1: black/text rows or flat grey UI bars.
-        int[] rowD = new int[gh], rowG = new int[gh], rowM = new int[gh], rowMot = new int[gh];
-        int[] rowCol = new int[gh];
-        long[] rowLum = new long[gh];
+        // 2) Letterbox trim inside x0..x1: pure-black uniform rows or flat grey UI bars.
+        //    Per-row statistics: dark fraction, grey fraction, motion, colour fraction,
+        //    luminance mean and standard deviation (uniformity).
+        int[] rowD = new int[gh], rowG = new int[gh], rowMot = new int[gh], rowCol = new int[gh];
+        long[] rowLum = new long[gh], rowLum2 = new long[gh];
         for (int gy = 0; gy < gh; gy++) {
             int base = gy * gw;
-            int dk = 0, gr = 0, mo = 0, mv = 0, co = 0;
-            long ls = 0;
+            int dk = 0, gr = 0, mv = 0, co = 0;
+            long ls = 0, ls2 = 0;
             for (int gx = x0; gx <= x1; gx++) {
                 int gi = base + gx;
                 if (dark[gi]) dk++;
                 if (gray[gi]) gr++;
-                if (mono[gi]) mo++;
                 if (motion[gi]) mv++;
-                if ((chroma[gi] & 255) > 24) co++;
-                ls += (lum1[gi] & 255);
+                if (color[gi]) co++;
+                int l = lum1[gi] & 255;
+                ls += l;
+                ls2 += (long) l * l;
             }
-            rowD[gy] = dk; rowG[gy] = gr; rowM[gy] = mo; rowMot[gy] = mv;
-            rowCol[gy] = co; rowLum[gy] = ls;
+            rowD[gy] = dk; rowG[gy] = gr; rowMot[gy] = mv; rowCol[gy] = co;
+            rowLum[gy] = ls; rowLum2[gy] = ls2;
         }
         int cols = Math.max(1, x1 - x0 + 1);
-        int y0 = 0, y1 = gh - 1;
         float[] rowBar = new float[gh];
         for (int gy = 0; gy < gh; gy++) {
-            rowBar[gy] = isBarRow(gy, rowD, rowG, rowM, rowMot, rowCol, rowLum, cols) ? 1f : 0f;
+            rowBar[gy] = isBarRow(gy, rowD, rowG, rowMot, rowCol, rowLum, rowLum2, cols) ? 1f : 0f;
         }
-        float[] rowBarS = smooth(rowBar, 31);
-        while (y0 < gh * 0.46f && rowBarS[y0] > 0.68f) y0++;
-        while (y0 < gh * 0.46f && isBarRow(y0, rowD, rowG, rowM, rowMot, rowCol, rowLum, cols)) y0++;
-        while (y1 > gh * 0.54f && rowBarS[y1] > 0.68f) y1--;
-        while (y1 > gh * 0.54f && isBarRow(y1, rowD, rowG, rowM, rowMot, rowCol, rowLum, cols)) y1--;
-        if (y0 > gh * 0.02f && avgInt(rowD, 0, y0) / (float) cols > 0.55f) blackTrim = true;
-        if (y1 < gh * 0.98f && avgInt(rowD, y1 + 1, gh) / (float) cols > 0.55f) blackTrim = true;
+        float[] rowBarS = smooth(rowBar, 11);
+        int y0 = 0, y1 = gh - 1;
+        while (y0 < gh * 0.46f && rowBarS[y0] > 0.62f) y0++;
+        while (y0 < gh * 0.46f && isBarRow(y0, rowD, rowG, rowMot, rowCol, rowLum, rowLum2, cols)) y0++;
+        while (y1 > gh * 0.54f && rowBarS[y1] > 0.62f) y1--;
+        while (y1 > gh * 0.54f && isBarRow(y1, rowD, rowG, rowMot, rowCol, rowLum, rowLum2, cols)) y1--;
+        if (y0 > gh * 0.02f && avgInt(rowD, 0, y0) / (float) cols > 0.75f) blackTrim = true;
+        if (y1 < gh * 0.98f && avgInt(rowD, y1 + 1, gh) / (float) cols > 0.75f) blackTrim = true;
 
-        // 3) Refine pillarbox trim after row trim.
+        // 3) Refine pillarbox trim after row trim (only the video's own rows).
         int y0s = Math.max(0, y0), y1s = Math.min(gh - 1, y1);
-        for (int gx = 0; gx < gw; gx++) {
-            int dk = 0, mv = 0;
-            for (int gy = 0; gy < gh; gy++) {
-                int gi = gy * gw + gx;
-                if (motion[gi]) mv++;
-                if (gy >= y0s && gy <= y1s && dark[gi]) dk++;
+        if (y1s > y0s + 8) {
+            for (int gx = 0; gx < gw; gx++) {
+                int dk = 0, mv = 0;
+                for (int gy = 0; gy < gh; gy++) {
+                    int gi = gy * gw + gx;
+                    if (motion[gi]) mv++;
+                    if (gy >= y0s && gy <= y1s && dark[gi]) dk++;
+                }
+                colDark[gx] = dk / (float) (y1s - y0s + 1);
+                colMot[gx] = mv / (float) gh;
             }
-            colDark[gx] = dk / (float) Math.max(1, y1s - y0s + 1);
-            colMot[gx] = mv / (float) gh;
-        }
-        // re-smooth into a fresh array (wide pass + raw refine, same as pass 1)
-        float[] colDark2 = smooth(colDark, 31);
-        while (x0 < gw * 0.46f && colDark2[x0] > 0.72f
-                && (colMot[x0] < 0.06f || colDark[x0] > 0.90f)) x0++;
-        while (x0 < gw * 0.46f && colDark[x0] > 0.72f
-                && (colMot[x0] < 0.06f || colDark[x0] > 0.90f)) x0++;
-        while (x1 > gw * 0.54f && colDark2[x1] > 0.72f
-                && (colMot[x1] < 0.06f || colDark[x1] > 0.90f)) x1--;
-        while (x1 > gw * 0.54f && colDark[x1] > 0.72f
-                && (colMot[x1] < 0.06f || colDark[x1] > 0.90f)) x1--;
-        if (x0 > leftBlack + 2 || (gw - 1 - x1) > rightBlack + 2) {
-            if (avg(colDark, 0, x0) > 0.55f || avg(colDark, x1 + 1, gw) > 0.55f) blackTrim = true;
+            colDarkS = smooth(colDark, 31);
+            while (x0 < gw * 0.46f && colDarkS[x0] > 0.82f
+                    && (colMot[x0] < 0.02f || colDark[x0] > 0.95f)) x0++;
+            while (x0 < gw * 0.46f && colDark[x0] > 0.82f
+                    && (colMot[x0] < 0.02f || colDark[x0] > 0.95f)) x0++;
+            while (x1 > gw * 0.54f && colDarkS[x1] > 0.82f
+                    && (colMot[x1] < 0.02f || colDark[x1] > 0.95f)) x1--;
+            while (x1 > gw * 0.54f && colDark[x1] > 0.82f
+                    && (colMot[x1] < 0.02f || colDark[x1] > 0.95f)) x1--;
+            if (x0 > leftBlack + 2 || (gw - 1 - x1) > rightBlack + 2) {
+                if (avg(colDark, 0, x0) > 0.70f || avg(colDark, x1 + 1, gw) > 0.70f) blackTrim = true;
+            }
         }
 
         if (!blackTrim) {
@@ -268,6 +273,12 @@ final class VideoCropDetector {
             log("smart crop: rejected tiny candidate " + r.toShortString() + " frac=" + frac);
             return null;
         }
+        double aspect = r.width() / (double) r.height();
+        if (aspect < 0.2 || aspect > 5.0) {
+            log("smart crop: rejected implausible aspect " + r.toShortString()
+                    + " aspect=" + String.format(java.util.Locale.ROOT, "%.2f", aspect));
+            return null;
+        }
         log("smart crop: " + w + "x" + h + " -> " + r.toShortString()
                 + " (" + r.width() + "x" + r.height() + ", " + Math.round(frac * 100) + "%)");
         return r;
@@ -287,18 +298,26 @@ final class VideoCropDetector {
         return s / (to - from);
     }
 
-    private static boolean isBarRow(int y, int[] rd, int[] rg, int[] rm, int[] rmot,
-                                    int[] rcol, long[] rlum, int cols) {
+    /**
+     * A row is a bar only when it is static and uniform:
+     *  - pure black letterbox row: >= 93% pure-black pixels, low deviation;
+     *  - near-black uniform row (encoding noise);
+     *  - flat grey UI bar: >= 72% flat grey, colourless, no motion, low deviation.
+     * Anything with motion or texture (dark scenes, grey-scale footage) is content.
+     */
+    private static boolean isBarRow(int y, int[] rd, int[] rg, int[] rmot,
+                                    int[] rcol, long[] rlum, long[] rlum2, int cols) {
         float d = rd[y] / (float) cols;
+        float mo = rmot[y] / (float) cols;
+        if (mo > 0.02f) return false;
+        double mean = rlum[y] / (double) cols;
+        double var = rlum2[y] / (double) cols - mean * mean;
+        double std = Math.sqrt(Math.max(0.0, var));
+        if (d >= 0.93f && std < 14.0) return true;
+        if (d >= 0.86f && std < 8.0) return true;
         float g = rg[y] / (float) cols;
-        float m = rm[y] / (float) cols;
-        if (rmot[y] > cols * 0.06f && d < 0.90f) return false;
-        if (d > 0.90f || (d > 0.62f && m > 0.90f) || d > 0.78f || g > 0.66f) return true;
-        // Flat grey navigation bars with icons/text: not every pixel is flat grey,
-        // but the row has almost no colour, low motion and a neutral grey level.
-        int lum = (int) (rlum[y] / cols);
-        float colorFrac = rcol[y] / (float) cols;
-        return colorFrac < 0.08f && lum >= 80 && lum <= 180;
+        float col = rcol[y] / (float) cols;
+        return g >= 0.72f && col < 0.06f && mean >= 60 && mean <= 190 && std < 12.0;
     }
 
     private static float[] smooth(float[] v, int k) {

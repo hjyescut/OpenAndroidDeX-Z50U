@@ -86,6 +86,9 @@ final class PhoneCastBar {
     private boolean handleAdded;
     private int screenW, screenH;
     private View menuRoot;
+    // v20.7: compact quick menu opened from the edge tab; "更多设置" opens the full panel.
+    private View quickRoot;
+    private TextView qStateView, qTvBtn, qMirrorBtn, qFitBtn;
     private CastState state = new CastState();
     private String phonePkg;
     private String phoneLabel;
@@ -179,6 +182,7 @@ final class PhoneCastBar {
         mirrorActive = false;
         main.removeCallbacksAndMessages(null);
         hideMenu();
+        hideQuickMenu();
         hideBurnShade(false);
         removeHandle();
         removeMirrorOverlay();
@@ -212,8 +216,10 @@ final class PhoneCastBar {
             handle.setBackground(bg);
             handle.setElevation(dp(6));
             handle.setOnClickListener(v -> {
-                if (menuRoot != null) hideMenu();
-                else showMenu();
+                // v20.7: edge tab -> compact quick menu -> "更多设置" -> full details.
+                if (quickRoot != null) hideQuickMenu();
+                else if (menuRoot != null) hideMenu();
+                else showQuickMenu();
             });
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                     dp(26), dp(92),
@@ -326,6 +332,121 @@ final class PhoneCastBar {
         } catch (Throwable t) {
             menuRoot = null;
             DexLog.warn("cast", "cast menu show failed", t);
+        }
+    }
+
+    // ── v20.7: two-level cast menu (edge tab -> quick menu -> detailed panel) ──
+
+    private void showQuickMenu() {
+        if (phoneWm == null || phoneCtx == null) return;
+        hideQuickMenu();
+        hideMenu();
+        try {
+            final int panelW = Math.min(screenW - dp(12), dp(238));
+            MenuPanel root = new MenuPanel(phoneCtx);
+            root.onOutside = this::hideQuickMenu;
+            LinearLayout panel = new LinearLayout(phoneCtx);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            panel.setPadding(dp(10), dp(8), dp(10), dp(10));
+            panel.setBackground(roundStroke(phoneCtx, BG, 14, DIVIDER));
+
+            LinearLayout header = new LinearLayout(phoneCtx);
+            header.setOrientation(LinearLayout.HORIZONTAL);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            TextView title = new TextView(phoneCtx);
+            title.setText("投屏");
+            title.setTextColor(TEXT);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
+            header.addView(title, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            header.addView(chipView(phoneCtx, "收起 ▸", this::hideQuickMenu));
+            panel.addView(header);
+
+            qStateView = new TextView(phoneCtx);
+            qStateView.setTextColor(DIM);
+            qStateView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            qStateView.setPadding(0, dp(4), 0, dp(5));
+            panel.addView(qStateView);
+
+            LinearLayout modeRow = row();
+            qTvBtn = chipView(phoneCtx, "TV 模式", () -> switchMode("tv"));
+            qMirrorBtn = chipView(phoneCtx, "镜像模式", () -> switchMode("mirror"));
+            modeRow.addView(qTvBtn, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            modeRow.addView(spacer(dp(5)));
+            modeRow.addView(qMirrorBtn, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            panel.addView(modeRow);
+
+            LinearLayout actRow = row();
+            actRow.setPadding(0, dp(5), 0, 0);
+            qFitBtn = chipView(phoneCtx, "去黑边", this::toggleFit);
+            TextView more = chipView(phoneCtx, "更多设置 ▸", () -> {
+                hideQuickMenu();
+                showMenu();
+            });
+            actRow.addView(qFitBtn, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            actRow.addView(spacer(dp(5)));
+            actRow.addView(more, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+            panel.addView(actRow);
+
+            root.addView(panel, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    panelW, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                            | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.END;
+            lp.x = dp(2);
+            int anchorY = handleLp != null ? handleLp.y : Math.round(screenH * 0.42f);
+            lp.y = Math.max(dp(54), Math.min(screenH - dp(260), anchorY - dp(20)));
+            lp.setTitle("OAD Cast Quick Menu");
+            phoneWm.addView(root, lp);
+            quickRoot = root;
+            idleSince = 0;
+            updateMenuState();
+            refreshOnce();
+        } catch (Throwable t) {
+            quickRoot = null;
+            DexLog.warn("cast", "quick menu show failed", t);
+        }
+    }
+
+    private void hideQuickMenu() {
+        if (phoneWm != null && quickRoot != null) {
+            try {
+                phoneWm.removeView(quickRoot);
+            } catch (Throwable ignored) {
+            }
+        }
+        quickRoot = null;
+        qStateView = qTvBtn = qMirrorBtn = qFitBtn = null;
+    }
+
+    private void updateQuickState() {
+        if (quickRoot == null) return;
+        if (qStateView != null) {
+            if (state.ext <= 0) {
+                qStateView.setText("未检测到外接显示器");
+            } else {
+                qStateView.setText(("tv".equals(state.mode) ? "TV 模式" : "镜像模式")
+                        + " · " + state.extW + "×" + state.extH
+                        + " · 去黑边 " + (state.fit ? "开" : "关"));
+            }
+        }
+        styleChip(qTvBtn, "tv".equals(state.mode));
+        styleChip(qMirrorBtn, "mirror".equals(state.mode));
+        if (qFitBtn != null) {
+            qFitBtn.setText(state.fit ? "去黑边：开" : "去黑边：关");
+            styleChip(qFitBtn, state.fit);
         }
     }
 
@@ -680,7 +801,10 @@ final class PhoneCastBar {
             }
             if (panelOff || burnShadeOn) {
                 if (panelOff && burnShadeOn) hideBurnShade(false);
-                if (panelOff) hideMenu();
+                if (panelOff) {
+                    hideMenu();
+                    hideQuickMenu();
+                }
                 removeHandle();
             } else {
                 ensureHandle(true);
@@ -691,6 +815,7 @@ final class PhoneCastBar {
             focusWanted = -2;
             saveFocusPin();
             hideMenu();
+            hideQuickMenu();
             hideBurnShade(false);
             removeHandle();
         }
@@ -789,7 +914,7 @@ final class PhoneCastBar {
         if (!attached) return;
         boolean cond = autoBurnMin > 0 && !burnShadeOn && state.ext > 0
                 && state.panel != 0 && !panelOff && "tv".equals(state.mode)
-                && state.focus == state.ext && menuRoot == null;
+                && state.focus == state.ext && menuRoot == null && quickRoot == null;
         long now = android.os.SystemClock.uptimeMillis();
         if (!cond) {
             idleSince = 0;
@@ -874,6 +999,7 @@ final class PhoneCastBar {
     }
 
     private void updateMenuState() {
+        updateQuickState();
         if (menuRoot == null) return;
         boolean extOn = state.ext > 0;
         if (stateView != null) {

@@ -181,6 +181,9 @@ final class WindowChrome {
     private static int chromeOwnerTask = -1;
     /** v17: chrome was active before a hotplug invalidated its display; re-arm when ready. */
     private static boolean resumeAfterReplug;
+    /** v20.7 (TNT): task ids pinned to stay above the other app windows. */
+    private static final HashSet<Integer> pinnedTasks = new HashSet<>();
+    private static long lastPinRaiseAt;
 
     private WindowChrome() {
     }
@@ -823,6 +826,9 @@ final class WindowChrome {
                 wasFull.add(e.taskId);
             }
         }
+        // v20.7 (TNT): relative scale for every free window across a resolution change.
+        float sx = w / (float) Math.max(1, realWidth);
+        float sy = h / (float) Math.max(1, realHeight);
         density = dens;
         realWidth = w;
         realHeight = h;
@@ -864,7 +870,21 @@ final class WindowChrome {
             }
             if (wasFull.contains(e.taskId)) e.maximized = true;
             Rect want = new Rect(e.bounds);
-            boolean changed = fitIntoWorkArea(e, want);
+            boolean changed = false;
+            if (e.maxRestore != null) {
+                e.maxRestore.set(Math.round(e.maxRestore.left * sx), Math.round(e.maxRestore.top * sy),
+                        Math.round(e.maxRestore.right * sx), Math.round(e.maxRestore.bottom * sy));
+            }
+            if (!e.maximized) {
+                // v20.7 (TNT): a resolution change keeps a free window's relative place and
+                // size: scale its rect into the new logical screen (2240x1260 -> 1920x1080
+                // -> back restores the exact original rectangle) instead of leaving it at
+                // the old pixel size, where it shrank or overflowed the work area.
+                want.set(Math.round(e.bounds.left * sx), Math.round(e.bounds.top * sy),
+                        Math.round(e.bounds.right * sx), Math.round(e.bounds.bottom * sy));
+                changed = !want.equals(e.bounds);
+            }
+            changed = fitIntoWorkArea(e, want) || changed;
             if (e.maximized) {
                 want = maxRect();
                 changed = true;
@@ -938,6 +958,35 @@ final class WindowChrome {
         Set<Integer> present = new HashSet<>();
         for (Wm.TaskRec t : tasks) present.add(t.taskId);
 
+        // v20.7 (TNT): pinned windows stay above the other app windows. If the topmost
+        // visible freeform task is not pinned, raise the first visible pinned one.
+        if (!pinnedTasks.isEmpty()) {
+            synchronized (pinnedTasks) {
+                pinnedTasks.retainAll(present);
+            }
+            Wm.TaskRec topApp = null;
+            Wm.TaskRec pinTop = null;
+            for (Wm.TaskRec t : tasks) {
+                if (!t.visible || t.windowingMode != 5) continue;
+                if (isDesktopTask(t) || isMirrorInputTask(t) || isTaskbarMenuTask(t)) continue;
+                if (topApp == null) topApp = t;
+                if (pinTop == null && pinnedTasks.contains(t.taskId)) pinTop = t;
+                if (topApp != null && pinTop != null) break;
+            }
+            if (pinTop != null && pinTop != topApp && pinTop.token != null
+                    && now - lastPinRaiseAt > 500L) {
+                lastPinRaiseAt = now;
+                try {
+                    Object wct = Wm.newTransaction();
+                    Wm.reorder(wct, pinTop.token, true);
+                    Wm.transition(wct);
+                    log("pin raise task=" + pinTop.taskId);
+                } catch (Throwable t) {
+                    logThrottled("pin raise: " + t);
+                }
+            }
+        }
+
         // v16/v19: the launcher task is an opaque, full-display window. When it is the first
         // visible root task (top-to-bottom order verified by LIST/dumpsys), any still-listed
         // background app is behind it: its caption bar must be down even if MyOS leaves the
@@ -990,12 +1039,22 @@ final class WindowChrome {
         // occludes all others (only its exit pill is shown).
         HashSet<Integer> chromeAllowed = new HashSet<>();
         int topAppTaskId = -1;
+        boolean taskbarMenuUp = false;
         {
             java.util.ArrayList<Rect> higher = new java.util.ArrayList<>();
             for (Wm.TaskRec t : tasks) {
                 if (!t.visible) continue;
                 if (isMirrorInputTask(t)) continue;
-                if (isTaskbarMenuTask(t)) continue;
+                if (isTaskbarMenuTask(t)) {
+                    // v20.7: the taskbar tile menu opens as a freeform window of its own
+                    // over the lower part of the window it belongs to. Count it as an
+                    // occluder so that window's chrome (its bottom caption strip above
+                    // all) is detached while the menu is up; the overlay used to sit over
+                    // the menu's last rows and swallow the taps meant for them.
+                    taskbarMenuUp = true;
+                    higher.add(new Rect(t.bounds));
+                    continue;
+                }
                 boolean launcher = isDesktopTask(t) || "com.zte.mifavor.launcher".equals(t.pkg);
                 if (launcher) {
                     Rect hr = new Rect(t.bounds);
@@ -1019,7 +1078,7 @@ final class WindowChrome {
                 higher.add(occ);
             }
         }
-        if (desktopOnTop) chromeAllowed.clear();
+        if (desktopOnTop || taskbarMenuUp) chromeAllowed.clear();
 
         // v11: reconcile by the UNION of entries and strippedIds, not strippedIds alone.
         // ensureViews() adds overlay windows before applyStrip() records an id; if the
@@ -1204,6 +1263,7 @@ final class WindowChrome {
             if (!e.suppressed && e.fullscreen) { anyFull = true; fullTaskId = e.taskId; break; }
         }
         boolean active = !desktopOnTop && frontTask != null && !isDesktopTask(frontTask)
+                && !isTaskbarMenuTask(frontTask)
                 && !"com.zte.mifavor.launcher".equals(frontTask.pkg)
                 && frontTask.windowingMode == 5 && !anyFull;
         if (!enabled || paused) active = false;
@@ -1328,8 +1388,8 @@ final class WindowChrome {
         int lastTapTask = -1;
 
         TitleBarView bar;
-        EdgeView leftEdge, rightEdge, bottomEdge;
-        WindowManager.LayoutParams barLp, leftLp, rightLp, bottomLp;
+        EdgeView leftEdge, rightEdge, bottomEdge, topEdge;
+        WindowManager.LayoutParams barLp, leftLp, rightLp, bottomLp, topLp;
         FullscreenExitView fullExit;
         WindowManager.LayoutParams fullExitLp;
         int lpBarX, lpBarY, lpBarW, lpBarH;
@@ -1540,6 +1600,51 @@ final class WindowChrome {
             if (e != null) toggleMaximize(e);
             else log("togglemax: no entry task=" + taskId);
         });
+    }
+
+    /** v20.7 (TNT): pin/unpin a window on top (taskbar menu). */
+    static void setPinnedTask(int taskId, boolean on) {
+        if (main == null) return;
+        main.post(() -> {
+            synchronized (pinnedTasks) {
+                if (on) pinnedTasks.add(taskId);
+                else pinnedTasks.remove(taskId);
+            }
+            lastPinRaiseAt = 0;
+            log("pin task=" + taskId + " on=" + on + " pinned=" + pinnedTasks);
+        });
+    }
+
+    /** v20.7: pinned task ids for the launcher's menu state ("OK [id id ...]"). */
+    static String pinnedList() {
+        StringBuilder b = new StringBuilder("OK");
+        synchronized (pinnedTasks) {
+            for (Integer id : pinnedTasks) b.append(' ').append(id);
+        }
+        return b.toString();
+    }
+
+    /** v20.7 (TNT): close every other app window on the display, keeping keepTaskId. */
+    static String closeOtherTasks(int displayId, int keepTaskId) {
+        int closed = 0;
+        try {
+            List<Wm.TaskRec> ts = Wm.tasksOnDisplay(displayId);
+            if (ts != null) {
+                for (Wm.TaskRec t : ts) {
+                    if (t.taskId == keepTaskId || t.windowingMode != 5) continue;
+                    if (LAUNCHER_PKG.equals(t.pkg)) continue;
+                    try {
+                        Wm.removeTask(t.taskId);
+                        closed++;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            return "ERR " + t;
+        }
+        log("closeothers keep=" + keepTaskId + " closed=" + closed);
+        return "OK " + closed;
     }
 
     /** v20.6 (TNT-inspired): window display strategies chosen from a taskbar tile's menu. */
@@ -1801,14 +1906,14 @@ final class WindowChrome {
     private static boolean ensureViews(Entry e) {
         if (e.fullscreen) return ensureExitChip(e);
         if (e.bar != null && e.leftEdge != null && e.rightEdge != null && e.bottomEdge != null
-                && e.fullExit == null) {
+                && e.topEdge != null && e.fullExit == null) {
             return true;
         }
         // A previous add/remove partially failed: clear the surviving handles first, and
         // if WindowManager still refuses, retry on the next poll rather than building a
         // second set of overlays with stale views left behind.
         if (e.bar != null || e.leftEdge != null || e.rightEdge != null || e.bottomEdge != null
-                || e.fullExit != null) {
+                || e.topEdge != null || e.fullExit != null) {
             if (!removeViews(e)) return false;
         }
         if (windowManager == null || displayContext == null) return false;
@@ -1824,12 +1929,16 @@ final class WindowChrome {
             e.leftEdge = new EdgeView(displayContext, e, M_LEFT);
             e.rightEdge = new EdgeView(displayContext, e, M_RIGHT);
             e.bottomEdge = new EdgeView(displayContext, e, M_BOTTOM);
+            // v20.7: top edge grip, active in bottom title-bar mode (see layoutOverlays).
+            e.topEdge = new EdgeView(displayContext, e, M_TOP);
             e.leftLp = makeLp(1, 1, 0, 0, "OADChromeL-" + e.taskId);
             e.rightLp = makeLp(1, 1, 0, 0, "OADChromeR-" + e.taskId);
             e.bottomLp = makeLp(1, 1, 0, 0, "OADChromeB-" + e.taskId);
+            e.topLp = makeLp(1, 1, -4, -4, "OADChromeT-" + e.taskId);
             windowManager.addView(e.leftEdge, e.leftLp);
             windowManager.addView(e.rightEdge, e.rightLp);
             windowManager.addView(e.bottomEdge, e.bottomLp);
+            windowManager.addView(e.topEdge, e.topLp);
             return true;
         } catch (Throwable t) {
             logThrottled("add overlay: " + t);
@@ -1865,7 +1974,7 @@ final class WindowChrome {
     private static boolean removeViews(Entry e) {
         WindowManager wm = e.wm != null ? e.wm : windowManager;
         if (wm != null) {
-            View[] views = {e.bar, e.leftEdge, e.rightEdge, e.bottomEdge, e.fullExit};
+            View[] views = {e.bar, e.leftEdge, e.rightEdge, e.bottomEdge, e.fullExit, e.topEdge};
             View[] kept = new View[views.length];
             boolean ok = true;
             for (int i = 0; i < views.length; i++) {
@@ -1886,16 +1995,18 @@ final class WindowChrome {
             e.rightEdge = (EdgeView) kept[2];
             e.bottomEdge = (EdgeView) kept[3];
             e.fullExit = (FullscreenExitView) kept[4];
+            e.topEdge = (EdgeView) kept[5];
             if (e.bar == null) { e.barLp = null; e.lpBarW = 0; e.lpBarH = 0; e.lpBarX = 0; e.lpBarY = 0; }
             if (e.leftEdge == null) e.leftLp = null;
             if (e.rightEdge == null) e.rightLp = null;
             if (e.bottomEdge == null) e.bottomLp = null;
+            if (e.topEdge == null) e.topLp = null;
             if (e.fullExit == null) e.fullExitLp = null;
             if (ok) e.wm = null;
             return ok;
         }
-        if (e.bar != null || e.leftEdge != null || e.rightEdge != null
-                || e.bottomEdge != null || e.fullExit != null) {
+        if (e.bar != null || e.leftEdge != null || e.rightEdge != null || e.bottomEdge != null
+                || e.topEdge != null || e.fullExit != null) {
             return false;       // no WindowManager to detach through; keep retrying later
         }
         return true;
@@ -1909,16 +2020,50 @@ final class WindowChrome {
             int ch = Math.max(1, Math.round(FULL_EXIT_H_DP * density));
             int cx = Math.max(0, (realWidth - cw) / 2);
             int cy = Math.max(0, Math.round(FULL_EXIT_TOP_DP * density));
-            // Smart video crop maps a cropped layerStack rect onto the panel; keep the
-            // exit pill inside that rect so it stays visible (and centred on physical).
-            Rect crop = DisplayMirror.videoCropRect();
-            if (crop != null && !crop.isEmpty()) {
-                cx = Math.max(crop.left, Math.min(crop.right - cw, crop.centerX() - cw / 2));
-                cy = Math.max(crop.top, crop.top + Math.round(FULL_EXIT_TOP_DP * density));
+            int ww = cw, wh = ch, gx = 0, gy = 0;
+            // v20.7: under an active display-projection crop the logical layer space and
+            // the physical panel no longer coincide. Everything in the layer stack (this
+            // capsule included) is DRAWN where the projection puts it, while the input
+            // viewport is not projected: a tap at a physical point is reported in plain
+            // logical coordinates. Cover BOTH the spot the projection draws the glyph at
+            // and the spot where taps on it are reported, and draw the glyph at its
+            // projected position inside that window. Before this, a tap on the visible
+            // capsule missed its window (crop [112,174][2052,1294] -> dest
+            // [0,96][2160,1343]: glyph drawn at y~108, taps reported logical y 108, window
+            // sat at y 185).
+            int[] g = DisplayMirror.cropViewGeom();
+            if (g != null && g[8] > 0 && g[9] > 0 && g[10] > 0 && g[11] > 0
+                    && g[2] > g[0] && g[3] > g[1] && g[6] > g[4] && g[7] > g[5]) {
+                float kx = (g[6] - g[4]) / (float) (g[2] - g[0]);
+                float ky = (g[7] - g[5]) / (float) (g[3] - g[1]);
+                float pvx = (g[4] + g[6]) / 2f;
+                float pvy = g[5] + Math.round(FULL_EXIT_TOP_DP * density);
+                float lvx = g[0] + (pvx - g[4]) / kx;       // logical pos the projection draws at
+                float lvy = g[1] + (pvy - g[5]) / ky;
+                float ltx = pvx * g[8] / (float) g[10];     // logical pos a tap is reported at
+                float lty = pvy * g[9] / (float) g[11];
+                int vx0 = Math.round(lvx - cw / 2f), vy0 = Math.round(lvy - ch / 2f);
+                int tx0 = Math.round(ltx - cw / 2f), ty0 = Math.round(lty - ch / 2f);
+                int x0 = Math.max(0, Math.min(vx0, tx0));
+                int y0 = Math.max(0, Math.min(vy0, ty0));
+                int x1 = Math.min(realWidth, Math.max(vx0 + cw, tx0 + cw));
+                int y1 = Math.min(realHeight, Math.max(vy0 + ch, ty0 + ch));
+                ww = Math.max(1, x1 - x0);
+                wh = Math.max(1, y1 - y0);
+                gx = vx0 - x0;
+                gy = vy0 - y0;
+                cx = x0;
+                cy = y0;
+            }
+            if (e.fullExit.glyphW != cw || e.fullExit.glyphH != ch
+                    || e.fullExit.glyphX != gx || e.fullExit.glyphY != gy) {
+                e.fullExit.glyphX = gx; e.fullExit.glyphY = gy;
+                e.fullExit.glyphW = cw; e.fullExit.glyphH = ch;
+                e.fullExit.invalidate();
             }
             WindowManager.LayoutParams lp = e.fullExitLp;
-            if (lp.width != cw || lp.height != ch || lp.x != cx || lp.y != cy) {
-                lp.width = cw; lp.height = ch; lp.x = cx; lp.y = cy;
+            if (lp.width != ww || lp.height != wh || lp.x != cx || lp.y != cy) {
+                lp.width = ww; lp.height = wh; lp.x = cx; lp.y = cy;
                 try { windowManager.updateViewLayout(e.fullExit, lp); } catch (Throwable ignored) {}
             }
             return;
@@ -1956,6 +2101,20 @@ final class WindowChrome {
         layoutEdge(e.leftEdge, e.leftLp, leftX, b.top, edgePx, sideH, b.left - leftX);
         layoutEdge(e.rightEdge, e.rightLp, rightX, b.top, edgePx, sideH, b.right - rightX);
         layoutEdge(e.bottomEdge, e.bottomLp, b.left, bottomY, w, edgePx, b.bottom - bottomY);
+        // v20.7: in BOTTOM title-bar mode the top edge of the content has no title bar to
+        // carry the top resize zone, so this dedicated grip strip takes it over. Top-bar
+        // mode keeps the resize zone inside the title bar itself and parks the strip off
+        // screen (1x1 at -4,-4, not touchable in practice).
+        if (e.topEdge != null && e.topLp != null) {
+            if (barAtBottom) {
+                int topY = Math.max(0, b.top - outer);
+                int topH = Math.max(1, (b.top - topY) + inner);
+                layoutEdge(e.topEdge, e.topLp, b.left, topY, w, topH, Math.max(1, b.top - topY));
+            } else if (e.topLp.width != 1 || e.topLp.height != 1
+                    || e.topLp.x != -4 || e.topLp.y != -4) {
+                layoutEdge(e.topEdge, e.topLp, -4, -4, 1, 1, 0);
+            }
+        }
     }
 
     private static void layoutEdge(View v, WindowManager.LayoutParams lp,
@@ -2009,7 +2168,7 @@ final class WindowChrome {
             // A thin bright line on the window boundary makes the resize zone visible
             // instead of an invisible 21px strip that only a lucky drag finds.
             paint.setColor(0x70E8EEF7);
-            if (mode == M_BOTTOM) {
+            if (mode == M_BOTTOM || mode == M_TOP) {
                 float y = linePx >= 0 ? linePx : h / 2f;
                 canvas.drawLine(0, y, w, y, paint);
             } else {
@@ -2021,15 +2180,25 @@ final class WindowChrome {
         @Override
         public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
             int type;
-            if (mode == M_BOTTOM) {
+            if (mode == M_BOTTOM || mode == M_TOP) {
                 float vx = event != null ? event.getX() : getWidth() / 2f;
                 int w = Math.max(1, getWidth());
-                if (w > 2 * cornerPx && vx <= cornerPx) {
-                    type = PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW;
-                } else if (w > 2 * cornerPx && vx >= w - cornerPx) {
-                    type = PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW;
+                if (mode == M_BOTTOM) {
+                    if (w > 2 * cornerPx && vx <= cornerPx) {
+                        type = PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW;
+                    } else if (w > 2 * cornerPx && vx >= w - cornerPx) {
+                        type = PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW;
+                    } else {
+                        type = PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW;
+                    }
                 } else {
-                    type = PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW;
+                    if (w > 2 * cornerPx && vx <= cornerPx) {
+                        type = PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW;
+                    } else if (w > 2 * cornerPx && vx >= w - cornerPx) {
+                        type = PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW;
+                    } else {
+                        type = PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW;
+                    }
                 }
             } else {
                 type = PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW;
@@ -2050,6 +2219,9 @@ final class WindowChrome {
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         boolean pressed;
         boolean ignored;
+        // v20.7: glyph rectangle inside the (possibly enlarged) touch window; the window
+        // may span both the projected draw position and the un-projected tap position.
+        int glyphX, glyphY, glyphW, glyphH;
 
         FullscreenExitView(Context c, Entry e) {
             super(c);
@@ -2081,7 +2253,8 @@ final class WindowChrome {
             if (w <= 0 || h <= 0) return;
             // v20.5.5: no plate/border at all — just a small glyph with a dark halo so it
             // stays legible on bright video without painting a pill over the picture.
-            float cx = w / 2f, cy = h / 2f;
+            float cx = glyphW > 0 ? glyphX + glyphW / 2f : w / 2f;
+            float cy = glyphH > 0 ? glyphY + glyphH / 2f : h / 2f;
             float s = Math.max(6f, density * 6.6f);
             float arm = Math.max(4f, density * 4.4f);
             float stroke = Math.max(2f, density * 1.9f);
@@ -2644,6 +2817,11 @@ final class WindowChrome {
                 int w = Math.max(1, e.bottomEdge != null ? e.bottomEdge.getWidth() : e.bounds.width());
                 if (vx <= cornerPx) actualMode = M_BOTTOM_LEFT;
                 else if (vx >= w - cornerPx) actualMode = M_BOTTOM_RIGHT;
+            } else if (mode == M_TOP) {
+                float vx = ev.getX();
+                int w = Math.max(1, e.topEdge != null ? e.topEdge.getWidth() : e.bounds.width());
+                if (vx <= cornerPx) actualMode = M_TOP_LEFT;
+                else if (vx >= w - cornerPx) actualMode = M_TOP_RIGHT;
             }
             Interaction d = new Interaction();
             d.e = e;

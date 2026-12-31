@@ -882,6 +882,29 @@ public final class WmDaemon {
                 return;
             }
 
+            case "PIN": {
+                // v20.7 (TNT): PIN <task> [1|0] — pin a window above the other app windows.
+                if (a.length < 2) { out.println("ERR usage: PIN <task> [1|0]"); return; }
+                boolean on = a.length < 3 || !"0".equals(a[2]);
+                WindowChrome.setPinnedTask(i(a, 1), on);
+                out.println("OK");
+                return;
+            }
+
+            case "PINS": {
+                out.println(WindowChrome.pinnedList());
+                return;
+            }
+
+            case "CLOSEOTHERS": {
+                // v20.7 (TNT): CLOSEOTHERS [keepTask] — close every other freeform app window.
+                int ext = DisplayMirror.externalId();
+                int keep = a.length > 1 ? i(a, 1) : -1;
+                if (ext < 0) { out.println("ERR no external display"); return; }
+                out.println(WindowChrome.closeOtherTasks(ext, keep));
+                return;
+            }
+
             case "WINDOWMODE": {
                 // v20.6: WINDOWMODE <task> <0 reset|1 phone|2 scaled|3 landscape|4 full>
                 if (a.length < 3) { out.println("ERR usage: WINDOWMODE <task> <mode>"); return; }

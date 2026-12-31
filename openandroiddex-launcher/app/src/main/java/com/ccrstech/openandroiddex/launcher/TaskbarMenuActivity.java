@@ -102,6 +102,7 @@ public class TaskbarMenuActivity extends Activity {
         int top = tile[1] - h - margin;
         if (top - strip < margin) top = tile[3] + margin;
         pending = new Request(items, w, h, pick);
+        DexLog.step("tilemenu", "show items=" + items.length + " at " + left + "," + (top - strip) + " " + w + "x" + h + " dw=" + displayWidth);
 
         Intent intent = new Intent(from, TaskbarMenuActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
@@ -112,7 +113,11 @@ public class TaskbarMenuActivity extends Activity {
                     .invoke(opts, 5 /* WINDOWING_MODE_FREEFORM */);
         } catch (Exception ignored) {
         }
-        from.startActivity(intent, opts.toBundle());
+        try {
+            from.startActivity(intent, opts.toBundle());
+        } catch (Throwable t) {
+            DexLog.step("tilemenu", "start failed " + t);
+        }
     }
 
     private static final int MIN_WIDTH_DP = 176;
@@ -131,6 +136,7 @@ public class TaskbarMenuActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         request = pending;
+        DexLog.step("tilemenu", "create req=" + (request != null) + " items=" + (request == null ? -1 : request.items.length));
         if (request == null || request.items.length == 0) {
             finish();
             return;
@@ -216,6 +222,7 @@ public class TaskbarMenuActivity extends Activity {
 
     /** The menu goes; {@code index} is the item chosen, or -1 for none. */
     private void close(int index) {
+        DexLog.step("tilemenu", "close " + index + " answered=" + answered);
         if (answered) return;
         answered = true;
         if (pending == request) pending = null;
@@ -228,6 +235,7 @@ public class TaskbarMenuActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        DexLog.step("tilemenu", "pause answered=" + answered + " req=" + (request != null));
         // Put away by anything else coming in front — the menu is never left behind it.
         if (request != null && !answered && !isChangingConfigurations()) close(-1);
     }
@@ -241,12 +249,14 @@ public class TaskbarMenuActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        DexLog.step("tilemenu", "focus " + hasFocus + " answered=" + answered);
         if (!hasFocus && request != null && !answered) close(-1);
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        DexLog.step("tilemenu", "destroy answered=" + answered);
         if (!answered && request != null && pending == request) pending = null;
     }
 

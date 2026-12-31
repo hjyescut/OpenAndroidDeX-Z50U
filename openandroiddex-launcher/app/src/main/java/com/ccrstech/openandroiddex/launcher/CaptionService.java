@@ -182,6 +182,54 @@ public final class CaptionService extends AccessibilityService {
         return true;
     }
 
+    /** v20.7 (TNT): task ids pinned on top, as last reported by wmd. */
+    static final java.util.HashSet<Integer> pinnedTasks = new java.util.HashSet<>();
+
+    /** v20.7: ask wmd for the pinned task list (background) and cache it. */
+    static void refreshPinned() {
+        CaptionService s = live;
+        if (s == null || s.wm == null) return;
+        s.wm.post(() -> {
+            String r = s.wm.pins();
+            if (r == null || !r.startsWith("OK")) return;
+            java.util.HashSet<Integer> n = new java.util.HashSet<>();
+            for (String tok : r.trim().split("\\s+")) {
+                if ("OK".equals(tok)) continue;
+                try { n.add(Integer.parseInt(tok)); } catch (Throwable ignored) {}
+            }
+            pinnedTasks.clear();
+            pinnedTasks.addAll(n);
+        });
+    }
+
+    /** v20.7: is the window of pkg pinned on top? */
+    static boolean isPinnedPkg(String pkg) {
+        int id = taskIdOfPkg(pkg);
+        return id >= 0 && pinnedTasks.contains(id);
+    }
+
+    /** v20.7 (TNT): pin/unpin the window of pkg through wmd. */
+    static boolean setPinnedPkg(String pkg, boolean on) {
+        CaptionService s = live;
+        if (s == null || s.wm == null) return false;
+        int id = taskIdOfPkg(pkg);
+        if (id < 0) return false;
+        s.wm.post(() -> {
+            s.wm.pin(id, on);
+            refreshPinned();
+        });
+        return true;
+    }
+
+    /** v20.7 (TNT): close every other app window, keeping pkg's window. */
+    static boolean closeOthersPkg(String pkg) {
+        CaptionService s = live;
+        if (s == null || s.wm == null) return false;
+        int id = taskIdOfPkg(pkg);
+        s.wm.post(() -> s.wm.closeOthers(id));
+        return true;
+    }
+
     // ── what a Linux app asks of its window (LinuxWindows), main thread ──
 
     /** Minimise one task, as its caption's minimise does. */

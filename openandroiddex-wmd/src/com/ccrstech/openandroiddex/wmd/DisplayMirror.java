@@ -60,10 +60,12 @@ final class DisplayMirror {
     private static volatile int cropFullTaskId = -1;
     private static int cropNullRetries;
     private static long cropRetryAt;
-    private static long cropInnerVerifyAt;
-    private static int cropInnerVerifyLeft;
     private static boolean inputWatchStarted;
     private static int lastProjectionResetFor = -1;
+    /** v20.7: minimum enlargement a projection crop must give to be applied (5%). */
+    private static final double MIN_CROP_GAIN = 1.05;
+    /** v20.7: geometry key of the last mirror-mode base projection. */
+    private static String mirrorProjKey = "";
     private static int baseW, baseH;             // 0 = display's own size
     private static Ext activeExt;
     private static SurfaceControl layer;
@@ -98,7 +100,11 @@ final class DisplayMirror {
         boolean fullscreen;
         final Rect bounds = new Rect();
         int windowingMode;
+        long until;
     }
+
+    /** v20.7: tasks relaunched after a display rebuild; their new task id is looked up by pkg. */
+    private static final ArrayList<SavedApp> pendingRestore = new ArrayList<>();
     private static final ArrayList<SavedApp> savedApps = new ArrayList<>();
     private static long savedUntil;
     // v11: rolling snapshot of what currently lives on the TV. A physical HDMI unplug
@@ -507,9 +513,14 @@ final class DisplayMirror {
 
     private static void makeLayer(Ext d) {
         releaseLayer();
+        // v20.7: the mirror layer lives in the display's LOGICAL layer-stack space
+        // (d.w x d.h), not in physical panel pixels. At d.pw x d.ph it was oversized
+        // whenever the logical size differed from the panel (e.g. TVSIZE 2240x1260 on
+        // a 2160x1440 panel): the bottom and right of the mirrored phone were cut off
+        // by the layer-stack edge and the desktop behind showed through.
         SurfaceControl l = new SurfaceControl.Builder()
                 .setName("OAD screen mirror")
-                .setBufferSize(d.pw, d.ph)
+                .setBufferSize(d.w, d.h)
                 .setFormat(PixelFormat.RGBA_8888)
                 .setOpaque(true)
                 .setHidden(true)
@@ -552,8 +563,8 @@ final class DisplayMirror {
         }
         layer = l;
         surface = s;
-        layerW = d.pw;
-        layerH = d.ph;
+        layerW = d.w;
+        layerH = d.h;
         layerStack = d.layerStack;
         shown = false;
     }
@@ -630,7 +641,11 @@ final class DisplayMirror {
                         + " state=" + stateName(dispState);
             }
             if ("mirror".equals(want)) {
-                if (videoCropActive) clearVideoCropLocked(d);
+                // v20.7: always drop any video crop and install the proportional base
+                // projection (the mirror layer is logical-sized now and must not be
+                // stretched when the logical aspect differs from the panel).
+                clearVideoCropLocked(d);
+                mirrorProjKey = d.id + ":" + d.w + "x" + d.h + "@" + d.pw + "x" + d.ph;
                 AppKeepAlive.releaseAll("mirror_mode");
                 ensureLauncher(d);
                 PhoneScreen ps = PhoneScreen.now();
@@ -844,8 +859,6 @@ final class DisplayMirror {
         videoCrop.setEmpty();
         videoDest.setEmpty();
         videoCropView = null;
-        cropInnerVerifyAt = 0;
-        cropInnerVerifyLeft = 0;
     }
 
     private static void clearVideoCropLocked(Ext d) {
@@ -855,7 +868,22 @@ final class DisplayMirror {
 
     private static void resetProjectionLocked(Ext d) {
         if (d == null || d.physId == 0 || d.w <= 0 || d.h <= 0 || d.pw <= 0 || d.ph <= 0) return;
-        setDisplayProjection(d, new Rect(0, 0, d.w, d.h), new Rect(0, 0, d.pw, d.ph));
+        // v20.7: fit the logical frame into the panel in proportion instead of stretching
+        // it when the aspect ratios differ (16:9 logical 2240x1260 on 3:2 2160x1440).
+        setDisplayProjection(d, new Rect(0, 0, d.w, d.h), fitRect(d.w, d.h, d.pw, d.ph));
+    }
+
+    /** v20.7: geometry of an active crop for overlay (exit capsule) hit mapping.
+     *  {cropL,cropT,cropR,cropB, destL,destT,destR,destB, logW,logH, physW,physH} or null. */
+    static int[] cropViewGeom() {
+        synchronized (LOCK) {
+            if (!videoCropActive || videoCrop.isEmpty() || videoDest.isEmpty()) return null;
+            Ext d = external();
+            if (d == null) return null;
+            return new int[]{videoCrop.left, videoCrop.top, videoCrop.right, videoCrop.bottom,
+                    videoDest.left, videoDest.top, videoDest.right, videoDest.bottom,
+                    d.w, d.h, d.pw, d.ph};
+        }
     }
 
     private static boolean setDisplayProjection(Ext d, Rect layer, Rect display) {
@@ -884,42 +912,44 @@ final class DisplayMirror {
     }
 
     private static boolean applyVideoCropLocked(Ext d, Rect src) {
-        if (d == null || d.pw <= 0 || d.ph <= 0) return false;
+        if (d == null || d.pw <= 0 || d.ph <= 0 || d.w <= 0 || d.h <= 0) return false;
         Rect s = new Rect(src);
         if (!s.intersect(0, 0, d.w, d.h) || s.width() < 16 || s.height() < 16) return false;
         double panel = d.pw / (double) d.ph;
         double aspect = s.width() / (double) s.height();
-        Rect dest = new Rect();
-        if (Math.abs(aspect / panel - 1.0) <= 0.08) {
-            // Close to the panel aspect: centre-crop at most 8% and fill the panel.
-            if (aspect > panel) {
-                int nw = Math.round((float) (s.height() * panel));
-                int nx = s.centerX() - nw / 2;
-                s.set(nx, s.top, nx + nw, s.bottom);
-            } else {
-                int nh = Math.round((float) (s.width() / panel));
-                int ny = s.centerY() - nh / 2;
-                s.set(s.left, ny, s.right, ny + nh);
-            }
-            dest.set(0, 0, d.pw, d.ph);
+        // v20.7: proportional maximum fit in the panel - never stretch, never centre-crop
+        // the video content (the old "within 8% of panel aspect -> centre-crop" branch cut
+        // up to 8% of the picture and turned a harmless letterbox into a zoomed crop).
+        int dw, dh;
+        if (aspect > panel) {
+            dw = d.pw;
+            dh = Math.max(1, Math.round((float) (d.pw / aspect)));
         } else {
-            int dw, dh;
-            if (aspect > panel) {
-                dw = d.pw;
-                dh = Math.round((float) (d.pw / aspect));
-            } else {
-                dh = d.ph;
-                dw = Math.round((float) (d.ph * aspect));
-            }
-            int dx = (d.pw - dw) / 2, dy = (d.ph - dh) / 2;
-            dest.set(dx, dy, dx + dw, dy + dh);
+            dh = d.ph;
+            dw = Math.max(1, Math.round((float) (d.ph * aspect)));
         }
+        // What the panel already shows for this content without a crop: the base projection
+        // fits the whole logical frame into the panel. Only crop when the maximum fit is a
+        // real enlargement (>= 5%); otherwise the crop would only shift / hide app UI
+        // (e.g. a 16:9 feed on a 3:2 panel) for no gain.
+        double baseScale = Math.min(d.pw / (double) d.w, d.ph / (double) d.h);
+        double fitScale = Math.min(dw / (double) s.width(), dh / (double) s.height());
+        double gain = fitScale / Math.max(1e-6, baseScale);
+        if (gain < MIN_CROP_GAIN) {
+            System.out.println("smart crop: " + s.toShortString() + " gain="
+                    + String.format(java.util.Locale.ROOT, "%.3f", gain)
+                    + " <= " + MIN_CROP_GAIN + " - keep full frame (no zoom, no crop)");
+            return false;
+        }
+        int dx = (d.pw - dw) / 2, dy = (d.ph - dh) / 2;
+        Rect dest = new Rect(dx, dy, dx + dw, dy + dh);
         if (!setDisplayProjection(d, s, dest)) return false;
         videoCrop.set(s);
         videoDest.set(dest);
         videoCropActive = true;
         videoCropView = new Rect(s);
         System.out.println("smart fit applied src=" + s.toShortString() + " dest=" + dest.toShortString()
+                + " gain=" + String.format(java.util.Locale.ROOT, "%.3f", gain)
                 + " logical=" + d.w + "x" + d.h + " phys=" + d.pw + "x" + d.ph);
         return true;
     }
@@ -1038,8 +1068,6 @@ final class DisplayMirror {
             long physId = 0;
             int w = 0, h = 0;
             boolean need = false;
-            boolean inner = false;
-            Rect innerBase = null;
             synchronized (LOCK) {
                 d = external();
                 if (d == null || dispState != DS_READY || readyDisplayId != d.id) {
@@ -1052,39 +1080,27 @@ final class DisplayMirror {
                 }
                 long nowUp = android.os.SystemClock.uptimeMillis();
                 long idle = nowUp - lastCropMotionAt;
-                boolean motionRedetect = videoCropActive && lastCropMotionAt > cropAppliedAt
+                // v20.7: after a swipe/drag settles, re-detect whether or not a crop is
+                // active. The previous video may have had no crop (gain too small) while
+                // the next one needs one (Douyin feed: 16:9 -> 9:16 -> 4:3 in a row).
+                boolean motionRedetect = lastCropMotionAt > cropAppliedAt
                         && idle >= 450L && idle <= 1400L;
-                boolean innerDue = videoCropActive && cropInnerVerifyAt > 0L
-                        && nowUp >= cropInnerVerifyAt && !motionRedetect;
                 boolean retryDue = !videoCropActive && cropRetryAt > 0L && nowUp >= cropRetryAt;
-                if (!cropWantDetect && !motionRedetect && !retryDue && !innerDue) continue;
+                if (!cropWantDetect && !motionRedetect && !retryDue) continue;
                 if (d.physId == 0) continue;
-                if (innerDue) {
-                    // Verify a live crop from the already-cropped frame. If UI controls
-                    // or a startup animation left an extra black bar inside the crop,
-                    // tighten it without resetting the projection (no flicker).
-                    inner = true;
-                    innerBase = new Rect(videoCrop);
-                    physId = d.physId;
-                    w = innerBase.width();
-                    h = innerBase.height();
-                    need = true;
-                } else {
-                    // If a previous crop is live, restore full projection before
-                    // capturing so screencap returns the whole logical layerStack.
-                    if (videoCropActive) {
-                        resetProjectionLocked(d);
-                        clearCropStateLocked();
-                    }
-                    physId = d.physId;
-                    w = d.w;
-                    h = d.h;
-                    need = true;
+                // If a previous crop is live, restore the base projection before capturing
+                // so screencap returns the whole logical layerStack.
+                if (videoCropActive) {
+                    resetProjectionLocked(d);
+                    clearCropStateLocked();
                 }
+                physId = d.physId;
+                w = d.w;
+                h = d.h;
+                need = true;
             }
             if (!need) continue;
-            System.out.println("smart crop: detecting on display phys=" + physId + " " + w + "x" + h
-                    + (inner ? " (inner verify)" : ""));
+            System.out.println("smart crop: detecting on display phys=" + physId + " " + w + "x" + h);
             Rect r = VideoCropDetector.detect(physId, w, h);
             synchronized (LOCK) {
                 Ext now = external();
@@ -1094,22 +1110,10 @@ final class DisplayMirror {
                     clearCropStateLocked();
                     continue;
                 }
-                if (inner) {
-                    if (!videoCropActive || !innerBase.equals(videoCrop)) continue;
-                    cropInnerVerifyLeft--;
-                    cropInnerVerifyAt = cropInnerVerifyLeft > 0
-                            ? android.os.SystemClock.uptimeMillis() + 1100L : 0;
-                    if (r != null) {
-                        Rect nr = new Rect(innerBase.left + r.left, innerBase.top + r.top,
-                                innerBase.left + r.right, innerBase.top + r.bottom);
-                        if (nr.width() >= 16 && nr.height() >= 16) {
-                            System.out.println("smart crop: inner refine " + innerBase.toShortString()
-                                    + " -> " + nr.toShortString());
-                            applyVideoCropLocked(now, nr);
-                        }
-                    }
-                    continue;
-                }
+                // v20.7: the old flicker-free "inner verify" pass re-detected black bars
+                // inside the already cropped picture and zoomed again (observed: 2160x1156
+                // -> 1940x1120, cutting 112 px off both sides of the video and the bottom
+                // subtitles). It is gone: one detection per full frame, never a second zoom.
                 if (now.w != w || now.h != h) continue;
                 if (videoCropActive) continue;
                 videoCropDoneSeq = videoCropSeq;
@@ -1130,13 +1134,14 @@ final class DisplayMirror {
                     continue;
                 }
                 if (!applyVideoCropLocked(now, r)) {
+                    // No real gain (or the projection was refused): stay on the uncropped,
+                    // proportionally fitted frame and do not retry until something changes.
                     resetProjectionLocked(now);
                     clearCropStateLocked();
+                    cropRetryAt = 0;
                 } else {
                     cropNullRetries = 0;
                     cropRetryAt = 0;
-                    cropInnerVerifyLeft = 2;
-                    cropInnerVerifyAt = android.os.SystemClock.uptimeMillis() + 1000L;
                 }
             }
         }
@@ -1280,9 +1285,12 @@ final class DisplayMirror {
             SavedApp s = savedApps.get(i);
             Wm.TaskRec found = null;
             for (Wm.TaskRec t : all) {
-                if (t.taskId == s.taskId) {
+                if (s.taskId > 0 && t.taskId == s.taskId) {
                     found = t;
                     break;
+                }
+                if (s.taskId <= 0 && s.pkg != null && s.pkg.equals(t.pkg) && t.displayId == d.id) {
+                    found = t;
                 }
             }
             if (found != null && found.displayId == d.id) {
@@ -1294,16 +1302,7 @@ final class DisplayMirror {
                     // TVSIZE, TVDPI): never restore the old oversized rect. A task that was
                     // fullscreen before the resize stays fullscreen on the new logical
                     // panel; other windows are clamped back inside it.
-                    Rect target = new Rect(s.bounds);
-                    if (s.fullscreen) {
-                        target.set(0, 0, d.w, d.h);
-                    } else {
-                        int tw = Math.min(target.width(), d.w);
-                        int th = Math.min(target.height(), d.h);
-                        int tl = Math.max(0, Math.min(target.left, d.w - tw));
-                        int tt = Math.max(0, Math.min(target.top, d.h - th));
-                        target.set(tl, tt, tl + tw, tt + th);
-                    }
+                    Rect target = restoredRect(d, s);
                     if (!found.bounds.equals(target)) {
                         try {
                             Object wct = Wm.newTransaction();
@@ -1337,6 +1336,21 @@ final class DisplayMirror {
                     AppTasks.focus(found.taskId);
                     System.out.println("tv restore task=" + found.taskId + " " + found.pkg
                             + " from display " + found.displayId + " -> " + d.id);
+                    // v20.7: moving a task back does not restore its rectangle, and a task
+                    // pulled to the phone earlier is fullscreen there (v20.4 PULLAPP). Put
+                    // it back into freeform with its saved, clamped bounds.
+                    sleep(220);
+                    Wm.TaskRec back = Wm.taskById(d.id, found.taskId);
+                    if (back != null && back.token != null) {
+                        Rect target = restoredRect(d, s);
+                        Object wct = Wm.newTransaction();
+                        if (back.windowingMode != 5) Wm.setWindowingMode(wct, back.token, 5);
+                        Wm.setBounds(wct, back.token, target);
+                        Wm.setAppBounds(wct, back.token, target);
+                        Wm.transition(wct);
+                        s.boundsApplied = true;
+                        System.out.println("tv restore bounds task=" + found.taskId + " " + target);
+                    }
                     moved = true;
                 } catch (Throwable t) {
                     System.out.println("tv restore task=" + found.taskId + ": " + t);
@@ -1350,6 +1364,9 @@ final class DisplayMirror {
                     WmDaemon.sh("am start --user 0 --display " + d.id + " -n "
                             + s.pkg + "/" + s.activity);
                     System.out.println("tv relaunch " + s.pkg + "/" + s.activity + " on " + d.id);
+                    // v20.7: once the relaunched task shows up, restore its old rectangle.
+                    s.until = now + 9000L;
+                    pendingRestore.add(s);
                     moved = true;
                 } catch (Throwable t) {
                     System.out.println("tv relaunch " + s.pkg + ": " + t);
@@ -1359,6 +1376,139 @@ final class DisplayMirror {
             savedApps.remove(i);
         }
         if (moved) WindowChrome.armTvReflow(fit);
+    }
+
+    /** Clamp a saved rectangle into the current logical display (v20.7, shared by all restore paths). */
+    private static Rect restoredRect(Ext d, SavedApp s) {
+        Rect target = new Rect(s.bounds);
+        if (s.fullscreen) {
+            target.set(0, 0, d.w, d.h);
+        } else {
+            int tw = Math.min(target.width(), d.w);
+            int th = Math.min(target.height(), d.h);
+            int tl = Math.max(0, Math.min(target.left, d.w - tw));
+            int tt = Math.max(0, Math.min(target.top, d.h - th));
+            target.set(tl, tt, tl + tw, tt + th);
+        }
+        return target;
+    }
+
+    /** v20.7: a relaunched app task appeared on the rebuilt display - restore its rectangle. */
+    private static void applyPendingRestore(Ext d) {
+        if (pendingRestore.isEmpty()) return;
+        long now = SystemClock.uptimeMillis();
+        for (int i = pendingRestore.size() - 1; i >= 0; i--) {
+            SavedApp s = pendingRestore.get(i);
+            if (now > s.until) {
+                pendingRestore.remove(i);
+                continue;
+            }
+            Wm.TaskRec found = null;
+            try {
+                for (Wm.TaskRec t : Wm.tasksOnDisplay(d.id)) {
+                    if (t.pkg != null && t.pkg.equals(s.pkg)) {
+                        found = t;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (found == null || found.token == null) continue;
+            try {
+                Rect target = restoredRect(d, s);
+                Object wct = Wm.newTransaction();
+                if (found.windowingMode != 5) Wm.setWindowingMode(wct, found.token, 5);
+                Wm.setBounds(wct, found.token, target);
+                Wm.setAppBounds(wct, found.token, target);
+                Wm.transition(wct);
+                System.out.println("tv restore relaunched pkg=" + s.pkg + " task=" + found.taskId
+                        + " " + target);
+            } catch (Throwable t) {
+                System.out.println("tv restore relaunched pkg=" + s.pkg + ": " + t);
+            }
+            pendingRestore.remove(i);
+        }
+    }
+
+    // v20.7: persist the rolling TV snapshot so a wmd restart during an HDMI disconnect
+    // still brings the session back ("断线保活 / 应用续传").
+    private static final String STATE_FILE =
+            "/data/local/tmp/z50u_openandroiddex/tv_state.txt";
+    private static long lastStateWriteAt;
+    private static String lastStateText = "";
+
+    private static void persistRolling(Ext d) {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastStateWriteAt < 2500L) return;
+        lastStateWriteAt = now;
+        StringBuilder b = new StringBuilder();
+        b.append("v1 ").append(d.w).append(' ').append(d.h).append(' ').append(d.density).append('\n');
+        for (SavedApp s : rolling) {
+            if (s.pkg == null) continue;
+            String act = s.activity == null ? "-" : s.activity;
+            b.append("app ").append(s.bounds.left).append(' ').append(s.bounds.top).append(' ')
+                    .append(s.bounds.right).append(' ').append(s.bounds.bottom).append(' ')
+                    .append(s.fullscreen ? 1 : 0).append(' ').append(s.windowingMode).append(' ')
+                    .append(s.pkg).append(' ').append(act).append('\n');
+        }
+        String text = b.toString();
+        if (text.equals(lastStateText)) return;
+        lastStateText = text;
+        try {
+            java.io.File f = new java.io.File(STATE_FILE);
+            java.io.File tmp = new java.io.File(STATE_FILE + ".tmp");
+            java.io.FileOutputStream o = new java.io.FileOutputStream(tmp);
+            try { o.write(text.getBytes("UTF-8")); } finally { o.close(); }
+            if (!tmp.renameTo(f)) {
+                java.io.FileOutputStream o2 = new java.io.FileOutputStream(f);
+                try { o2.write(text.getBytes("UTF-8")); } finally { o2.close(); }
+                tmp.delete();
+            }
+        } catch (Throwable t) {
+            // best effort: keep the in-memory snapshot working even without the file
+        }
+    }
+
+    private static void loadPersistedIfNeeded(Ext d) {
+        if (!savedApps.isEmpty() || !rolling.isEmpty()) return;
+        // Never resurrect an old session after a reboot: only a state written shortly
+        // before this display came back counts.
+        if (android.os.SystemClock.elapsedRealtime() < 240000L) return;
+        try {
+            java.io.File f = new java.io.File(STATE_FILE);
+            if (!f.exists() || f.length() == 0 || f.length() > 65536) return;
+            if (System.currentTimeMillis() - f.lastModified() > 10 * 60 * 1000L) return;
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+            String line;
+            long now = SystemClock.uptimeMillis();
+            while ((line = br.readLine()) != null) {
+                String[] p = line.trim().split(" ", 8);
+                if (p.length < 8 || !"app".equals(p[0])) continue;
+                try {
+                    SavedApp s = new SavedApp();
+                    s.bounds.set(Integer.parseInt(p[1]), Integer.parseInt(p[2]),
+                            Integer.parseInt(p[3]), Integer.parseInt(p[4]));
+                    s.fullscreen = "1".equals(p[5]);
+                    s.windowingMode = Integer.parseInt(p[6]);
+                    String rest = p[7];
+                    int sp = rest.indexOf(' ');
+                    s.pkg = sp > 0 ? rest.substring(0, sp) : rest;
+                    s.activity = sp > 0 ? rest.substring(sp + 1) : null;
+                    s.taskId = 0;
+                    savedApps.add(s);
+                } catch (Throwable ignored) {
+                }
+            }
+            br.close();
+            if (!savedApps.isEmpty()) {
+                savedUntil = now + 30000L;
+                System.out.println("tv restore: loaded " + savedApps.size()
+                        + " persisted window(s) from " + STATE_FILE);
+            }
+        } catch (Throwable t) {
+            System.out.println("tv restore: load " + t);
+        }
     }
 
     static void tick() {
@@ -1523,11 +1673,14 @@ final class DisplayMirror {
                     }
                 }
                 if (ready) {
+                    loadPersistedIfNeeded(d);
                     recoverSavedApps(d);
+                    applyPendingRestore(d);
                     restoreDesktopIfNeeded(d);
                 }
                 // While the display is alive keep a fresh snapshot for the next unplug.
                 refreshRolling(d.id);
+                persistRolling(d);
                 if (ready && !"mirror".equals(mode)) AppKeepAlive.tick(d.id);
                 if (!ready) return;
                 // Desktop safety net on a rebuilt display.
@@ -1547,7 +1700,17 @@ final class DisplayMirror {
                         launcherWatchUntil = 0;
                     }
                 }
-                if (!"mirror".equals(mode)) return;
+                if (!"mirror".equals(mode)) {
+                    mirrorProjKey = "";
+                    return;
+                }
+                // v20.7: keep the proportional base projection in force while mirroring;
+                // a WMS layout change (TVSIZE/TVDPI) or a display rebuild resets it.
+                String mpk = d.id + ":" + d.w + "x" + d.h + "@" + d.pw + "x" + d.ph;
+                if (!mpk.equals(mirrorProjKey)) {
+                    mirrorProjKey = mpk;
+                    resetProjectionLocked(d);
+                }
                 if (mirrorStartedForId != d.id) {
                     mirrorStartedForId = d.id;
                     // Mirror touch/key overlay is an activity on the external display;

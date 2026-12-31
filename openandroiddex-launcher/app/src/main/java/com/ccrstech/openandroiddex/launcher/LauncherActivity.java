@@ -8018,9 +8018,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // desktop. A PopupMenu is attached to the launcher window, which sits BELOW the
         // app windows, so a long-press (or right-click that doesn't come through the
         // shield) showed the menu half-hidden behind the very app it belongs to.
+        DexLog.step("tilemenu", "menu for " + app.label + " anchor=" + anchor.getWidth() + "x" + anchor.getHeight());
         boolean prevMenuAsWindow = taskbarMenuAsWindow;
         taskbarMenuAsWindow = true;
         try {
+        CaptionService.refreshPinned();
+        final String pinLabel = CaptionService.isPinnedPkg(app.component.getPackageName())
+                ? "取消窗口置顶" : "窗口置顶";
         showTileMenu(anchor, new String[]{
                 getString(R.string.lx_maximize_restore),
                 "手机比例小窗",
@@ -8030,6 +8034,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 "恢复默认窗口",
                 getString(R.string.lx_close_app),
                 getString(R.string.lx_app_info),
+                pinLabel,
+                "关闭其它应用",
         }, pick -> {
             String pkg = app.component.getPackageName();
             if (pick == 0) {
@@ -8055,8 +8061,24 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 appClosedLocally(pkg);
                 Toast.makeText(this, getString(R.string.lx_closing, app.label),
                         Toast.LENGTH_SHORT).show();
-            } else {
+            } else if (pick == 7) {
                 openAppInfo(app);
+            } else if (pick == 8) {
+                // v20.7 (TNT): pin the window on top / release it.
+                boolean on = !CaptionService.isPinnedPkg(pkg);
+                if (!CaptionService.setPinnedPkg(pkg, on)) {
+                    Toast.makeText(this, "窗口置顶：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, (on ? "已置顶：" : "已取消置顶：") + app.label,
+                            Toast.LENGTH_SHORT).show();
+                }
+            } else {
+                // v20.7 (TNT): close every other app window, keep this one.
+                if (!CaptionService.closeOthersPkg(pkg)) {
+                    Toast.makeText(this, "关闭其它应用：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "已关闭其它应用", Toast.LENGTH_SHORT).show();
+                }
             }
         });
         } finally {
