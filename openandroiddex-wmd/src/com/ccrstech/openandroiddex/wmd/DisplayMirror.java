@@ -780,10 +780,13 @@ final class DisplayMirror {
                         + " state=" + stateName(dispState);
             }
             snapshotExternalApps(d);
+            if (dpi > 0 && (dpi < 72 || dpi > 640)) return "ERR dpi out of range";
+            // v20.17: save BEFORE the wm command — the density change itself fires the
+            // display state machine, whose display_ready handler re-applies the saved value.
+            saveTvDpi(dpi <= 0 ? 0 : dpi);
             if (dpi <= 0) {
                 WmDaemon.sh("wm density reset -d " + d.id);
             } else {
-                if (dpi < 72 || dpi > 640) return "ERR dpi out of range";
                 WmDaemon.sh("wm density " + dpi + " -d " + d.id);
             }
             pendingDesktopW = d.w;
@@ -793,6 +796,48 @@ final class DisplayMirror {
             markLayoutPendingLocked("tvdpi");
             return stateLine();
         }
+    }
+
+    /** v20.17: wm density <dpi> -d <id> is a WindowManager runtime override (lost on reboot)
+     *  and nothing in Settings persists it for a secondary display. We keep the chosen TV
+     *  density in a small file and re-apply it whenever the external display becomes ready
+     *  (cast mode switch, HDMI re-plug, wmd restart, boot). Why: a phone-pixel window on a
+     *  display at 213dpi is 838dp wide, so Douyin switches to its big-screen layout and the
+     *  全屏观看 entry shrinks (id o4c 64x22 vs 144x49 at the phone); at 480dpi (phone density)
+     *  it is 372dp wide again and Douyin lays out like the phone. */
+    private static final String TVDPI_FILE = "/data/local/tmp/oad_tvdpi";
+
+    private static void saveTvDpi(int dpi) {
+        try {
+            java.io.File f = new java.io.File(TVDPI_FILE);
+            if (dpi <= 0) { f.delete(); return; }
+            java.io.FileOutputStream o = new java.io.FileOutputStream(f, false);
+            o.write(String.valueOf(dpi).getBytes("US-ASCII"));
+            o.close();
+        } catch (Throwable t) {
+            System.out.println("density: save failed " + t);
+        }
+    }
+
+    private static int loadTvDpi() {
+        try {
+            java.io.File f = new java.io.File(TVDPI_FILE);
+            if (!f.exists()) return 0;
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f));
+            String line = r.readLine();
+            r.close();
+            if (line == null) return 0;
+            return Integer.parseInt(line.trim());
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private static void reapplyTvDpi(Ext d) {
+        int saved = loadTvDpi();
+        if (saved < 72 || saved > 640) return;
+        System.out.println("density: re-applying saved dpi " + saved + " on display " + d.id);
+        WmDaemon.sh("wm density " + saved + " -d " + d.id);
     }
 
     static String setFit(boolean on) {
@@ -1703,6 +1748,7 @@ final class DisplayMirror {
                                 "sig=" + sd + " gen=" + dispGen
                                         + " waited=" + (now - connectedAt) + "ms");
                         WindowChrome.displayReady(d.id);
+                        reapplyTvDpi(d);   // v20.17: after hotplug / reboot / wmd restart, restore the saved density
                     } else if (dispState != DS_ERROR && now - connectedAt >= READY_ERROR_MS) {
                         dispState = DS_ERROR;
                         dispStateSince = now;
