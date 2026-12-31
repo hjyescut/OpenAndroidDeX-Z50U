@@ -175,6 +175,33 @@ fork contributors and are licensed under GPL-3.0-or-later.
      versionCode 11, `openandroiddex-wmd.dex` rebuilt from v17 sources
      (549924 bytes, SHA256 `4626285b04a6f8699994af8dfc2bf59eae211d971377c03884fcfd3d1a6b6931`),
      module README updated with v17 verification and limits.
+
+10. v18 edge resize reliability + Douyin external-display Presentation guard
+    (all under GPL-3.0-or-later; APK v15 unchanged, module v2.1 / versionCode 12):
+    - `openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/WindowChrome.java`
+      (modified): `EDGE_DP` 20→36, new `EDGE_INNER_DP=10` (outer-biased grip,
+      screen-edge clamped), `TOP_EDGE_DP` 9→12, `CORNER_DP` 24→30; edge strip
+      border line drawn at the real window boundary (`EdgeView.setLinePos`);
+      `EdgeView.onResolvePointerIcon` and `TitleBarView.onResolvePointerIcon`
+      add standard resize cursor icons; `edgeTouch` now refreshes
+      `Interaction.lastTouchAt` on every event and initializes it on
+      ACTION_DOWN, fixing the 150 ms watchdog dropping in-progress edge drags
+      (`dropping stale interaction`).
+    - `openandroiddex-wmd/openandroiddex-wmd.dex` rebuilt from v18 sources
+      (556336 bytes, SHA256 `5a51097419635e67b19d53b0b9310b5e46eaacc3f25aaf3e23e84a82c542043f`).
+    - `z50u/magisk/z50u_openandroiddex/` (modified): `module.prop` v2.1 /
+      versionCode 12, updated README with v18 verification/limits, bundled v18
+      dex; distributable zip `z50u_openandroiddex_v2.1.zip`.
+    - `z50u/oad-guard/` (new): Vector/LSPosed companion module
+      `com.ccrstech.oad.guard` v1.2 (versionCode 3), source, compile stubs,
+      manifest, signing keystore and README. Hooks `Dialog.show` scoped to
+      `com.ss.android.ugc.aweme`, adds `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE`
+      to `android.app.Presentation` windows so Douyin's full-screen HDMI
+      Presentation no longer steals focus/touch from its own Activity or from
+      the OAD desktop.
+    - Verified on NX712J MyOS 13 (`2026-12-31`): Presentation flags/focus
+      neutralized; Douyin swipe/like/comment and outside desktop/taskbar clicks
+      work; 红果 regression, edge/corner resize, minimize/restore pass.
 ## Distribution compliance
 
 If you distribute an APK, module zip, or any modified build from this fork:

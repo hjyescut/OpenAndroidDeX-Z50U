@@ -337,3 +337,45 @@ unprivileged `shell` uid 2000; it could not read the dex or write its log from
 - **Not physically tested remotely:** real HDMI cable unplug/replug and real
   display-id teardown/recreate path; timeout was verified by controlled
   geometry flapping rather than unplugging.
+
+## v2.1 / wmd v18 (2026-12-31) — edge resize reliability + Douyin Presentation guard
+
+- `wmd` dex rebuilt from v18 sources (556336 bytes, SHA256
+  `5a51097419635e67b19d53b0b9310b5e46eaacc3f25aaf3e23e84a82c542043f`).
+- **Root cause of "edge resize never catches" fixed (`WindowChrome.edgeTouch`).**
+  `edgeTouch` never updated `Interaction.lastTouchAt` (only `barTouch` did), so the
+  150 ms reconciliation poll saw `lastTouchAt=0` and logged
+  `dropping stale interaction task=...`, clearing the interaction mid-drag. All
+  subsequent ACTION_MOVE were ignored and the window never resized. `edgeTouch`
+  now refreshes `lastTouchAt` on every event and initializes it on ACTION_DOWN.
+- **Wider, outer-biased resize grips.** `EDGE_DP` 20→36, split 10 dp inside the
+  window + 26 dp outside (`EDGE_INNER_DP=10`), clamped to the display bounds so a
+  maximised edge still keeps a full 36 px grip. Top-edge zone 9→12 dp, corner
+  zone 24→30 dp (but `cornerPx=max(edgePx, ...)` = 36 px at 160 dpi). Strip border
+  line now draws at the true window boundary (not strip centre).
+- **Resize cursor icons.** `EdgeView.onResolvePointerIcon` returns system
+  horizontal/vertical/diagonal-double-arrow icons; `TitleBarView` returns
+  diagonal/top-edge arrows over its top resize zones. No text/fonts are used.
+- **Douyin Presentation guard (companion Vector/LSPosed module, v1.2).**
+  Douyin creates a full-screen `TYPE_PRESENTATION` window on HDMI with focus and
+  a full-screen touchable region, swallowing all touch inside Douyin and outside
+  on the desktop. Module `com.ccrstech.oad.guard` hooks `Dialog.show` for
+  `Presentation` in `com.ss.android.ugc.aweme` and adds
+  `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE`; its transparent danmaku surface
+  still draws, but focus/touch return to the Douyin Activity and OAD desktop.
+  Source/README/APK under `z50u/oad-guard/` and release `APK\`.
+- **Verified on NX712J MyOS 13 / HDMI 2560×1440@160 (2026-12-31).**
+  - Before guard: `ty=PRESENTATION` full-screen was `FocusedWindow`, OAD chrome
+    was the only clickable layer.
+  - After guard: Presentation has `fl=NOT_FOCUSABLE NOT_TOUCHABLE`; `dumpsys
+    input` FocusedWindows = Douyin Activity; Douyin swipe to next video, like
+    (count +0.1万 / heart red), comment panel open all succeed; tapping desktop
+    icon launches 红果, taskbar switches Douyin↔红果.
+  - Edge resize: dragging right edge in the outer-only zone (x=1490 on a window
+    ending at 1472) moved right 1472→1374; bottom 1073→1131; left 64→124;
+    top-left corner titlebar zone (130,42)→(+20,+20) gave left 124→144, top
+    36→56. Titlebar minimise→taskbar restore 红果 works.
+- **Known limits:** guard scope currently only `com.ss.android.ugc.aweme` (other
+  apps may need their own scope entry if they also create Presentation overlays);
+  physical USB mouse hover cursor not confirmed via synthetic input; HDMI
+  unplug/replug and full reboot not repeated remotely.

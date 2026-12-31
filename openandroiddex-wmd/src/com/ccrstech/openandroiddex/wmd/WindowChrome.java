@@ -20,6 +20,7 @@ import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.PointerIcon;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -83,9 +84,10 @@ final class WindowChrome {
     private static final int EDGE_LEFT = 2;
     private static final int EDGE_RIGHT = 3;
     private static volatile int taskbarEdge = EDGE_BOTTOM;
-    private static final int EDGE_DP = 20;         // touch strip straddling a window edge
-    private static final int TOP_EDGE_DP = 9;      // top-edge resize zone inside the title bar
-    private static final int CORNER_DP = 24;
+    private static final int EDGE_DP = 36;         // v18: wider resize grip (outer-weighted)
+    private static final int EDGE_INNER_DP = 10;   // v18: part of the grip inside the window
+    private static final int TOP_EDGE_DP = 12;     // top-edge resize zone inside the title bar
+    private static final int CORNER_DP = 30;
     private static final int FULL_EXIT_W_DP = 68;  // floating exit-fullscreen pill
     private static final int FULL_EXIT_H_DP = 32;
     private static final int FULL_EXIT_TOP_DP = 8;
@@ -1418,22 +1420,39 @@ final class WindowChrome {
             e.barLp.x = b.left; e.barLp.y = b.top;
             try { windowManager.updateViewLayout(e.bar, e.barLp); } catch (Throwable ignored) {}
         }
-        // Resize strips: straddle the task boundary so a mouse/touch has a comfortable grip.
-        int half = edgePx / 2;
+        // Resize strips: straddle the task boundary, biased outward so the grip is easy to hit
+        // from the desktop but steals only a narrow strip of app content. Near a screen edge
+        // the strip slides inward so the full grip stays reachable (e.g. a maximised window).
+        int inner = Math.max(4, Math.round(EDGE_INNER_DP * density));
+        int outer = Math.max(1, edgePx - inner);
+        int maxX = Math.max(0, realWidth - edgePx);
+        int maxY = Math.max(0, realHeight - edgePx);
         int topY = b.top + barPx;
         int sideH = Math.max(1, b.bottom - topY);
-        layoutEdge(e.leftEdge, e.leftLp, b.left - half, topY, edgePx, sideH);
-        layoutEdge(e.rightEdge, e.rightLp, b.right - half, topY, edgePx, sideH);
-        layoutEdge(e.bottomEdge, e.bottomLp, b.left, b.bottom - half, w, edgePx);
+        int leftX = Math.max(0, Math.min(maxX, b.left - outer));
+        int rightX = Math.max(0, Math.min(maxX, b.right - inner));
+        int bottomY = Math.max(0, Math.min(maxY, b.bottom - inner));
+        layoutEdge(e.leftEdge, e.leftLp, leftX, topY, edgePx, sideH, b.left - leftX);
+        layoutEdge(e.rightEdge, e.rightLp, rightX, topY, edgePx, sideH, b.right - rightX);
+        layoutEdge(e.bottomEdge, e.bottomLp, b.left, bottomY, w, edgePx, b.bottom - bottomY);
     }
 
     private static void layoutEdge(View v, WindowManager.LayoutParams lp,
-                                   int x, int y, int w, int h) {
+                                   int x, int y, int w, int h, int linePos) {
         if (v == null || lp == null) return;
         w = Math.max(1, w); h = Math.max(1, h);
+        if (v instanceof EdgeView) ((EdgeView) v).setLinePos(linePos);
         if (lp.width != w || lp.height != h || lp.x != x || lp.y != y) {
             lp.width = w; lp.height = h; lp.x = x; lp.y = y;
             try { windowManager.updateViewLayout(v, lp); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static PointerIcon pointerIcon(View v, int type) {
+        try {
+            return PointerIcon.getSystemIcon(v.getContext(), type);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -1442,6 +1461,7 @@ final class WindowChrome {
         final Entry entry;
         final int mode;
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int linePx = -1;
 
         EdgeView(Context c, Entry e, int mode) {
             super(c);
@@ -1449,6 +1469,13 @@ final class WindowChrome {
             this.mode = mode;
             setClickable(true);
             setWillNotDraw(false);
+        }
+
+        void setLinePos(int px) {
+            if (linePx != px) {
+                linePx = px;
+                invalidate();
+            }
         }
 
         @Override
@@ -1462,12 +1489,32 @@ final class WindowChrome {
             // instead of an invisible 21px strip that only a lucky drag finds.
             paint.setColor(0x70E8EEF7);
             if (mode == M_BOTTOM) {
-                float y = h / 2f;
+                float y = linePx >= 0 ? linePx : h / 2f;
                 canvas.drawLine(0, y, w, y, paint);
             } else {
-                float x = w / 2f;
+                float x = linePx >= 0 ? linePx : w / 2f;
                 canvas.drawLine(x, 0, x, h, paint);
             }
+        }
+
+        @Override
+        public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
+            int type;
+            if (mode == M_BOTTOM) {
+                float vx = event != null ? event.getX() : getWidth() / 2f;
+                int w = Math.max(1, getWidth());
+                if (w > 2 * cornerPx && vx <= cornerPx) {
+                    type = PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW;
+                } else if (w > 2 * cornerPx && vx >= w - cornerPx) {
+                    type = PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW;
+                } else {
+                    type = PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW;
+                }
+            } else {
+                type = PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW;
+            }
+            PointerIcon icon = pointerIcon(this, type);
+            return icon != null ? icon : super.onResolvePointerIcon(event, pointerIndex);
         }
 
         @Override
@@ -1646,6 +1693,30 @@ final class WindowChrome {
         }
 
         @Override
+        public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
+            if (event != null) {
+                int w = Math.max(1, getWidth());
+                int h = Math.max(1, getHeight());
+                float vx = event.getX(), vy = event.getY();
+                float bw = buttonWidth(w, h);
+                float bx0 = w - 4 * bw;
+                if (vx < bx0 && vy <= topEdgePx) {
+                    int type;
+                    if (vx <= cornerPx) {
+                        type = PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW;
+                    } else if (vx >= w - cornerPx) {
+                        type = PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW;
+                    } else {
+                        type = PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW;
+                    }
+                    PointerIcon icon = pointerIcon(this, type);
+                    if (icon != null) return icon;
+                }
+            }
+            return super.onResolvePointerIcon(event, pointerIndex);
+        }
+
+        @Override
         public boolean onTouchEvent(MotionEvent ev) {
             return barTouch(entry, this, ev);
         }
@@ -1779,6 +1850,10 @@ final class WindowChrome {
     private static boolean edgeTouch(Entry e, int mode, MotionEvent ev) {
         int action = ev.getActionMasked();
         float rawX = ev.getRawX(), rawY = ev.getRawY();
+        // v18: keep the watchdog lease alive for edge drags too. Without this the
+        // 150 ms reconciliation poll saw lastTouchAt=0, dropped the interaction mid-drag,
+        // and every remaining MOVE was ignored — the edge grip "never caught".
+        if (interaction != null) interaction.lastTouchAt = SystemClock.uptimeMillis();
         if (action == MotionEvent.ACTION_DOWN) {
             if (interaction != null) return false;
             // Bottom strip doubles as bottom-left / bottom-right corner when near the ends.
@@ -1795,6 +1870,7 @@ final class WindowChrome {
             d.downX = rawX;
             d.downY = rawY;
             d.start.set(e.bounds);
+            d.lastTouchAt = SystemClock.uptimeMillis();
             interaction = d;
             return true;
         }
