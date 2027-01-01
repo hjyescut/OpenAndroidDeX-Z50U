@@ -1468,9 +1468,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private void applyCaptionBarPref() {
         final int dp = DexPrefs.captionBarDp(this);
         final boolean external = !onPhone();
+        // v20.24: while collapsed, still tell wmd where the hidden taskbar is docked so
+        // its reveal handle sits at that corner/edge (bottom/top -> left corner).
+        final String edgeName = DexPrefs.taskbarEdgeName(DexPrefs.taskbarEdge(this));
         final String edge = external
-                ? (DexPrefs.taskbarCollapsed(this) ? "none"
-                    : DexPrefs.taskbarEdgeName(DexPrefs.taskbarEdge(this))) : null;
+                ? (DexPrefs.taskbarCollapsed(this) ? "none " + edgeName : edgeName) : null;
         if (qsWm == null) qsWm = new WmClient();
         final WmClient client = qsWm;
         final boolean bottom = DexPrefs.captionBarBottom(this);

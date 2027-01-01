@@ -41,6 +41,7 @@ struct udev {
 
 static struct udev mice[MAX_MICE];
 static int nmice;
+static int reported_mice = -1;
 static volatile sig_atomic_t stop_flag;
 
 static void on_signal(int sig) { (void)sig; stop_flag = 1; }
@@ -81,6 +82,26 @@ static void close_mouse(int i) {
     mice[i].fd = -1;
     mice[i].rdev = 0;
     mice[i].path[0] = 0;
+}
+
+static int active_mice(void) {
+    int n = 0;
+    for (int i = 0; i < nmice; i++) {
+        if (mice[i].fd >= 0) n++;
+    }
+    return n;
+}
+
+// v20.24: tell wmd how many mice are owned (0 = none/unplugged) so it can hide
+// the virtual phone arrow instead of leaving it frozen on screen.
+static void report_mice(int sock) {
+    if (sock < 0) return;
+    int n = active_mice();
+    if (n == reported_mice) return;
+    reported_mice = n;
+    char line[32];
+    int len = snprintf(line, sizeof(line), "MICE %d\n", n);
+    send(sock, line, (size_t)len, MSG_NOSIGNAL);
 }
 
 static void scan_mice(void) {
@@ -160,6 +181,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     scan_mice();
+    report_mice(sock);
 
     int dx = 0, dy = 0, wheel = 0, hwheel = 0, dirty = 0;
     unsigned buttons = 0;
@@ -204,6 +226,7 @@ int main(int argc, char **argv) {
                     if (got <= 0) {
                         // ENODEV or a short read: the device went away (unplug, dongle sleep).
                         close_mouse(slim);
+                        report_mice(sock);
                         break;
                     }
                     if (got != (ssize_t)sizeof(ev)) continue;
@@ -252,6 +275,7 @@ int main(int argc, char **argv) {
         if (now_ms - last_scan_ms >= 1000L) {
             last_scan_ms = now_ms;
             scan_mice();
+            report_mice(sock);
         }
     }
 

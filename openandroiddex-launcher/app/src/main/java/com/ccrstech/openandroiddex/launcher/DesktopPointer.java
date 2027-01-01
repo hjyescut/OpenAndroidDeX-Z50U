@@ -122,6 +122,8 @@ final class DesktopPointer implements PadTarget {
     private int speed;
     /** Between show() and hide(): the pad is in front. */
     private boolean shown;
+    /** v20.24: the pad's window is behind something (Settings/keyguard/other screen). */
+    private boolean padHidden;
 
     private View arrow;
     private WindowManager arrowWm;
@@ -180,7 +182,12 @@ final class DesktopPointer implements PadTarget {
     public void show() {
         shown = true;
         showing = this;
+        if (padHidden) return;
         addArrow();
+        queueHover();
+    }
+
+    private void queueHover() {
         Op hover = new Op(MOVE);
         hover.x = Math.round(x);
         hover.y = Math.round(y);
@@ -203,6 +210,26 @@ final class DesktopPointer implements PadTarget {
         lastDisplay = display;
         lastX = x;
         lastY = y;
+    }
+
+    /**
+     * v20.24: Settings / keyguard / another full-screen on the phone pushes the pad away
+     * (Touchpad.checkShown). The desktop arrow used to keep sitting at its last position,
+     * looking like a dead mouse pointer. Hide it with the pad and bring it back on return.
+     */
+    @Override
+    public void hidden(boolean on) {
+        if (padHidden == on) return;
+        padHidden = on;
+        if (!shown) return;
+        if (on) {
+            buttons = 0;
+            removeArrow();
+            queue(new Op(LEAVE));
+        } else {
+            addArrow();
+            queueHover();
+        }
     }
 
     /** The pad is closing for good. What is still in the outbox goes first. */

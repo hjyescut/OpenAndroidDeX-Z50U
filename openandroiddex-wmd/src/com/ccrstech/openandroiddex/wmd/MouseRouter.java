@@ -60,6 +60,10 @@ final class MouseRouter {
     private static int arrowW, arrowH;
     private static byte[] arrowPng;
     private static Thread worker;
+    /** v20.24: PadPointer arrow currently drawn on display 0 (shown on first real HID). */
+    private static volatile boolean arrowLive;
+    /** v20.24: grabbed mouse count reported by oad-mouse; -1 = not reported yet (old helper). */
+    private static volatile int mouseCount = -1;
 
     // Pending input, guarded by MouseRouter.class.
     private static int accDx, accDy, accWheel, accHWheel, accButtons;
@@ -85,6 +89,31 @@ final class MouseRouter {
 
     static boolean active() {
         return active;
+    }
+
+    /** v20.24: oad-mouse reports how many mice it currently owns (0 when none/unplugged). */
+    static synchronized void mice(int count) {
+        if (count < 0) count = 0;
+        if (!active) return;
+        boolean changed = count != mouseCount;
+        mouseCount = count;
+        if (changed) log("mice=" + count);
+        if (count == 0) hideArrowLocked("no mouse");
+    }
+
+    private static void hideArrowLocked(String why) {
+        if (arrowLive) log("hide arrow (" + why + ")");
+        arrowLive = false;
+        try {
+            PadPointer.remove(0);
+        } catch (Throwable ignored) {
+        }
+        try {
+            AppInput in = WmDaemon.padInput(0);
+            in.releaseAll();
+            in.left();
+        } catch (Throwable ignored) {
+        }
     }
 
     /** Build the same kind of white/black arrow the desktop pointer uses. */
@@ -160,7 +189,13 @@ final class MouseRouter {
         y = ny;
         int b = buttons & 0x1F;
         try {
-            PadPointer.moveTo(0, x, y);
+            // v20.24: do not draw an arrow at start() before any mouse exists/moves -
+            // it used to sit frozen in the middle when no physical mouse was captured.
+            if (mouseCount != 0 && !arrowLive) {
+                PadPointer.set(OWNER, 0, x, y, 4, 3, arrowPng());
+                arrowLive = true;
+            }
+            if (arrowLive) PadPointer.moveTo(0, x, y);
         } catch (Throwable ignored) {
         }
         try {
@@ -217,15 +252,7 @@ final class MouseRouter {
             return;
         }
         ensureWorker();
-        if (active) {
-            // Re-clicking "phone screen" while capture is already active: make sure
-            // the virtual arrow is still on the phone instead of doing nothing.
-            try {
-                PadPointer.set(OWNER, 0, x, y, arrowW > 0 ? arrowW : 4, arrowH > 0 ? arrowH : 3, arrowPng());
-            } catch (Throwable ignored) {
-            }
-            return;
-        }
+        if (active) return;
         PhoneScreen ps = PhoneScreen.now();
         if (ps.width <= 0 || ps.height <= 0) {
             log("start: phone size unknown");
@@ -239,13 +266,8 @@ final class MouseRouter {
         accDx = accDy = accWheel = accHWheel = 0;
         accButtons = 0;
         dirty = false;
-        try {
-            byte[] png = arrowPng();
-            PadPointer.set(OWNER, 0, x, y, 4, 3, png);
-        } catch (Throwable t) {
-            log("arrow failed: " + t);
-            return;
-        }
+        arrowLive = false;
+        mouseCount = -1;
         try {
             sh("pkill -TERM -x oad-mouse 2>/dev/null");
             proc = new ProcessBuilder("su", "-c",
@@ -266,14 +288,17 @@ final class MouseRouter {
     }
 
     private static void stopLocked(String why) {
-        if (!active && proc == null) return;
+        boolean had = active || proc != null || arrowLive;
         active = false;
         dirty = false;
+        mouseCount = -1;
+        arrowLive = false;
         accDx = accDy = accWheel = accHWheel = 0;
         try {
             PadPointer.remove(0);
         } catch (Throwable ignored) {
         }
+        if (!had) return;
         try {
             AppInput in = WmDaemon.padInput(0);
             in.releaseAll();

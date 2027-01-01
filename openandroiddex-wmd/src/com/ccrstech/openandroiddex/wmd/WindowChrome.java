@@ -95,6 +95,9 @@ final class WindowChrome {
      *  semi-transparent OAD-blue "›" handle floats on the left edge (TaskbarRevealView). */
     private static final int EDGE_NONE = 4;
     private static volatile int taskbarEdge = EDGE_BOTTOM;
+    /** v20.24: where the taskbar was docked before it was tucked away; the reveal handle
+     *  follows this edge: bottom/top -> left bottom/top corner, left/right -> that edge. */
+    private static volatile int taskbarDockEdge = EDGE_BOTTOM;
     private static final int EDGE_DP = 36;         // v18: wider resize grip (outer-weighted)
     private static final int EDGE_INNER_DP = 10;   // v18: part of the grip inside the window
     private static final int TOP_EDGE_DP = 12;     // top-edge resize zone inside the title bar
@@ -254,14 +257,31 @@ final class WindowChrome {
 
     /** v10: socket thread — launcher reports which screen edge holds its taskbar. */
     static void setTaskbarEdge(String edge) {
-        final int v;
-        if ("top".equals(edge)) v = EDGE_TOP;
-        else if ("left".equals(edge)) v = EDGE_LEFT;
-        else if ("right".equals(edge)) v = EDGE_RIGHT;
-        else if ("none".equals(edge)) v = EDGE_NONE;
-        else v = EDGE_BOTTOM;
-        if (main == null) return;
-        main.post(() -> setTaskbarEdgeLocked(v));
+        setTaskbarEdge(edge, null);
+    }
+
+    /** v20.24: edge is the work-area state (bottom|top|left|right|none); dock, when given
+     *  (TASKBAR none <dock>), remembers where the tucked-away taskbar lived so the reveal
+     *  handle follows that corner/edge even while the taskbar is collapsed. */
+    static void setTaskbarEdge(String edge, String dock) {
+        final int v = parseEdge(edge);
+        int d = (dock == null || dock.isEmpty()) ? -1 : parseEdge(dock);
+        if (d == EDGE_NONE) d = -1;
+        final int dockEdge = d;
+        if (main == null) {
+            if (dockEdge >= 0) taskbarDockEdge = dockEdge;
+            else if (v != EDGE_NONE) taskbarDockEdge = v;
+            return;
+        }
+        main.post(() -> setTaskbarEdgeLocked(v, dockEdge));
+    }
+
+    private static int parseEdge(String edge) {
+        if ("top".equals(edge)) return EDGE_TOP;
+        if ("left".equals(edge)) return EDGE_LEFT;
+        if ("right".equals(edge)) return EDGE_RIGHT;
+        if ("none".equals(edge)) return EDGE_NONE;
+        return EDGE_BOTTOM;
     }
 
     /** Bottom navigation-bar inset of the active display (0 on a TV/monitor without one). */
@@ -355,9 +375,12 @@ final class WindowChrome {
     }
 
     /** Dock edge changed from Settings or a taskbar drag: move maximized windows immediately. */
-    private static void setTaskbarEdgeLocked(int v) {
-        if (v == taskbarEdge) return;
+    private static void setTaskbarEdgeLocked(int v, int dockEdge) {
+        boolean dockChanged = dockEdge >= 0 && dockEdge != taskbarDockEdge;
+        if (v == taskbarEdge && !dockChanged) return;
         taskbarEdge = v;
+        if (dockEdge >= 0) taskbarDockEdge = dockEdge;
+        else if (v != EDGE_NONE) taskbarDockEdge = v;
         if (!enabled || display == null || windowManager == null) return;
         DisplayMetrics dm = new DisplayMetrics();
         display.getRealMetrics(dm);
@@ -384,8 +407,8 @@ final class WindowChrome {
             applyStrip(e, want, false);
             layoutOverlays(e);
         }
-        log("taskbar edge=" + taskbarEdge + " work=" + workLeft + "," + workTop
-                + "-" + workRight + "," + workBottom);
+        log("taskbar edge=" + taskbarEdge + " dock=" + taskbarDockEdge + " work="
+                + workLeft + "," + workTop + "-" + workRight + "," + workBottom);
         updateTaskbarRevealLocked();
     }
 
@@ -406,12 +429,15 @@ final class WindowChrome {
     }
 
     /**
-     * When the taskbar is tucked away (TASKBAR none) its 「›」 pull-out handle has to sit
-     * above every app window — a launcher view would be covered by a full-area window. A
-     * shell overlay (same TYPE_STATUS_BAR_PANEL family as the title bars) draws a
-     * semi-transparent OAD-blue rounded handle at the left edge, vertically centred, with a
-     * painted chevron (strokes only — wmd has no usable font). Tapping it queues
-     * "TASKBAR_EXPAND" for the launcher to bring the bar back.
+     * When the taskbar is tucked away (TASKBAR none) its pull-out handle has to sit above
+     * every app window — a launcher view would be covered by a full-area window. A shell
+     * overlay (same TYPE_STATUS_BAR_PANEL family as the title bars) draws a semi-transparent
+     * OAD-blue rounded handle with a painted chevron (strokes only — wmd has no usable font).
+     * Tapping it queues "TASKBAR_EXPAND" for the launcher to bring the bar back.
+     *
+     * v20.24: position follows where the taskbar was docked: bottom -> bottom-left, top ->
+     * top-left; left/right rail -> that edge (vertically centred). The chevron points into
+     * the screen (right on a left-edge handle, left on a right-edge handle).
      */
     private static void updateTaskbarRevealLocked() {
         if (!enabled || paused || display == null || windowManager == null) {
@@ -424,21 +450,30 @@ final class WindowChrome {
         }
         int w = Math.max(1, Math.round(22 * density));
         int h = Math.max(1, Math.round(64 * density));
-        int x = 0;
-        int y = Math.max(0, (realHeight - h) / 2);
+        int margin = Math.max(1, Math.round(10 * density));
+        int dock = taskbarDockEdge;
+        boolean rightEdge = dock == EDGE_RIGHT;
+        int x = rightEdge ? Math.max(0, realWidth - w) : 0;
+        int y;
+        if (dock == EDGE_TOP) y = margin;
+        else if (dock == EDGE_BOTTOM) y = Math.max(0, realHeight - h - margin);
+        else y = Math.max(0, (realHeight - h) / 2);
         try {
             if (taskbarReveal == null) {
                 taskbarReveal = new TaskbarRevealView(displayContext);
                 taskbarRevealLp = makeLp(w, h, x, y, "OADChromeTaskbarReveal");
                 windowManager.addView(taskbarReveal, taskbarRevealLp);
-            } else if (taskbarRevealLp != null && (taskbarRevealLp.width != w
-                    || taskbarRevealLp.height != h || taskbarRevealLp.x != x
-                    || taskbarRevealLp.y != y)) {
-                taskbarRevealLp.width = w;
-                taskbarRevealLp.height = h;
-                taskbarRevealLp.x = x;
-                taskbarRevealLp.y = y;
-                windowManager.updateViewLayout(taskbarReveal, taskbarRevealLp);
+            } else {
+                if (taskbarRevealLp != null && (taskbarRevealLp.width != w
+                        || taskbarRevealLp.height != h || taskbarRevealLp.x != x
+                        || taskbarRevealLp.y != y)) {
+                    taskbarRevealLp.width = w;
+                    taskbarRevealLp.height = h;
+                    taskbarRevealLp.x = x;
+                    taskbarRevealLp.y = y;
+                    windowManager.updateViewLayout(taskbarReveal, taskbarRevealLp);
+                }
+                taskbarReveal.invalidate();
             }
         } catch (Throwable t) {
             logThrottled("taskbar reveal: " + t);
@@ -460,9 +495,13 @@ final class WindowChrome {
         protected void onDraw(Canvas canvas) {
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
+            boolean rightEdge = taskbarDockEdge == EDGE_RIGHT;
             float r = Math.min(w, Math.max(8f, density * 9f));
             Path p = new Path();
-            p.addRoundRect(0, 0, w, h, new float[]{0, 0, r, r, r, r, 0, 0}, Path.Direction.CW);
+            float[] radii = rightEdge
+                    ? new float[]{r, r, 0, 0, 0, 0, r, r}
+                    : new float[]{0, 0, r, r, r, r, 0, 0};
+            p.addRoundRect(0, 0, w, h, radii, Path.Direction.CW);
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(pressed ? 0xF02F6FED : 0xCC2F6FED);
             canvas.drawPath(p, paint);
@@ -475,9 +514,14 @@ final class WindowChrome {
             paint.setStrokeJoin(Paint.Join.ROUND);
             paint.setStrokeWidth(Math.max(2f, density * 1.9f));
             paint.setColor(0xFFFFFFFF);
-            float cx = w * 0.40f, cy = h / 2f, s = Math.max(4f, w * 0.22f);
-            canvas.drawLine(cx - s, cy - s, cx + s, cy, paint);
-            canvas.drawLine(cx + s, cy, cx - s, cy + s, paint);
+            float cx = w * (rightEdge ? 0.60f : 0.40f), cy = h / 2f, s = Math.max(4f, w * 0.22f);
+            if (rightEdge) {
+                canvas.drawLine(cx + s, cy - s, cx - s, cy, paint);
+                canvas.drawLine(cx - s, cy, cx + s, cy + s, paint);
+            } else {
+                canvas.drawLine(cx - s, cy - s, cx + s, cy, paint);
+                canvas.drawLine(cx + s, cy, cx - s, cy + s, paint);
+            }
         }
 
         @Override

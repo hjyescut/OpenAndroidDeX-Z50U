@@ -646,7 +646,8 @@ final class DisplayMirror {
                 // projection (the mirror layer is logical-sized now and must not be
                 // stretched when the logical aspect differs from the panel).
                 clearVideoCropLocked(d);
-                mirrorProjKey = d.id + ":" + d.w + "x" + d.h + "@" + d.pw + "x" + d.ph;
+                mirrorProjKey = d.id + ":" + d.w + "x" + d.h + "@" + d.pw + "x" + d.ph
+                        + "/r" + (d.rotation & 3);
                 AppKeepAlive.releaseAll("mirror_mode");
                 ensureLauncher(d);
                 PhoneScreen ps = PhoneScreen.now();
@@ -981,9 +982,22 @@ final class DisplayMirror {
 
     private static void resetProjectionLocked(Ext d) {
         if (d == null || d.physId == 0 || d.w <= 0 || d.h <= 0 || d.pw <= 0 || d.ph <= 0) return;
-        // v20.7: fit the logical frame into the panel in proportion instead of stretching
-        // it when the aspect ratios differ (16:9 logical 2240x1260 on 3:2 2160x1440).
-        setDisplayProjection(d, new Rect(0, 0, d.w, d.h), fitRect(d.w, d.h, d.pw, d.ph));
+        // v20.24: honour the display rotation in SurfaceFlinger's projection. AOSP's
+        // LogicalDisplay only passes displayInfo.rotation into setProjection when the
+        // display device has FLAG_ROTATES_WITH_CONTENT, which an external HDMI panel
+        // does not: wm user-rotation therefore leaves the physical scanout unrotated
+        // and the framework only letterboxes the portrait logical frame upright in the
+        // landscape panel. OAD owns this display's projection anyway (video crop uses
+        // it), so set the orientation explicitly and map the logical frame across the
+        // rotated panel: 90/270 fill a 1440x2160 scanout (sideways on a landscape
+        // monitor, upright once it is turned portrait), like Windows/Linux rotation.
+        int rot = d.rotation & 3;
+        int ow = (rot == 1 || rot == 3) ? d.ph : d.pw;
+        int oh = (rot == 1 || rot == 3) ? d.pw : d.ph;
+        Rect fit = fitRect(d.w, d.h, ow, oh);
+        System.out.println("projection: rot=" + (rot * 90) + "deg logical=" + d.w + "x" + d.h
+                + " panel=" + d.pw + "x" + d.ph + " -> " + fit.toShortString());
+        setDisplayProjection(d, new Rect(0, 0, d.w, d.h), fit, rot);
     }
 
     /** v20.7: geometry of an active crop for overlay (exit capsule) hit mapping.
@@ -999,7 +1013,7 @@ final class DisplayMirror {
         }
     }
 
-    private static boolean setDisplayProjection(Ext d, Rect layer, Rect display) {
+    private static boolean setDisplayProjection(Ext d, Rect layer, Rect display, int orientation) {
         if (d == null || d.physId == 0) return false;
         try {
             Class<?> control = Refl.cls("android.view.SurfaceControl");
@@ -1013,7 +1027,7 @@ final class DisplayMirror {
             try {
                 Refl.callStatic(control, "setDisplayProjection",
                         new Class<?>[]{IBinder.class, int.class, Rect.class, Rect.class},
-                        token, 0, layer, display);
+                        token, orientation & 3, layer, display);
             } finally {
                 Refl.callStatic(control, "closeTransaction", new Class<?>[]{});
             }
@@ -1026,6 +1040,7 @@ final class DisplayMirror {
 
     private static boolean applyVideoCropLocked(Ext d, Rect src) {
         if (d == null || d.pw <= 0 || d.ph <= 0 || d.w <= 0 || d.h <= 0) return false;
+        if ((d.rotation & 3) != 0) return false;   // v20.24: crop projection is orientation 0 only
         Rect s = new Rect(src);
         if (!s.intersect(0, 0, d.w, d.h) || s.width() < 16 || s.height() < 16) return false;
         double panel = d.pw / (double) d.ph;
@@ -1056,7 +1071,7 @@ final class DisplayMirror {
         }
         int dx = (d.pw - dw) / 2, dy = (d.ph - dh) / 2;
         Rect dest = new Rect(dx, dy, dx + dw, dy + dh);
-        if (!setDisplayProjection(d, s, dest)) return false;
+        if (!setDisplayProjection(d, s, dest, 0)) return false;
         videoCrop.set(s);
         videoDest.set(dest);
         videoCropActive = true;
@@ -1215,6 +1230,13 @@ final class DisplayMirror {
                 d = external();
                 if (d == null || dispState != DS_READY || readyDisplayId != d.id) {
                     clearCropStateLocked();
+                    continue;
+                }
+                // v20.24: video de-letterbox captures the logical (unrotated) frame and
+                // maps it with an orientation-0 projection; with a rotated external panel
+                // skip it so it cannot undo the scanout rotation.
+                if ((d.rotation & 3) != 0) {
+                    if (videoCropActive) clearVideoCropLocked(d);
                     continue;
                 }
                 // v20.11: mirror mode has no WindowChrome entries on display 23 (the
@@ -1871,7 +1893,8 @@ final class DisplayMirror {
                 }
                 // v20.7: keep the proportional base projection in force while mirroring;
                 // a WMS layout change (TVSIZE/TVDPI) or a display rebuild resets it.
-                String mpk = d.id + ":" + d.w + "x" + d.h + "@" + d.pw + "x" + d.ph;
+                String mpk = d.id + ":" + d.w + "x" + d.h + "@" + d.pw + "x" + d.ph
+                        + "/r" + (d.rotation & 3);
                 if (!mpk.equals(mirrorProjKey)) {
                     mirrorProjKey = mpk;
                     resetProjectionLocked(d);
@@ -1884,7 +1907,7 @@ final class DisplayMirror {
                             + WmDaemon.LAUNCHER + "/" + WmDaemon.LAUNCHER + ".MirrorInputActivity");
                 }
                 PhoneScreen ps = PhoneScreen.now();
-                boolean need = layer == null || layerW != d.pw || layerH != d.ph
+                boolean need = layer == null || layerW != d.w || layerH != d.h
                         || layerStack != d.layerStack
                         || ps.width != phoneW || ps.height != phoneH || ps.rot != phoneRot
                         || !shown;

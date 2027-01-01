@@ -544,7 +544,7 @@ final class Touchpad implements TouchpadGestures.Listener {
         DexLog.step("touchpad", off ? "Android is keeping the pad off the screen: Settings, or a screen like it, is showing"
                 : "the pad is on the screen again");
         if (off) Toast.makeText(app, ui.getString(R.string.tp_hidden), Toast.LENGTH_LONG).show();
-        if (host != null) host.hidden(off);
+        pointer.hidden(off);   // v20.24: includes DesktopPointer's drawn arrow, not only host
     }
 
     // ── what the fingers did ──

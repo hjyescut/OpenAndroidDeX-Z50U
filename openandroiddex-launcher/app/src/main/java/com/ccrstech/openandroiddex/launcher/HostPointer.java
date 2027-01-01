@@ -180,7 +180,8 @@ final class HostPointer implements PadTarget {
      * Android is keeping the pad off the phone's screen, or has put it back
      * ({@link Touchpad#checkShown}): the computer says so in its windows.
      */
-    void hidden(boolean on) {
+    @Override
+    public void hidden(boolean on) {
         edge(line("hidden").put("on", on));
     }
 

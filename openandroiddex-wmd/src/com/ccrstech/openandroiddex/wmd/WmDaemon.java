@@ -1336,12 +1336,14 @@ public final class WmDaemon {
             }
 
             case "TASKBAR": {
-                // TASKBAR bottom|top|left|right — desktop taskbar dock edge (v10).
+                // TASKBAR bottom|top|left|right|none [dock] — desktop taskbar dock edge (v10).
+                // v20.24: while collapsed ("none") an optional dock edge remembers where
+                // the tucked-away bar sat so the reveal handle follows its corner/edge.
                 if (a.length < 2) {
-                    out.println("ERR usage: TASKBAR bottom|top|left|right");
+                    out.println("ERR usage: TASKBAR bottom|top|left|right|none [dock]");
                     return;
                 }
-                WindowChrome.setTaskbarEdge(a[1]);
+                WindowChrome.setTaskbarEdge(a[1], a.length > 2 ? a[2] : null);
                 out.println("OK " + a[1]);
                 return;
             }
@@ -1596,6 +1598,19 @@ public final class WmDaemon {
                     return;
                 }
                 out.println(MouseRouter.hid(i(a, 1), i(a, 2), i(a, 3), i(a, 4), i(a, 5)));
+                return;
+            }
+
+            case "MICE": {
+                // "MICE <n>" — v20.24: oad-mouse reports how many physical mice it owns
+                // (0 = none/unplugged); wmd hides the virtual phone arrow so it never
+                // stays frozen when the mouse goes away.
+                if (a.length < 2) {
+                    out.println("ERR usage: MICE <count>");
+                    return;
+                }
+                MouseRouter.mice(i(a, 1));
+                out.println("OK");
                 return;
             }
 
@@ -2223,6 +2238,21 @@ public final class WmDaemon {
             // Keep the Z50U mirror overlay in step with hot-plug, rotation and
             // resolution changes (also re-creates the SF layer after an HDMI reset).
             DisplayMirror.tick();
+            // v20.24: physical mouse capture belongs to the phone display only. Focus can
+            // move back to the external desktop without a FOCUS command (touchscreen tap,
+            // keyboard handoff, an activity taking focus), which used to leave oad-mouse
+            // grabbing the mouse: the ROM's external cursor froze and MouseRouter's arrow
+            // stayed visible on the phone. Release as soon as focus is no longer display 0.
+            try {
+                if (MouseRouter.active()) {
+                    int fx = AppTasks.focusedDisplay();
+                    if (DisplayMirror.externalId() <= 0 || fx != 0) {
+                        MouseRouter.stop();
+                        log("mouse: focus left phone (display=" + fx + ") - capture released");
+                    }
+                }
+            } catch (Throwable ignored2) {
+            }
             // v20.9: the system's own "熄屏显示" (smartcast's 正在投屏 pill → 熄屏显示)
             // is PowerManager.goToSleep(): the whole device dozes, InputReader stops (the
             // external touchscreen answers nothing) and the HDMI desktop goes DOZE too.

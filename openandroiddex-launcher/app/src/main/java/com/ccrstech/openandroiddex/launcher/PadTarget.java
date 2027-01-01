@@ -11,6 +11,11 @@ interface PadTarget {
     /** The pad is in front: the pointer appears, and what is under it learns it is hovered. */
     void show();
 
+    /** v20.24: the pad's own window went behind Settings/keyguard/another screen (on) or
+     *  came back (off) — the pointer must follow so it cannot sit frozen on screen. */
+    default void hidden(boolean on) {
+    }
+
     /** The pad is closing for good: anything held is let go, and the connection closed. */
     void release();
 
