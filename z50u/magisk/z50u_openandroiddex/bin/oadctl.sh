@@ -73,6 +73,11 @@ start_wmd() {
         cp -f "$MODDIR/bin/oad-kbd" "$RUN/oad-kbd" 2>/dev/null
         chmod 755 "$RUN/oad-kbd" 2>/dev/null
     fi
+    # v20.26: root external-touchscreen remap helper for rotated external displays.
+    if [ -f "$MODDIR/bin/oad-touch" ]; then
+        cp -f "$MODDIR/bin/oad-touch" "$RUN/oad-touch" 2>/dev/null
+        chmod 755 "$RUN/oad-touch" 2>/dev/null
+    fi
     touch "$WMDLOG" 2>/dev/null
     chmod 666 "$WMDLOG" 2>/dev/null
     log "starting wmd as uid 2000"

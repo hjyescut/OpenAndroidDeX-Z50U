@@ -220,3 +220,28 @@ GPL-3.0-or-later.
 
 Third-party components listed in `COPYRIGHT` keep their own licenses; see the
 upstream `COPYRIGHT` and `open-android-dex-tauri/src-tauri/resources/THIRD_PARTY_LICENSES.md`.
+
+## v20.26 rotated-display touch remap + cast-bar audio output (2027-01-02)
+
+Modified/new files licensed GPL-3.0-or-later: new
+`openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/TouchRouter.java`
+(maps normalized external direct-touchscreen slots through the active display
+rotation into logical pixels and injects them with `INJECT_EVENTS` while the
+external rotation is non-zero), new `z50u/touch/oad-touch.c` and compiled PIE
+ARM64 binary `z50u/touch/oad-touch` (root helper that grabs external direct
+MT touchscreens except goodix and streams `XTS` snapshots); modified
+`openandroiddex-wmd/src/com/ccrstech/openandroiddex/wmd/WmDaemon.java`
+(`XTS` command), `DisplayMirror.java` (TouchRouter update/stop, MirrorInputActivity
+watchdog relaunch, CANCEL touch cancel), new launcher
+`AudioOutputs.java` (audio-output list/apply via wmd `AUDIOOUT`/`AUDIOROUTE`),
+modified launcher `PhoneCastBar.java` (audio section in cast center, mirror
+accessibility overlay disabled in favor of MirrorInputActivity, skip auto
+focusAny in mirror mode), `MirrorCastBar.java` (audio section in external
+mirror panel), `MirrorInputActivity.java` (UP vs CANCEL forwarding),
+`LauncherActivity.java` (desktop cast-center audio section), `SettingsActivity.java`
+(build-stack line), and `openandroiddex-launcher/app/build.gradle` (versionCode
+382 / `0.3.41-z50u.46`); module `z50u/magisk/z50u_openandroiddex/bin/oadctl.sh`
+(deploy `bin/oad-touch`), `bin/oad-touch`, `module.prop` (v3.11 / versionCode
+32), and bundled wmd v20.26 dex (639016 B, SHA256
+`060b7dc7564dcfd9ab1ee91c9401472dbd248ee96a190829453f4d0dd79a826a`).
+Corresponding complete source archive: `Source/OpenAndroidDeX-Z50U-source-v20.26.zip`.

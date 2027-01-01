@@ -449,6 +449,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private TextView ccStatus, ccModeTv, ccModeMirror, ccFitBtn, ccResBtn, ccDpiBtn;
     private TextView ccBurnShade, ccPanelBtn, ccAutoBtn, ccFocusPhone, ccFocusExt;
     private TextView ccPhoneLabel, ccExtLabel, ccCastBtn;
+    private TextView ccAudioNow;
+    private final java.util.List<TextView> ccAudioChips = new java.util.ArrayList<>();
+    private final java.util.List<AudioOutputs.Out> ccAudioList = new java.util.ArrayList<>();
     private LinearLayout ccResDrop, ccDpiDrop, ccCastModeRow;
     private boolean ccShadeOn;
     /** Z50U v20: overlay desktop backdrop + stack preservation for taskbar flyouts/drawer. */
@@ -6053,6 +6056,21 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         handler.postDelayed(this::refreshCastCenter, 3000);
     }
 
+    /** v20.26: desktop cast-center audio output switch. */
+    private void chooseCcAudio(AudioOutputs.Out o) {
+        if (o == null) return;
+        AudioOutputs.remember(this, o);
+        Toast.makeText(this, "声音输出 → " + o.label, Toast.LENGTH_SHORT).show();
+        final WmClient c = ccWm();
+        c.post(() -> {
+            boolean ok = AudioOutputs.apply(c, o);
+            runOnUiThread(() -> {
+                if (!ok) Toast.makeText(this, "声音输出切换失败（wmd 未响应）", Toast.LENGTH_SHORT).show();
+                refreshCastCenter();
+            });
+        });
+    }
+
     private String castLabelFor(String pkg) {
         if (pkg == null || pkg.isEmpty()) return "";
         try {
@@ -6244,6 +6262,44 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             ccDpiDrop.addView(b, lp);
         }
         panel.addView(ccDpiDrop);
+
+        // v20.26: audio output switch (phone speaker / HDMI / USB / Bluetooth / wired)
+        panel.addView(castDivider());
+        panel.addView(castSection("声音输出（手机扬声器 / 显示器 / 蓝牙等）"));
+        ccAudioNow = new TextView(this);
+        ccAudioNow.setTextColor(theme.textDim);
+        ccAudioNow.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        ccAudioNow.setPadding(dp(2), dp(2), 0, dp(4));
+        panel.addView(ccAudioNow);
+        ccAudioChips.clear();
+        ccAudioList.clear();
+        ccAudioList.addAll(AudioOutputs.list(this));
+        String ccAudioSel = AudioOutputs.selectedId(this);
+        for (int k = 0; k < ccAudioList.size(); k += 3) {
+            LinearLayout ar = new LinearLayout(this);
+            ar.setOrientation(LinearLayout.HORIZONTAL);
+            int end = Math.min(k + 3, ccAudioList.size());
+            for (int j = k; j < end; j++) {
+                final AudioOutputs.Out o = ccAudioList.get(j);
+                TextView b = castChip(o.label, () -> chooseCcAudio(o));
+                styleCastChip(b, o.id.equals(ccAudioSel));
+                ccAudioChips.add(b);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (j < end - 1) lp.rightMargin = dp(5);
+                ar.addView(b, lp);
+            }
+            LinearLayout.LayoutParams lpRow = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lpRow.topMargin = dp(4);
+            panel.addView(ar, lpRow);
+        }
+        TextView ccAudioHint = new TextView(this);
+        ccAudioHint.setText("蓝牙 / 有线耳机 / USB 音频设备只列出当前已连接项；重新打开面板可刷新设备列表。");
+        ccAudioHint.setTextColor(theme.textFaint);
+        ccAudioHint.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+        ccAudioHint.setPadding(0, dp(4), 0, 0);
+        panel.addView(ccAudioHint);
 
         // fit
         panel.addView(castDivider());
@@ -6460,6 +6516,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             ccExtLabel.setText(s.extPkg == null || s.extPkg.isEmpty()
                     ? "外接屏前台：桌面（没有可切回的应用）"
                     : "外接屏前台：" + castLabelFor(s.extPkg) + "（" + s.extPkg + "）");
+        }
+        String ccAudioSel = AudioOutputs.selectedId(this);
+        if (ccAudioNow != null) {
+            ccAudioNow.setText("当前输出：" + AudioOutputs.selectedLabel(this, ccAudioList));
+        }
+        for (int i = 0; i < ccAudioChips.size() && i < ccAudioList.size(); i++) {
+            styleCastChip(ccAudioChips.get(i), ccAudioList.get(i).id.equals(ccAudioSel));
         }
     }
 

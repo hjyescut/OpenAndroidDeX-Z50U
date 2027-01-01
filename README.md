@@ -13,6 +13,7 @@
 - `wmd` 守护进程以 **uid 2000 (shell)** 运行（`127.0.0.1:7191` 控制端口）：管理窗口标题栏、拖拽/缩放/吸附、任务栏窗口、全屏、显示参数、输入等（WindowChrome）。
 - 支持 TV 模式（外接屏桌面）与镜像模式（手机画面镜像到外接屏）切换；镜像模式下外接触摸反向注入手机、画面等比居中；**v20.25 镜像增强**：手机面板熄灭（`SCREEN 0` 仅熄内置屏）时外接镜像继续显示；**物理旋转** 0°/90°/180°/270° 同样作用于镜像画面（旋转时按新逻辑尺寸重建镜像层并整幅铺满，可按手机重力自动旋转 `ROTAUTO` / 旋转锁定 `ROTLOCK`，手动点角度会退出自动跟随）；**手机画面分辨率/DPI 自适应**（`PHONESIZE WxH` / `PHONEDPI N` / `PHONERESET`，临时设置 display 0 逻辑尺寸与密度，退出镜像/点亮手机面板/拔线/wmd 重启自动还原）；镜像模式的外接投屏条由 launcher 渲染成位图、wmd 用 SurfaceFlinger root layer 叠加在镜像层之上（`MIRRORBAR`，触摸由 MirrorInputActivity/无障碍浮层双向兜底命中）。
 - 外接显示参数：逻辑分辨率/DPI 可调并持久化（`/data/local/tmp/oad_tvdpi`，跨热插拔/重启恢复）、整屏旋转 `TVROT 0|90|180|270|free`、视频去黑边（SurfaceFlinger projection crop，行/列统计检测真实视频区域，镜像模式也适用，非 16:9 不拉伸）。
+- **v20.26 旋转后真实触屏修复**：Android 13 外接 HDMI 在 `wm user-rotation` 后 `DisplayViewport` 的 physicalFrame 仍是 orientation 0 居中的信箱矩形，InputReader 会丢弃框外触摸并按未旋转坐标投递（旋转后点击无反应/错位）；新增 root 辅助 `oad-touch`（旋转≠0 时抓取外部直连触摸屏，向 wmd 发多指槽位快照 `XTS`）与 `TouchRouter` 按当前角度把原生面板坐标映射成逻辑显示坐标后用 `INJECT_EVENTS` 注入外接屏（0° 自动退出并释放抓取，恢复 ROM 原生触摸输入），镜像/桌面窗口/标题栏/状态栏/任务栏触摸均适用；镜像模式关闭了会在旋转后吞事件的旧无障碍浮层，改由 `MirrorInputActivity` 统一路由，并在其缺失时由 wmd 自动重拉。
 - 外接桌面任务栏：左右/顶部/底部停靠（可拖动/手势拖动，v20.25 修复竖排任务栏缺收起按钮、补顶部/底部抓手并支持无滚动内容时从任务栏主体拖到任意边）；开/关应用图标、托盘（电池、声音、布局、快捷设置、关机/退出、时钟日历、通知铃铛、性能监视条、**投屏中心入口**）；高 DPI（如 480dpi=720dp）自动切紧凑行布局避免图标重叠；**抽屉收起**：`‹`/`›` 按钮把任务栏滑出停靠边，对应边浮半透明 OAD 蓝胶囊（底/顶→左下/左上，左/右→对应边居中；窗口之上），点它恢复任务栏，收起时应用工作区=整屏并自动 reflow。
 
 ### 1.2 窗口与标题栏
@@ -29,6 +30,7 @@
   - 外接显示：分辨率预设（16:9/16:10/3:2/4:3 等）与 DPI（160/200/213/240/280/320/400/480）
   - 外接屏旋转：0°/90°/180°/270°（物理旋转，TV/镜像均生效），外加镜像模式「跟随手机重力：开/关」「旋转锁定：开/关」
   - 镜像画面（手机分辨率/DPI 自适应）：跟随手机（还原）、适配横屏（面板物理尺寸 + 旋转 0°）、适配竖屏（旋转后尺寸 + 物理旋转 90°）、分辨率预设（1920×1080/1080×1920/2560×1440/1440×2560/1280×720/720×1280 等）、自动 DPI 与 DPI 160/213/240/320/480
+  - **声音输出**（v20.26）：自动（系统默认）/ 手机扬声器 / 外接屏·HDMI / 当前已连接的 USB、蓝牙、有线耳机/音频设备（蓝牙/耳机需先在系统蓝牙中连接；手机侧投屏中心、外接镜像「镜像投屏中心」面板、外接桌面任务栏「投屏」中心三处均有入口；wmd `AUDIOOUT` 强制路由 + `AUDIOROUTE` 媒体策略固定，本次选择持久化显示）
   - 视频去黑边开关（智能识别视频区域）
   - 手机屏幕防烧屏：黑幕（仅 TV 模式，轻触唤醒）、熄灭/点亮手机面板（仅内置屏，TV/镜像均可，镜像熄灭后外接继续显示）、闲置自动黑幕 关/1/3/5 分钟
   - 键鼠焦点：手机屏幕 / 外接显示器（物理鼠标与键盘跟随；手机屏模式由 `oad-mouse` 捕获并显示虚拟指针）
@@ -62,6 +64,7 @@
 | **Zygisk + LSPosed/Vector（安装 guard 模块）** | 推荐（Presentation 限权/隐藏重复标题/Douyin 深层修复必需） | 不装 guard 也能用 OAD 原生功能（含 WINDOWMODE 6 竖屏全屏）；装后体验更完整 |
 | **外接 HDMI / DP / USB-C 显示器** | 外接桌面必需 | 手机屏单独也能运行 launcher/手机端投屏条，但外接桌面需要 display id>0 |
 | 无线/有线 ADB（可选） | 可选 | 调试命令、恢复；模块自身可在手机上自启动 |
+| root 辅助 `oad-touch`（v20.26，模块自动部署） | 外接屏旋转后触摸必需 | 仅在 `TVROT`/重力旋转非 0 时抓取外部直连触摸屏并重映射注入，0° 自动退出 |
 
 **模块自动做的系统设置**（`z50u_openandroiddex/bin/oadctl.sh`）：
 - `settings put global hidden_api_policy 1`（freeform 启动反射需要）
@@ -71,9 +74,9 @@
   `settings put global hidden_api_policy 0`（或删除）、`settings put global force_desktop_mode_on_external_displays 0`、移除无障碍服务、撤销 appops。
 
 ### 2.2 安装步骤（从 GitHub Releases）
-1. 安装 fork launcher APK（正常安装，或 adb/silent install）：`OpenAndroidDeX-Z50U-debug-v20.25.apk`。
-2. **Magisk 刷入模块**：下载 `z50u_openandroiddex_v3.10.zip` → Magisk → 模块 → 从本地安装 → 重启。
-   - 模块内含：`openandroiddex-wmd.dex`（wmd v20.25）、`bin/oad-mouse`、`bin/oad-kbd`、`bin/oadctl.sh`、`service.sh`/`action.sh`/`uninstall.sh`、`module.prop`。
+1. 安装 fork launcher APK（正常安装，或 adb/silent install）：`OpenAndroidDeX-Z50U-debug-v20.26.apk`。
+2. **Magisk 刷入模块**：下载 `z50u_openandroiddex_v3.11.zip` → Magisk → 模块 → 从本地安装 → 重启。
+   - 模块内含：`openandroiddex-wmd.dex`（wmd v20.26）、`bin/oad-mouse`、`bin/oad-kbd`、`bin/oad-touch`、`bin/oadctl.sh`、`service.sh`/`action.sh`/`uninstall.sh`、`module.prop`。
    - 重启后 `service.sh` 等待开机完成 → 授权设置 → 以 uid 2000 启动 wmd → 每 2s 监听外部显示并拉起桌面。
 3. **安装 guard（可选但推荐）**：安装 `Z50U-OAD-PresentationGuard-v1.8.apk`，在 LSPosed/Vector 中启用 `OAD Presentation Guard` 模块并勾选作用域（清单 `z50u/oad-guard/scope.list`，25 个包；至少勾选抖音）。
    - 命令行设置作用域：`su -c "/data/adb/lspd/cli scope set com.ccrstech.oad.guard <pkg>/0 ..."`；或 LSPosed 管理器勾选。
@@ -103,26 +106,26 @@ echo CASTMODE tv|mirror | ...   echo PULLAPP | ...
 
 ---
 
-## 3. 下载产物与校验（v20.25，2027-01-01）
+## 3. 下载产物与校验（v20.26，2027-01-02）
 
-GitHub **Releases → v20.25** 提供以下可安装产物（本仓库源码对应提交为 v20.25 提交；GitHub main 为导出提交）：
+GitHub **Releases → v20.26** 提供以下可安装产物（本仓库源码对应提交为 v20.26 提交；GitHub main 为导出提交）：
 
 | 文件 | 大小 (bytes) | SHA-256 | 说明 |
 |---|---:|---|---|
-| `OpenAndroidDeX-Z50U-debug-v20.25.apk` | 72002153 | `c30892ba9ea54140c66f03cd2382e77767212143b03a9a7c664dd7d55b46772c` | launcher `0.3.41-z50u.45` / versionCode 381 |
-| `z50u_openandroiddex_v3.10.zip` | 363757 | `8b9adefedddb0af35ddeaefa857c156331643fcd03d62184a20c5f8d5d3ac610` | Magisk 模块 v3.10 / versionCode 31，含 wmd v20.25 dex 635272 B / `ebf7dfda3c3e05c813f54d080807375f49262161bf48778b50afaaad09f41cf4` |
+| `OpenAndroidDeX-Z50U-debug-v20.26.apk` | 72005845 | `1241b8a2d1b89b2654ee65a1c58116823ffea285b44afdd08e218a5ce76f9ae8` | launcher `0.3.41-z50u.46` / versionCode 382 |
+| `z50u_openandroiddex_v3.11.zip` | 371094 | `14905cb27c9fd3646ad8551b0d6c7b253a5685d94e9a6099471d3146dd001c9b` | Magisk 模块 v3.11 / versionCode 32，含 wmd v20.26 dex 639016 B / `060b7dc7564dcfd9ab1ee91c9401472dbd248ee96a190829453f4d0dd79a826a` 与 `bin/oad-touch` 10232 B / `fb1338e1f2feb0fb9b232ee268214467fea5b06a31a5c904d1f52b33776da721` |
 | `Z50U-OAD-PresentationGuard-v1.8.apk` | 12912 | `6912589E29FC98D31C76DF6E677DA2C1D8F70E2801C51010D5C2DE2559274126` | LSPosed/Vector 伴侣模块 v1.8 / versionCode 11（Presentation 限权 + caption 隐藏 + 抖音 isInMultiWindowMode 钩子）；本版未改；回滚用 v1.7 APK |
-| `OpenAndroidDeX-Z50U-source-v20.25.zip` | 见 Release 资产 | 见 Release 说明 | GPL 对应完整源码归档（生成自最终 v20.25 提交） |
+| `OpenAndroidDeX-Z50U-source-v20.26.zip` | 见 Release 资产 | 见 Release 说明 | GPL 对应完整源码归档（生成自最终 v20.26 提交） |
 
-> 校验：`certutil -hashfile <file> SHA256` / `sha256sum <file>` 对比 Release v20.25 说明与上表。
-> 本地/其它版本（v20.15–v20.25 历史 APK/模块/源码归档）在项目 release 目录保留回滚。
+> 校验：`certutil -hashfile <file> SHA256` / `sha256sum <file>` 对比 Release v20.26 说明与上表。
+> 本地/其它版本（v20.15–v20.26 历史 APK/模块/源码归档）在项目 release 目录保留回滚。
 
 **仓库内目录**：
 - `openandroiddex-launcher/`：手机端/桌面壳 launcher（Android 工程，Gradle）。
 - `openandroiddex-wmd/`：wmd 守护进程源码（`DisplayMirror`/`WindowChrome`/`WmDaemon` 等）。
-- `z50u/magisk/z50u_openandroiddex/`：Magisk 模块目录（含 `openandroiddex-wmd.dex`、`bin/oadctl.sh`、`oad-mouse`、`oad-kbd`）+ 打包好的 `z50u_openandroiddex_v3.*.zip`。
+- `z50u/magisk/z50u_openandroiddex/`：Magisk 模块目录（含 `openandroiddex-wmd.dex`、`bin/oadctl.sh`、`oad-mouse`、`oad-kbd`、`oad-touch`）+ 打包好的 `z50u_openandroiddex_v3.*.zip`。
 - `z50u/oad-guard/`：guard 模块源码、manifest、`scope.list`（25 包）、公开测试 keystore `oadguard.jks`（口令 `oadguard`）。
-- `z50u/keyboard/`、`z50u/mouse/`：`oad-kbd`、`oad-mouse` 的 C 源码与二进制。
+- `z50u/keyboard/`、`z50u/mouse/`、`z50u/touch/`：`oad-kbd`、`oad-mouse`、`oad-touch` 的 C 源码与二进制。
 - 上游其它目录（linux/docker/tray/...）保留自上游。
 
 ---
@@ -154,6 +157,7 @@ GitHub **Releases → v20.25** 提供以下可安装产物（本仓库源码对�
 - 视频去黑边是画面统计启发式，极暗/带渐变的视频边界可能有十几像素偏移；非 16:9 不拉伸。
 - 镜像模式的手机画面分辨率/DPI 自适应通过临时 `wm size/density -d 0` 修改 display 0 逻辑配置（不改物理面板参数），退出镜像、点亮手机面板、拔掉外接屏或 wmd 重启会自动还原；在横屏大尺寸 override 下 MyOS 自带手机桌面可能仍按近方形旧布局显示（第三方 App 正常满屏），属于 MiFavor 桌面自身适配行为。
 - 跟随手机重力由 wmd 直接读取加速度计（与 AOSP OrientationEventListener 同一四分位算法）切换外接旋转；手机平放时 Z 轴主导会保持上一次角度。手机面板熄灭后的触摸由外接屏镜像触摸反向注入手机。
+- 外接屏旋转 0° 时由系统原生触摸栈处理，旋转 90/180/270° 时由 `oad-touch` 接管外部直连触摸屏（0° 自动释放）；非直连触控/鼠标不受影响；蓝牙音频设备需系统已连接后才会出现在投屏中心的声音输出列表。
 - 卸载：Magisk 中移除 `z50u_openandroiddex` 模块并重启（`uninstall.sh` 会清理 `/data/adb/z50u_openandroiddex` 与 `/data/local/tmp/z50u_openandroiddex` 并杀 wmd）→ 卸载 guard APK → 卸载 launcher APK → 按 §2.1 还原 settings。
 
 ---

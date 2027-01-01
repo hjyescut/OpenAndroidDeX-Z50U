@@ -1685,6 +1685,14 @@ public final class WmDaemon {
                 return;
             }
 
+            case "XTS": {
+                // "XTS <n> <slotkey>:<nx>:<ny> ..." — v20.26 root touch helper
+                // (oad-touch) streaming multitouch slot snapshots. No reply: it is
+                // a one-way high-rate stream.
+                TouchRouter.snapshot(a);
+                return;
+            }
+
             case "WHEEL": {
                 // "WHEEL <display> <x> <y> <h> <v>" — the wheel, in notches, which a
                 // touchpad sends in fractions. Up and right are positive.

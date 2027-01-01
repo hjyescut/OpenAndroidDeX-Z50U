@@ -62,6 +62,8 @@ final class DisplayMirror {
     private static long cropRetryAt;
     private static boolean inputWatchStarted;
     private static int lastProjectionResetFor = -1;
+    /** v20.26: throttle relaunching MirrorInputActivity while in mirror mode. */
+    private static long mirrorInputStartAt;
     /** v20.7: minimum enlargement a projection crop must give to be applied (5%). */
     private static final double MIN_CROP_GAIN = 1.05;
     /** v20.7: geometry key of the last mirror-mode base projection. */
@@ -1463,6 +1465,11 @@ final class DisplayMirror {
     static String touch(int want, int ex, int ey) {
         synchronized (LOCK) {
             if (!"mirror".equals(mode)) return "ERR not mirror";
+            if (want == 2) {
+                // v20.26: cancel the phone-side gesture (MirrorInputActivity ACTION_CANCEL).
+                ensureInput().cancel();
+                return "OK";
+            }
             Ext d = activeExt != null ? activeExt : external();
             if (d == null || dest.isEmpty()) return "ERR no mirror picture";
             // The overlay reports coordinates in the display's logical space.
@@ -1869,6 +1876,7 @@ final class DisplayMirror {
                     hasFullscreenHint = false;
                     lastProjectionResetFor = -1;
                     MouseRouter.stop();
+                    TouchRouter.stop("display removed");
                     PhoneDisplay.restoreAll();
                     MirrorBarOverlay.clear();
                     return;
@@ -1888,6 +1896,7 @@ final class DisplayMirror {
                     hasFullscreenHint = false;
                     lastProjectionResetFor = -1;
                     dispState = DS_NONE;
+                    TouchRouter.stop("display replaced");
                     PhoneDisplay.restoreAll();
                     MirrorBarOverlay.clear();
                     dispGen++;
@@ -2010,6 +2019,9 @@ final class DisplayMirror {
                 persistRolling(d);
                 if (ready && !"mirror".equals(mode)) AppKeepAlive.tick(d.id);
                 if (!ready) return;
+                // v20.26: remap external touchscreen through the active rotation; at
+                // rotation 0 TouchRouter stops and the native input stack owns touches.
+                TouchRouter.update(d.id, d.pw, d.ph, d.w, d.h, d.rotation & 3);
                 // Desktop safety net on a rebuilt display.
                 if (!"mirror".equals(mode) && now < launcherWatchUntil
                         && now - lastLauncherStartAt > 3500L) {
@@ -2030,6 +2042,26 @@ final class DisplayMirror {
                 if (!"mirror".equals(mode)) {
                     mirrorProjKey = "";
                     return;
+                }
+                // v20.26: touches are routed by MirrorInputActivity on the external display.
+                // If it vanished (launcher package update, task killed), bring it back
+                // instead of leaving the mirror without an input owner.
+                boolean mirrorInput = false;
+                try {
+                    for (Wm.TaskRec t : Wm.tasksOnDisplay(d.id)) {
+                        if (t.activity != null && t.activity.contains("MirrorInputActivity")) {
+                            mirrorInput = true;
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (!mirrorInput && now - mirrorInputStartAt > 2000L) {
+                    mirrorInputStartAt = now;
+                    System.out.println("mirror input missing on display " + d.id
+                            + " — relaunching MirrorInputActivity");
+                    WmDaemon.sh("am start --user 0 --display " + d.id + " -n "
+                            + WmDaemon.LAUNCHER + "/" + WmDaemon.LAUNCHER + ".MirrorInputActivity");
                 }
                 // v20.7: keep the proportional base projection in force while mirroring;
                 // a WMS layout change (TVSIZE/TVDPI) or a display rebuild resets it.

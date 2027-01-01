@@ -157,6 +157,9 @@ final class PhoneCastBar {
     private TextView rotLockBtn;
     private LinearLayout mirrorAdaptBox;
     private TextView mirrorAdaptState;
+    private TextView audioOutNow;
+    private final List<TextView> audioOutChips = new ArrayList<>();
+    private final List<AudioOutputs.Out> audioOutList = new ArrayList<>();
     private TextView mirrorLandBtn;
     private TextView mirrorPortBtn;
     private View burnShade;
@@ -795,6 +798,9 @@ final class PhoneCastBar {
         rotAutoBtn = rotLockBtn = null;
         mirrorAdaptBox = null;
         mirrorAdaptState = mirrorLandBtn = mirrorPortBtn = null;
+        audioOutNow = null;
+        audioOutChips.clear();
+        audioOutList.clear();
         resDrop = dpiDrop = null;
         resChips.clear();
         resSpecs.clear();
@@ -907,6 +913,35 @@ final class PhoneCastBar {
         buildDpiDropdown(dpiDrop);
         dpiDrop.setVisibility(View.GONE);
         panel.addView(dpiDrop);
+
+        // v20.26: audio output switch (phone speaker / external HDMI / USB / Bluetooth / wired)
+        panel.addView(divider());
+        panel.addView(sectionLabel("声音输出（手机扬声器 / 显示器 / 蓝牙等）"));
+        audioOutNow = new TextView(phoneCtx);
+        audioOutNow.setTextColor(DIM);
+        audioOutNow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        audioOutNow.setPadding(0, dp(2), 0, dp(4));
+        panel.addView(audioOutNow);
+        HorizontalScrollView ah = new HorizontalScrollView(phoneCtx);
+        ah.setHorizontalScrollBarEnabled(false);
+        LinearLayout aline = row();
+        audioOutList.clear();
+        audioOutList.addAll(AudioOutputs.list(service != null ? service : phoneCtx));
+        for (AudioOutputs.Out o : audioOutList) {
+            TextView c = chipView(phoneCtx, o.label, () -> chooseAudioOut(o));
+            audioOutChips.add(c);
+            aline.addView(c);
+            aline.addView(spacer(dp(5)));
+        }
+        ah.addView(aline);
+        panel.addView(ah);
+        TextView audioOutHint = new TextView(phoneCtx);
+        audioOutHint.setText("切到手机扬声器 / 外接屏 HDMI 走系统媒体强制路由；蓝牙、有线耳机、USB 音箱/TNT go 等已连接设备走媒体路由固定。设备列表在重新打开面板时刷新。");
+        audioOutHint.setTextColor(FAINT);
+        audioOutHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        audioOutHint.setLineSpacing(dp(1), 1.05f);
+        audioOutHint.setPadding(0, dp(3), 0, 0);
+        panel.addView(audioOutHint);
 
         // v20.25: mirror picture adaptation (phone display logical size/dpi override)
         mirrorAdaptBox = new LinearLayout(phoneCtx);
@@ -1212,8 +1247,13 @@ final class PhoneCastBar {
                     }
                 }
                 updateForeground(top);
+                // v20.26: in mirror mode a phone-side MIRRORTOUCH temporarily makes ATM
+                // report the phone as focused; auto FOCUSANY(ext) then pressed the centre of
+                // the external mirror and MirrorInputActivity turned that cancel into a
+                // second tap on the phone centre. Mirror input is injected directly, so
+                // never chase ATM focus back to the external display in mirror mode.
                 if (s != null && s.ext > 0 && menuRoot == null && focusWanted != 0
-                        && s.focus != s.ext) {
+                        && !"mirror".equals(s.mode) && s.focus != s.ext) {
                     final int ext = s.ext;
                     // v20.2: hand over completely (stop the phone mouse capture, press the
                     // external window and give it the keyboard). Plain FOCUS only moved ATM
@@ -1522,6 +1562,21 @@ final class PhoneCastBar {
         applyMirrorPhoneDpi(recommendedDpi(state.phoneW, state.phoneH));
     }
 
+    // v20.26: cast-bar audio output switch (speaker / HDMI / USB / Bluetooth / wired)
+    private void chooseAudioOut(AudioOutputs.Out o) {
+        if (o == null) return;
+        AudioOutputs.remember(service != null ? service : phoneCtx, o);
+        toast("声音输出 → " + o.label);
+        updateMenuState();
+        wm.post(() -> {
+            boolean ok = AudioOutputs.apply(wm, o);
+            main.post(() -> {
+                if (!ok) toast("声音输出切换失败（wmd 未响应）");
+                if (menuRoot != null) updateMenuState();
+            });
+        });
+    }
+
     private void updateMenuState() {
         updateQuickState();
         if (menuRoot == null) return;
@@ -1558,6 +1613,14 @@ final class PhoneCastBar {
             rotLockBtn.setText(state.lock == 1 ? "旋转锁定：开" : "旋转锁定：关");
             styleChip(rotLockBtn, state.lock == 1);
             rotLockBtn.setAlpha(extOn ? 1f : 0.45f);
+        }
+        String audioSel = AudioOutputs.selectedId(service != null ? service : phoneCtx);
+        if (audioOutNow != null) {
+            audioOutNow.setText("当前输出：" + AudioOutputs.selectedLabel(
+                    service != null ? service : phoneCtx, audioOutList));
+        }
+        for (int i = 0; i < audioOutChips.size() && i < audioOutList.size(); i++) {
+            styleChip(audioOutChips.get(i), audioOutList.get(i).id.equals(audioSel));
         }
         if (mirrorAdaptBox != null) {
             boolean isMirror = "mirror".equals(state.mode);
@@ -1919,6 +1982,17 @@ final class PhoneCastBar {
     private long mirrorOverlayNextTryAt;
 
     private void ensureMirrorOverlay(CastState s) {
+        // v20.26: mirror-mode external touches are owned by MirrorInputActivity (and its
+        // MirrorCastBar hit-test), whose window receives logical display coordinates on
+        // rotated displays. The accessibility overlay path (MirrorTouchView) swallowed
+        // injected/real touches after rotation (window-transformed coordinates) and could
+        // also intercept while the activity was temporarily missing after a launcher
+        // update; keep it removed and let wmd relaunch the activity when it is absent.
+        removeMirrorOverlay();
+        return;
+    }
+
+    private void ensureMirrorOverlayLegacy(CastState s) {
         boolean want = "mirror".equals(s.mode) && s.ext > 0;
         if (!want) {
             removeMirrorOverlay();
@@ -2046,10 +2120,15 @@ final class PhoneCastBar {
                     if (touching) send(1, ev.getX(), ev.getY());
                     return true;
                 case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
                     if (touching) {
                         touching = false;
                         send(0, ev.getX(), ev.getY());
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    if (touching) {
+                        touching = false;
+                        send(2, ev.getX(), ev.getY());
                     }
                     return true;
                 default:

@@ -425,6 +425,32 @@ final class MirrorCastBar {
         root.addView(policy);
         root.addView(note("跟随手机重力按手机竖/横/倒置切换外接屏物理角度；旋转锁定保持当前角度；手动点角度退出自动。"));
 
+        // v20.26: audio output switch
+        root.addView(section("声音输出（手机扬声器 / 显示器 / 蓝牙等）"));
+        Context audioCtx = service != null ? service : ctx;
+        String audioSel = AudioOutputs.selectedId(audioCtx);
+        List<AudioOutputs.Out> audioOuts = AudioOutputs.list(audioCtx);
+        TextView audioNow = new TextView(ctx);
+        audioNow.setText("当前输出：" + AudioOutputs.selectedLabel(audioCtx, audioOuts));
+        audioNow.setTextColor(C_DIM);
+        audioNow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        audioNow.setPadding(dp(2), dp(2), dp(2), dp(4));
+        root.addView(audioNow);
+        for (int k = 0; k < audioOuts.size(); k += 3) {
+            LinearLayout ar = hrow();
+            int end = Math.min(k + 3, audioOuts.size());
+            for (int j = k; j < end; j++) {
+                final AudioOutputs.Out o = audioOuts.get(j);
+                ChipView c = chip(o.label, () -> chooseAudio(o));
+                style(c, o.id.equals(audioSel));
+                ar.addView(c, new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                if (j < end - 1) ar.addView(glue());
+            }
+            root.addView(ar);
+        }
+        root.addView(note("蓝牙 / 有线耳机 / USB 音频设备只列出当前已连接项；连接后在系统设置里连接后再打开面板刷新。"));
+
         root.addView(section("手机画面（分辨率 / DPI 自适应）"));
         TextView adaptState = new TextView(ctx);
         adaptState.setText("手机画面：" + s.phoneW + "×" + s.phoneH + " @" + s.phoneDpi
@@ -681,6 +707,20 @@ final class MirrorCastBar {
         PhoneCastBar.CastState s = state;
         if (s == null || s.phoneW <= 0 || s.phoneH <= 0) return;
         setPhoneDpi(recommendedDpi(s.phoneW, s.phoneH));
+    }
+
+    // v20.26: external mirror panel audio output switch
+    private void chooseAudio(AudioOutputs.Out o) {
+        if (o == null || service == null) return;
+        AudioOutputs.remember(service, o);
+        toast("声音输出 → " + o.label);
+        wm.post(() -> {
+            boolean ok = AudioOutputs.apply(wm, o);
+            main.post(() -> {
+                if (!ok) toast("声音输出切换失败（wmd 未响应）");
+                if (attached && panelOpen) renderPanel();
+            });
+        });
     }
 
     private void adapt(boolean portrait) {

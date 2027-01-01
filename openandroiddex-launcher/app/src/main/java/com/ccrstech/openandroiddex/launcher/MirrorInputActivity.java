@@ -142,7 +142,6 @@ public class MirrorInputActivity extends Activity {
                 if (!secondaryDown && !tertiaryDown) forwardTouch(1, x, y);
                 return true;
             case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
                 if (secondaryDown) {
                     forwardKey(false, KeyEvent.KEYCODE_BACK, 0);
                     secondaryDown = false;
@@ -152,6 +151,13 @@ public class MirrorInputActivity extends Activity {
                 } else {
                     forwardTouch(0, x, y);
                 }
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                // v20.26: a cancel (e.g. wmd FOCUSANY pressTakenBack on the external display)
+                // must not become a tap on the phone; call off the injected fingers instead.
+                secondaryDown = false;
+                tertiaryDown = false;
+                forwardTouch(2, x, y);
                 return true;
             default:
                 return true;
