@@ -2400,6 +2400,28 @@ public class SettingsActivity extends Activity {
         // in this window, a gesture mapping is not a scrcpy argument — the
         // desktop app reads it fresh on each gesture.
         note(body, s(R.string.st_touchpad_live));
+
+        // v20.23: one-tap restore defaults for the whole Touchpad section (master switch,
+        // five three-finger mappings, phone-touchpad notice and its speed/scroll/size).
+        LinearLayout resetCard = card(body);
+        actionRow(resetCard, "↺", 0xFFf87171, s(R.string.st_touchpad_reset),
+                s(R.string.st_touchpad_reset_sub), this::resetTouchpadDefaults);
+    }
+
+    /** v20.23: reset every touchpad-related preference to its DexPrefs default. */
+    private void resetTouchpadDefaults() {
+        pcConfig(DexPrefs.KEY_GESTURES, DexPrefs.DEF_GESTURES);
+        pcConfig(DexPrefs.KEY_GESTURE_3UP, DexPrefs.DEF_GESTURE_3UP);
+        pcConfig(DexPrefs.KEY_GESTURE_3DOWN, DexPrefs.DEF_GESTURE_3DOWN);
+        pcConfig(DexPrefs.KEY_GESTURE_3LEFT, DexPrefs.DEF_GESTURE_3LEFT);
+        pcConfig(DexPrefs.KEY_GESTURE_3RIGHT, DexPrefs.DEF_GESTURE_3RIGHT);
+        pcConfig(DexPrefs.KEY_GESTURE_3TAP, DexPrefs.DEF_GESTURE_3TAP);
+        DexPrefs.put(this, DexPrefs.KEY_PAD_NOTICE, DexPrefs.DEF_PAD_NOTICE);
+        DexPrefs.put(this, DexPrefs.KEY_PAD_SPEED, DexPrefs.DEF_PAD_SPEED);
+        DexPrefs.put(this, DexPrefs.KEY_PAD_NATURAL, DexPrefs.DEF_PAD_NATURAL);
+        DexPrefs.put(this, DexPrefs.KEY_PAD_HEIGHT, DexPrefs.DEF_PAD_HEIGHT);
+        Toast.makeText(this, s(R.string.st_touchpad_reset_done), Toast.LENGTH_SHORT).show();
+        showSection(SEC_TOUCHPAD, false);
     }
 
     /** One gesture's card: its name, then the action it is bound to. */

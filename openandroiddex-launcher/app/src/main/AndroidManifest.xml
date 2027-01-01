@@ -206,6 +206,7 @@
              WidgetDetourActivity for what that cost once. -->
         <activity
             android:name=".LauncherActivity"
+            android:excludeFromRecents="true"
             android:exported="true"
             android:launchMode="singleTask"
             android:resizeableActivity="true"
@@ -274,6 +275,7 @@
              and leaving a black display behind ("dark screen" on close). -->
         <activity
             android:name=".SettingsActivity"
+            android:excludeFromRecents="true"
             android:exported="false"
             android:label="@string/settings_label"
             android:launchMode="singleTask"
@@ -295,6 +297,7 @@
              its key row above the keyboard. -->
         <activity
             android:name=".LinuxActivity"
+            android:excludeFromRecents="true"
             android:exported="false"
             android:icon="@mipmap/ic_linux"
             android:label="@string/ln_label"
@@ -379,6 +382,7 @@
              front of it. -->
         <activity
             android:name=".LinuxRemoteActivity"
+            android:excludeFromRecents="true"
             android:exported="false"
             android:icon="@mipmap/ic_linux"
             android:label="@string/rm_label"
@@ -393,6 +397,7 @@
              same page LinuxOnDroid opens from its home screen. -->
         <activity
             android:name=".LinuxSettingsActivity"
+            android:excludeFromRecents="true"
             android:exported="false"
             android:icon="@mipmap/ic_linux"
             android:label="@string/ln_settings_title"
@@ -408,6 +413,7 @@
              so it never joins — and never drags — the launcher's task. -->
         <activity
             android:name=".DockerActivity"
+            android:excludeFromRecents="true"
             android:exported="false"
             android:label="@string/dk_label"
             android:launchMode="singleTask"
@@ -421,6 +427,7 @@
              reasons. -->
         <activity
             android:name=".WebActivity"
+            android:excludeFromRecents="true"
             android:exported="false"
             android:label="@string/wb_label"
             android:launchMode="singleTask"
@@ -439,6 +446,7 @@
              MANAGE_EXTERNAL_STORAGE this package already declares. -->
         <activity
             android:name=".FileTransferActivity"
+            android:excludeFromRecents="true"
             android:exported="false"
             android:label="@string/ft_label"
             android:launchMode="singleTask"
@@ -467,6 +475,7 @@
              Settings and Linux, for the same reasons. -->
         <activity
             android:name=".TaskManagerActivity"
+            android:excludeFromRecents="true"
             android:exported="false"
             android:label="@string/tm_title"
             android:launchMode="singleTask"

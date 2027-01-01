@@ -302,6 +302,7 @@
     <string name="tp_options">触控板选项</string>
     <string name="tp_waiting">正在等待桌面…</string>
     <string name="tp_no_desktop">没有电脑在显示桌面，触控板无可操作的对象。</string>
+    <string name="tp_no_other_window">没有其他窗口可切换</string>
     <string name="tp_waiting_computer">正在等待电脑…</string>
     <string name="tp_notice_text_computer">点按即可在电脑上对手机应用进行指向、点击和滚动</string>
     <string name="tp_hidden">“设置”或类似界面打开时，触控板会被隐藏；关闭后会重新出现。</string>
@@ -317,6 +318,15 @@
     <string name="gp_no_game">没有电脑打开游戏，手柄无可操作的对象。</string>
     <string name="gp_no_overlay">游戏手柄需要“显示在其他应用上层”的权限。</string>
     <string name="gp_failed">无法打开游戏手柄。</string>
+    <string name="st_touchpad">触控板手势</string>
+    <string name="st_touchpad_sub">在笔记本电脑触控板上用三指驱动桌面</string>
+    <string name="st_touchpad_none">未检测到已连接电脑的触控板，该开关暂不生效。不使用它也可以滚轮和右键；手机触控板使用下方手势。</string>
+    <string name="st_touchpad_permission">桌面端需在“系统设置 → 隐私与安全性 → 辅助功能”中授权后，才能读取电脑触控板。</string>
+    <string name="st_touchpad_takeover">桌面临时接管期间会关闭电脑自带的三指手势以避免冲突，关闭后恢复；四指手势不受影响。Windows 若仍在后台切换应用，注销一次 Windows 即可。</string>
+    <string name="st_touchpad_live">此处修改在下一次三指滑动/轻点立即生效，无需重启。</string>
+    <string name="st_touchpad_reset">恢复默认设置</string>
+    <string name="st_touchpad_reset_sub">重置触控板开关、三指手势映射和手机触控板速度/滚动方向</string>
+    <string name="st_touchpad_reset_done">触控板设置已恢复默认</string>
     <string name="st_phonepad">手机用作触控板</string>
     <string name="st_phonepad_sub">手机上的一条通知可将其屏幕变为此桌面的触控板</string>
     <string name="st_phonepad_note">可从该通知或快捷设置中的“触控板”打开。单指指向和点击，双指滚动，三指执行下方的手势。</string>

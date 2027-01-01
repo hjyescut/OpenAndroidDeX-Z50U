@@ -203,6 +203,7 @@ final class PhoneCastBar {
     private final List<int[]> resSpecs = new ArrayList<>();
     private final List<TextView> dpiChips = new ArrayList<>();
     private final List<Integer> dpiSpecs = new ArrayList<>();
+    private final List<TextView> rotChips = new ArrayList<>();
     private EditText customW;
     private EditText customH;
     private EditText customDpi;
@@ -790,6 +791,7 @@ final class PhoneCastBar {
         resSpecs.clear();
         dpiChips.clear();
         dpiSpecs.clear();
+        rotChips.clear();
         customW = customH = customDpi = null;
         armHandleIdle();
     }
@@ -825,6 +827,21 @@ final class PhoneCastBar {
         modeRow.addView(spacer(dp(6)));
         modeRow.addView(modeMirror);
         panel.addView(modeRow);
+
+        // v20.23: whole-display rotation 0/90/180/270 (same verb as the taskbar menu).
+        panel.addView(sectionLabel("外接屏旋转"));
+        LinearLayout rotRow = row();
+        final int[] rotDegs = {0, 90, 180, 270};
+        for (int k = 0; k < rotDegs.length; k++) {
+            final int deg = rotDegs[k];
+            TextView rb = chipView(phoneCtx, deg + "°", () -> rotateExternalDisplay(deg));
+            rotChips.add(rb);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (k < rotDegs.length - 1) rlp.rightMargin = dp(5);
+            rotRow.addView(rb, rlp);
+        }
+        panel.addView(rotRow);
 
         // resolution + dpi dropdown buttons
         panel.addView(sectionLabel("TV 显示（外接显示器）"));
@@ -1343,6 +1360,15 @@ final class PhoneCastBar {
         }
     }
 
+    /** v20.23: rotate the whole external display (0/90/180/270). */
+    private void rotateExternalDisplay(int deg) {
+        wm.post(() -> {
+            final String r = wm.tvRot(deg);
+            main.post(() -> toast(r == null ? "外接屏旋转失败：wmd 未响应"
+                    : "外接屏旋转 " + deg + "°"));
+        });
+    }
+
     private void updateMenuState() {
         updateQuickState();
         if (menuRoot == null) return;
@@ -1367,6 +1393,9 @@ final class PhoneCastBar {
         }
         styleChip(modeTv, "tv".equals(state.mode));
         styleChip(modeMirror, "mirror".equals(state.mode));
+        for (int i = 0; i < rotChips.size(); i++) {
+            styleChip(rotChips.get(i), state.rot == i * 90);
+        }
 
         if (resBtn != null) {
             resBtn.setText(String.format(Locale.ROOT, "分辨率：%d×%d %s",
@@ -2078,6 +2107,7 @@ final class PhoneCastBar {
         int destL, destT, destR, destB;
         int focus = -1, extTask = -1;
         int panel = 1;
+        int rot = 0;
         boolean mouse;
         String extPkg = "";
 
@@ -2108,6 +2138,7 @@ final class PhoneCastBar {
                         case "extPkg": s.extPkg = "-".equals(v) ? "" : v; break;
                         case "mouse": s.mouse = "1".equals(v); break;
                         case "panel": s.panel = Integer.parseInt(v); break;
+                        case "rot": s.rot = Integer.parseInt(v); break;
                         case "dest": {
                             String[] d = v.split(",");
                             if (d.length == 4) {

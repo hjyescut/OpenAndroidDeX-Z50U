@@ -444,6 +444,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** v20.20: desktop 投屏中心 flyout — same cast/display controls as the phone cast bar. */
     private PopupWindow castCenterPopup;
     private PhoneCastBar.CastState ccState;
+    private TextView[] ccRotChips = new TextView[4];
     private TextView ccStatus, ccModeTv, ccModeMirror, ccFitBtn, ccResBtn, ccDpiBtn;
     private TextView ccBurnShade, ccPanelBtn, ccAutoBtn, ccFocusPhone, ccFocusExt;
     private TextView ccPhoneLabel, ccExtLabel, ccCastBtn;
@@ -688,8 +689,12 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 case "showdesktop":
                     // Owned by CaptionService: it holds the live window list
                     // and the record of what has already been hidden, and the
-                    // toggle needs both.
-                    sendBroadcast(new Intent(ACTION_SHOW_DESKTOP).setPackage(getPackageName()));
+                    // toggle needs both. v20.23: if the accessibility service is not
+                    // bound (killed by a recents clear), raising the desktop directly
+                    // still performs the gesture instead of silently doing nothing.
+                    if (!CaptionService.showDesktopFromGesture()) {
+                        if (!onPhone()) goHome();
+                    }
                     break;
                 case "home":
                     // The phone touchpad's ○ (and a gesture of its set to
@@ -6072,6 +6077,32 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(modeRow);
 
+        // v20.23: external display rotation 0/90/180/270 (display-level, persisted by wmd).
+        panel.addView(castSection("外接屏旋转"));
+        LinearLayout ccRotRow = new LinearLayout(this);
+        ccRotRow.setOrientation(LinearLayout.HORIZONTAL);
+        final int[] ccRots = {0, 90, 180, 270};
+        ccRotChips = new TextView[ccRots.length];
+        for (int k = 0; k < ccRots.length; k++) {
+            final int deg = ccRots[k];
+            TextView b = castChip(deg + "°", () -> {
+                final WmClient c = ccWm();
+                c.post(() -> {
+                    final String r = c.tvRot(deg);
+                    runOnUiThread(() -> Toast.makeText(this,
+                            r != null ? "外接屏旋转 " + deg + "°" : "外接屏旋转失败：wmd 未响应",
+                            Toast.LENGTH_SHORT).show());
+                });
+                ccRefreshSoon();
+            });
+            ccRotChips[k] = b;
+            LinearLayout.LayoutParams lr = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (k < ccRots.length - 1) lr.rightMargin = dp(5);
+            ccRotRow.addView(b, lr);
+        }
+        panel.addView(ccRotRow);
+
         // resolution + dpi
         panel.addView(castSection("外接显示（分辨率 / DPI）"));
         LinearLayout ddRow = new LinearLayout(this);
@@ -6308,6 +6339,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         }
         styleCastChip(ccModeTv, "tv".equals(s.mode));
         styleCastChip(ccModeMirror, "mirror".equals(s.mode));
+        if (ccRotChips != null) {
+            for (int k = 0; k < ccRotChips.length; k++) {
+                styleCastChip(ccRotChips[k], s.rot == k * 90);
+            }
+        }
         if (ccFitBtn != null) {
             ccFitBtn.setText(s.fit ? "开" : "关");
             styleCastChip(ccFitBtn, s.fit);
@@ -6617,7 +6653,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             close.setBackground(tapBackground(0x00000000, 0xFFE81123, 12));
             row.addView(close, new LinearLayout.LayoutParams(dp(28), dp(28)));
             close.setOnClickListener(v -> {
-                RequestProvider.enqueue("close", pkg);
+                // v20.23: standalone devices have no PC request pump — go through wmd
+                // directly (same as the taskbar menu), falling back to the PC queue only
+                // when no live desktop task is known.
+                if (!CaptionService.closePkg(pkg)) RequestProvider.enqueue("close", pkg);
                 appClosedLocally(pkg);
                 panel.removeView(row);
                 if (--shown[0] <= 0) dismissPopups();
@@ -8824,8 +8863,12 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 final int deg = (pick - 11) * 90;
                 if (qsWm == null) qsWm = new WmClient();
                 final WmClient rotClient = qsWm;
-                rotClient.post(() -> rotClient.tvRot(deg));
-                Toast.makeText(this, "外接屏旋转 " + deg + "°", Toast.LENGTH_SHORT).show();
+                rotClient.post(() -> {
+                    final String r = rotClient.tvRot(deg);
+                    runOnUiThread(() -> Toast.makeText(this,
+                            r != null ? "外接屏旋转 " + deg + "°" : "外接屏旋转失败：wmd 未响应",
+                            Toast.LENGTH_SHORT).show());
+                });
             } else if (pick == 15) {
                 // v20.19: 竖屏全屏（全屏观看）— flip this task to a real system fullscreen root
                 // task (WINDOWMODE 6); WMS letterboxes it to a phone-proportioned window and

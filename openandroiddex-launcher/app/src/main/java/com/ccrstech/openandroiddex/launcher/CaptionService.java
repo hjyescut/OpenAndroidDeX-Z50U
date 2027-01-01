@@ -96,6 +96,15 @@ public final class CaptionService extends AccessibilityService {
         return live;
     }
 
+    /** v20.23: "Show desktop" from a phone-touchpad gesture; false when no service is bound
+     *  (the caller then falls back to raising the desktop directly). */
+    static boolean showDesktopFromGesture() {
+        CaptionService s = live;
+        if (s == null || s.wm == null) return false;
+        s.onShowDesktop();
+        return true;
+    }
+
     /**
      * The display the desktop shell is hosted on, or &lt;0 when there is no live
      * desktop session (or the window daemon has not answered yet).

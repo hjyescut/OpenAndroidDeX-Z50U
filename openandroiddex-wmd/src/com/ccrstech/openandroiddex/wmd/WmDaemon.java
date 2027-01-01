@@ -468,7 +468,7 @@ public final class WmDaemon {
                     out.println("OK none");     // an empty desktop is not a failure
                     return;
                 }
-                Wm.removeTask(task);
+                closeAppTask(task);
                 out.println("OK " + task);
                 return;
             }
@@ -939,7 +939,7 @@ public final class WmDaemon {
             }
 
             case "CLOSE":
-                Wm.removeTask(i(a, 1));
+                closeAppTask(i(a, 1));
                 out.println("OK");
                 return;
 
@@ -1465,12 +1465,16 @@ public final class WmDaemon {
                 if (trotExt < 0) { out.println("ERR no external display"); return; }
                 String tv = a[1].toLowerCase();
                 if ("free".equals(tv)) {
+                    DisplayMirror.saveTvRot(-1);
                     WmDaemon.sh("wm user-rotation -d " + trotExt + " free");
                     out.println("OK free");
                 } else {
                     int deg;
                     try { deg = Integer.parseInt(tv); } catch (Throwable t) { out.println("ERR bad degree"); return; }
                     int rot = ((deg / 90) % 4 + 4) % 4;
+                    // v20.23: persist BEFORE the command — the rotation itself fires
+                    // display_changed/display_ready, whose re-apply reads this value.
+                    DisplayMirror.saveTvRot(rot);
                     WmDaemon.sh("wm user-rotation -d " + trotExt + " lock " + rot);
                     out.println("OK " + (rot * 90));
                 }
@@ -2098,6 +2102,77 @@ public final class WmDaemon {
         System.out.println(new java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.ROOT)
                 .format(new java.util.Date()) + " " + line);
         System.out.flush();
+    }
+
+    /** Packages that must never be force-stopped when their window is closed. */
+    private static final java.util.HashSet<String> CLOSE_PROTECTED = new java.util.HashSet<>(
+            java.util.Arrays.asList(LAUNCHER, "android", "com.android.systemui",
+                    "com.android.phone", "com.qti.phone", "com.android.server.telecom",
+                    "com.android.dialer", "com.qti.confuridialer", "com.android.incallui",
+                    "com.zte.mifavor.launcher"));
+
+    private static boolean protectedFromCloseStop(String pkg) {
+        if (pkg == null || pkg.isEmpty() || "?".equals(pkg)) return true;
+        if (CLOSE_PROTECTED.contains(pkg)) return true;
+        try {
+            String ime = sh("settings get secure default_input_method");
+            if (ime != null && ime.startsWith(pkg + "/")) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * v20.23: close a task and, if that was the package's LAST task, force-stop the package
+     * too. Wm.removeTask() alone leaves the app's process and any background audio/media
+     * service running with no window (and no task in either task list) — closing Douyin
+     * left its sound playing while the open-apps popup and phone recents showed nothing.
+     * Force-stopping only when no other task of the package remains keeps a second copy
+     * on the phone/other display alive. Protected system packages and our launcher are
+     * never force-stopped; their task is removed as before.
+     */
+    static void closeAppTask(int taskId) {
+        String pkg = null;
+        int others = 0;
+        try {
+            List<Wm.TaskRec> all = Wm.allTasks();
+            for (Wm.TaskRec t : all) {
+                if (t.taskId == taskId) {
+                    pkg = t.pkg;
+                    break;
+                }
+            }
+            if (pkg != null && PACKAGE.matcher(pkg).matches()) {
+                for (Wm.TaskRec t : all) {
+                    if (t.taskId != taskId && pkg.equals(t.pkg)) others++;
+                }
+            } else {
+                pkg = null;
+            }
+        } catch (Throwable t) {
+            pkg = null;
+        }
+        try {
+            Wm.removeTask(taskId);
+        } catch (Throwable t) {
+            log("close task=" + taskId + ": " + t);
+        }
+        if (pkg != null && others == 0 && !protectedFromCloseStop(pkg)) {
+            log("close task=" + taskId + " pkg=" + pkg + " — force-stop to stop audio/services");
+            final String dead = pkg;
+            new Thread(() -> {
+                try {
+                    String r = sh("am force-stop " + dead);
+                    log("close force-stop " + dead + " -> "
+                            + (r == null || r.trim().isEmpty() ? "done" : r.trim().replace('\n', ' ')));
+                } catch (Throwable t) {
+                    log("close force-stop " + dead + ": " + t);
+                }
+            }, "oad-close-stop").start();
+        } else {
+            log("close task=" + taskId + (pkg == null ? "" : " pkg=" + pkg)
+                    + (others > 0 ? " (other task remains, task removed only)" : ""));
+        }
     }
 
     /**

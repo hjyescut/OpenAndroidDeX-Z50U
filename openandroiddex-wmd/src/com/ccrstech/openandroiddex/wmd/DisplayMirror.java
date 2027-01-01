@@ -278,6 +278,7 @@ final class DisplayMirror {
                         .append(" physW=").append(d.pw).append(" physH=").append(d.ph)
                         .append(" stack=").append(d.layerStack);
             }
+            b.append(" rot=").append(tvRotDegrees());
             b.append(" dest=").append(dest.left).append(',').append(dest.top).append(',')
                     .append(dest.right).append(',').append(dest.bottom);
             b.append(" dstate=").append(stateName(dispState))
@@ -838,6 +839,63 @@ final class DisplayMirror {
         if (saved < 72 || saved > 640) return;
         System.out.println("density: re-applying saved dpi " + saved + " on display " + d.id);
         WmDaemon.sh("wm density " + saved + " -d " + d.id);
+    }
+
+    // v20.23: external-display rotation persistence (0/90/180/270, or "free"). wm
+    // user-rotation is a runtime override, so the chosen angle is kept in a file and
+    // re-applied whenever the display becomes ready (HDMI re-plug, cast switch, wmd
+    // restart, boot). "free" is stored as the word; a missing file means untouched (0).
+    private static final String TVROT_FILE = "/data/local/tmp/oadx-tvrot";
+
+    static void saveTvRot(int rot) {
+        try {
+            java.io.File f = new java.io.File(TVROT_FILE);
+            java.io.FileOutputStream o = new java.io.FileOutputStream(f, false);
+            o.write((rot < 0 ? "free" : String.valueOf(rot)).getBytes("US-ASCII"));
+            o.close();
+            System.out.println("tvrot: saved " + (rot < 0 ? "free" : (rot * 90) + "deg"));
+        } catch (Throwable t) {
+            System.out.println("tvrot: save failed " + t);
+        }
+    }
+
+    /** -2 = no saved value, -1 = free, 0..3 = rotation index. */
+    private static int loadTvRot() {
+        try {
+            java.io.File f = new java.io.File(TVROT_FILE);
+            if (!f.exists()) return -2;
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f));
+            String line = r.readLine();
+            r.close();
+            if (line == null) return -2;
+            line = line.trim();
+            if ("free".equalsIgnoreCase(line)) return -1;
+            int rot = Integer.parseInt(line);
+            return (rot >= 0 && rot <= 3) ? rot : -2;
+        } catch (Throwable t) {
+            return -2;
+        }
+    }
+
+    /** Current saved rotation in degrees, or -1 for free. Used by CASTSTATE. */
+    static int tvRotDegrees() {
+        int r = loadTvRot();
+        if (r == -2) return 0;
+        return r < 0 ? -1 : r * 90;
+    }
+
+    private static void reapplyTvRot(Ext d) {
+        int saved = loadTvRot();
+        if (saved < 0) return;
+        try {
+            String cur = WmDaemon.sh("wm user-rotation -d " + d.id).trim();
+            if (cur.contains("lock " + saved)) return;
+            System.out.println("tvrot: re-applying saved rotation " + (saved * 90)
+                    + " on display " + d.id);
+            WmDaemon.sh("wm user-rotation -d " + d.id + " lock " + saved);
+        } catch (Throwable t) {
+            System.out.println("tvrot: re-apply failed " + t);
+        }
     }
 
     static String setFit(boolean on) {
@@ -1749,6 +1807,7 @@ final class DisplayMirror {
                                         + " waited=" + (now - connectedAt) + "ms");
                         WindowChrome.displayReady(d.id);
                         reapplyTvDpi(d);   // v20.17: after hotplug / reboot / wmd restart, restore the saved density
+                        reapplyTvRot(d);   // v20.23: same for the saved external-screen rotation (0/90/180/270)
                     } else if (dispState != DS_ERROR && now - connectedAt >= READY_ERROR_MS) {
                         dispState = DS_ERROR;
                         dispStateSince = now;

@@ -112,6 +112,37 @@ stop_wmd() {
     fi
 }
 
+# MyOS 13 (MindSync build) keeps the 掌心管家 per-app policy in
+# com.zte.heartyservice.strategy.provider (StrategyProvider_mfv / UserStrategyProvider):
+#   app_settings.locked = 1       - recents "锁定应用": the card survives swipe / clear-all
+#   app_info.allow_killed = 0     - 手机加速 "受保护应用": one-key and lock-screen cleanup skip it
+# The OAD desktop lives on the external display, but its task still appeared in the
+# phone's global recents and was killed there (which also cleared the accessibility
+# service and the phone cast tab). Pin both rows whenever the bridge is applied; the
+# watcher re-pins them periodically in case StrategyProvider re-imports the package.
+protect_launcher() {
+    verbose="$1"
+    provider=content://com.zte.heartyservice.strategy.provider
+    if content update --uri "$provider/app_settings" --bind locked:i:1 \
+            --where "pkg_name='$PKG'" --user 0 >/dev/null 2>&1; then
+        if [ -n "$verbose" ]; then log "MyOS recents lock ensured (app_settings.locked=1)"; fi
+    else
+        log "WARN: could not set MyOS recents lock"
+    fi
+    if content update --uri "$provider/app_info" --bind allow_killed:i:0 \
+            --where "pkg_name='$PKG'" --user 0 >/dev/null 2>&1; then
+        if [ -n "$verbose" ]; then log "MyOS protected app ensured (app_info.allow_killed=0)"; fi
+    else
+        log "WARN: could not set MyOS protected app"
+    fi
+    # Android-level fallbacks for standby / background restriction (harmless if an
+    # op name is unavailable on another MyOS build).
+    appops set "$PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+    appops set "$PKG" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+    am set-standby-bucket "$PKG" active >/dev/null 2>&1 || true
+    dumpsys deviceidle whitelist +"$PKG" >/dev/null 2>&1 || true
+}
+
 setup_permissions() {
     # 1. Hidden API policy: freeform window shaping calls setLaunchWindowingMode.
     settings put global hidden_api_policy 1 >/dev/null 2>&1 \
@@ -158,6 +189,8 @@ setup_permissions() {
     # 5. Notification listener (desktop notification panel / media controls).
     cmd notification allow_listener "$NOTIF" >/dev/null 2>&1 \
         && log "notification listener allowed" || log "WARN: notification listener not allowed"
+    # 6. MyOS recents lock + 掌心管家 protected app (persisted in StrategyProvider).
+    protect_launcher verbose
 }
 
 # MyOS 13 quirk: once a package was force-stopped (or its process died hard),
@@ -235,6 +268,13 @@ wmd_ping() {
     printf 'PING\n' | toybox nc -w 1 127.0.0.1 "$PORT" 2>/dev/null | head -n 1
 }
 
+# LIST <display> prints one TASK line per task (… pkg activity …); the desktop is
+# present on that display iff a LauncherActivity line is returned.
+desktop_on_display() {
+    printf 'LIST %s\n' "$1" | toybox nc -w 1 127.0.0.1 "$PORT" 2>/dev/null \
+        | grep -q "$PKG.*LauncherActivity"
+}
+
 status() {
     load_config
     echo "== OpenAndroidDeX Z50U status =="
@@ -251,8 +291,25 @@ status() {
 
 watch_loop() {
     seen=""
+    poll=0
+    wmd_miss=0
     log "watcher started (WATCH_TYPES=$WATCH_TYPES, poll=${WATCH_POLL}s)"
     while true; do
+        poll=$((poll + 1))
+        # 0. wmd is the privileged half of the desktop; if it is gone restart it
+        #    before judging any display. Two misses keep one slow PING from
+        #    spawning a duplicate process.
+        if is_wmd; then
+            wmd_miss=0
+        else
+            wmd_miss=$((wmd_miss + 1))
+            if [ "$wmd_miss" -ge 2 ]; then
+                log "wmd not answering for ${wmd_miss} polls — restarting"
+                wmd_miss=0
+                start_wmd
+                protect_launcher verbose
+            fi
+        fi
         cur=""
         # Read one `id type` pair per line. `for pair in $(list_displays)`
         # loses the line boundary and turns "2 OVERLAY" into two bogus pairs
@@ -269,11 +326,58 @@ watch_loop() {
                     log "display $id ($type) appeared"
                     # MyOS's settings/appops/pm wrappers also misbehave when
                     # they inherit the displays.tmp regular file as stdin.
+                    rm -f "$STATE/guard_miss_$id"
                     setup_permissions </dev/null
                     launch_display "$id" </dev/null
                     ;;
             esac
         done < "$STATE/displays.tmp"
+
+        # 1. While a watched display is up the desktop task must exist on it.
+        #    Phone recents cleanup / 一键加速 can remove the task; previously
+        #    only a fresh HDMI hotplug rebuilt it. wmd also auto-restores when
+        #    the ZTE launcher shows through; this guard covers every other case
+        #    and re-applies accessibility + MyOS protection on relaunch.
+        for id in $cur; do
+            mfile="$STATE/guard_miss_$id"
+            if desktop_on_display "$id"; then
+                [ -f "$mfile" ] && rm -f "$mfile"
+            else
+                mc=0
+                [ -f "$mfile" ] && mc=$(cat "$mfile" 2>/dev/null)
+                case "$mc" in ""|*[!0-9]*) mc=0 ;; esac
+                mc=$((mc + 1))
+                echo "$mc" > "$mfile"
+                if [ "$mc" -ge 3 ]; then
+                    log "desktop missing on display $id for ${mc} polls — restoring"
+                    setup_permissions </dev/null
+                    launch_display "$id" </dev/null
+                    echo 0 > "$mfile"
+                fi
+            fi
+        done
+
+        # 2. MyOS clears enabled_accessibility_services when the launcher is
+        #    killed from the phone recents. wmd may then rebuild the desktop
+        #    task, but without CaptionService the phone 投屏条 / accessibility
+        #    overlays stay gone. Repair the whole setup as soon as it happens.
+        if [ -n "$cur" ]; then
+            a11y_now=$(settings get secure enabled_accessibility_services 2>/dev/null)
+            case ":$a11y_now:" in
+                *":$A11Y:"*) ;;
+                *)
+                    log "accessibility service was cleared — restoring OAD setup"
+                    setup_permissions </dev/null
+                    ensure_a11y_bound </dev/null
+                    ;;
+            esac
+            # Keep the MyOS 掌心管家 recents lock + 受保护应用 rows pinned even if
+            # StrategyProvider re-imported the package (APK update / cloud refresh).
+            if [ $((poll % 30)) -eq 0 ]; then
+                protect_launcher
+                ensure_a11y_bound </dev/null
+            fi
+        fi
         # Every display still present stays known; one that vanished drops out
         # of `cur`, so a later reconnect triggers a fresh launch. (The old
         # prev-only filter never added new ids and relaunched every poll.)

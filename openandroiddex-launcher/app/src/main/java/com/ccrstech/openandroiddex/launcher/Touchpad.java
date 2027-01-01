@@ -691,7 +691,11 @@ final class Touchpad implements TouchpadGestures.Listener {
             for (WmClient.Task t : tasks) {
                 if (t.visible && !isDesktopTask(t)) open.add(t.taskId);
             }
-            if (open.size() < 2) return;
+            if (open.size() < 2) {
+                main.post(() -> Toast.makeText(app, ui.getString(R.string.tp_no_other_window),
+                        Toast.LENGTH_SHORT).show());
+                return;
+            }
             if (ring.size() != open.size() || !ring.containsAll(open)) {
                 ring.clear();
                 ring.addAll(open);

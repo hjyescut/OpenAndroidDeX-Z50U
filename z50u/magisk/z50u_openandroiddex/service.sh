@@ -30,6 +30,12 @@ if [ -f "$STATE/daemon.pid" ]; then
     old=$(cat "$STATE/daemon.pid" 2>/dev/null)
     [ -n "$old" ] && kill "$old" 2>/dev/null
 fi
-MODDIR="$MODDIR" nohup sh "$MODDIR/bin/oadctl.sh" daemon >> "$STATE/service.log" 2>&1 </dev/null &
+( 
+    while true; do
+        MODDIR="$MODDIR" sh "$MODDIR/bin/oadctl.sh" daemon
+        echo "$(date '+%Y-%m-%d %H:%M:%S') oadctl daemon exited — restarting in 3s"
+        sleep 3
+    done
+) >> "$STATE/service.log" 2>&1 </dev/null &
 echo $! > "$STATE/daemon.pid"
 exit 0

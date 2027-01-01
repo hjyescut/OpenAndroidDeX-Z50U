@@ -1844,7 +1844,7 @@ final class WindowChrome {
                     if (t.taskId == keepTaskId || t.windowingMode != 5) continue;
                     if (LAUNCHER_PKG.equals(t.pkg)) continue;
                     try {
-                        Wm.removeTask(t.taskId);
+                        WmDaemon.closeAppTask(t.taskId);
                         closed++;
                     } catch (Throwable ignored) {
                     }
@@ -2191,7 +2191,7 @@ final class WindowChrome {
             case 4: // close
                 closingUntil.put(e.taskId, SystemClock.uptimeMillis() + 3500L);
                 try {
-                    Wm.removeTask(e.taskId);
+                    WmDaemon.closeAppTask(e.taskId);
                 } catch (Throwable t) {
                     log("close " + e.taskId + ": " + t);
                 }

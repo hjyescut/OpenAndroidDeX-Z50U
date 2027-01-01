@@ -208,6 +208,9 @@
     <string name="st_touchpad_permission">The desktop app cannot read your trackpad until you allow it: System Settings → Privacy &amp; Security → Accessibility.</string>
     <string name="st_touchpad_takeover">While the desktop is open, your computer\'s own three-finger gestures are switched off so they do not fire alongside these, and switched back on when it closes. Four-finger gestures are left alone. On Windows, if the computer still switches apps behind the desktop, sign out of Windows once.</string>
     <string name="st_touchpad_live">Changes here apply to your next swipe — this section needs no restart.</string>
+    <string name="st_touchpad_reset">Restore touchpad defaults</string>
+    <string name="st_touchpad_reset_sub">Reset touchpad switches, three-finger mappings and phone touchpad speed/scrolling</string>
+    <string name="st_touchpad_reset_done">Touchpad settings restored to defaults</string>
     <string name="st_phonepad">Phone as a touchpad</string>
     <string name="st_phonepad_sub">A notification on your phone turns its screen into a touchpad for this desktop</string>
     <string name="st_phonepad_note">Open it from that notification, or from Touchpad in quick settings. One finger points and clicks, two scroll, and three run the gestures below.</string>
@@ -445,6 +448,7 @@
     <string name="tp_options">Touchpad options</string>
     <string name="tp_waiting">Waiting for the desktop…</string>
     <string name="tp_no_desktop">No computer is showing the desktop, so there is nothing for the touchpad to move.</string>
+    <string name="tp_no_other_window">No other window to switch to</string>
     <string name="tp_waiting_computer">Waiting for the computer…</string>
     <string name="tp_notice_text_computer">Tap to point, click and scroll in your phone’s apps on the computer</string>
     <string name="tp_hidden">The touchpad is hidden while Settings or a similar screen is open. It comes back when that closes.</string>
