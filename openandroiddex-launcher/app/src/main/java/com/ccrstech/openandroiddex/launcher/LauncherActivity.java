@@ -8190,6 +8190,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 "外接屏旋转 90°",
                 "外接屏旋转 180°",
                 "外接屏旋转 270°",
+                "竖屏全屏（全屏观看）",
         }, pick -> {
             String pkg = app.component.getPackageName();
             if (pick == 0) {
@@ -8217,6 +8218,16 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 final WmClient rotClient = qsWm;
                 rotClient.post(() -> rotClient.tvRot(deg));
                 Toast.makeText(this, "外接屏旋转 " + deg + "°", Toast.LENGTH_SHORT).show();
+            } else if (pick == 15) {
+                // v20.19: 竖屏全屏（全屏观看）— flip this task to a real system fullscreen root
+                // task (WINDOWMODE 6); WMS letterboxes it to a phone-proportioned window and
+                // Douyin then draws its 「全屏观看」 entry (freeform / 最大化 hides it).
+                if (CaptionService.setWindowModePkg(pkg, 6)) {
+                    Toast.makeText(this, "竖屏全屏：" + app.label
+                            + "（点顶部退出胶囊或 ESC 还原小窗）", Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(this, "竖屏全屏：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+                }
             } else if (pick == 6) {
                 // Same for Close: end the app task through wmd on-device; drop the
                 // icon immediately so the menu feels instant.
@@ -8959,15 +8970,18 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             }
         }
         final boolean video = isVideoPackage(pkg);
+        final boolean phoneFullCast = "pfull".equals(mode);
         final AppEntry targetEntry = entry;
         if (qsWm == null) qsWm = new WmClient();
         final WmClient client = qsWm;
         // Video-fit is content-aware: wmd captures the external display, detects the
         // real video rectangle (black bars + flat UI bars) and applies a SurfaceFlinger
         // projection crop; wm size is unchanged.
-        // whole external display.
+        // v20.19: 竖屏全屏 casts run as a system fullscreen task that WMS letterboxes to a
+        // phone-proportioned window — leave 去黑边 off there (a projection crop would zoom
+        // the letterbox and misalign taps on the app's own 「全屏观看」 button).
         client.post(() -> {
-            String reply = client.tvFit(video);
+            String reply = client.tvFit(video && !phoneFullCast);
             boolean ok = reply != null && reply.startsWith("OK ");
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
@@ -8975,6 +8989,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                     if (isFinishing() || isDestroyed()) return;
                     final boolean asWindow = "window".equals(mode);
                     final boolean asFull = "full".equals(mode);
+                    final boolean asPhoneFull = "pfull".equals(mode);
                     startWindowed(targetEntry, !asWindow, true);
                     if (asFull) {
                         // v20.12: fullscreen = the OAD chrome fullscreen mode (WINDOWMODE 4);
@@ -8991,10 +9006,30 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                         };
                         handler.postDelayed(arm[0], 700);
                     }
+                    if (asPhoneFull) {
+                        // v20.19: 竖屏全屏 (WINDOWMODE 6) flips the fresh task to a real system
+                        // fullscreen root task; WMS letterboxes the portrait-locked app to a
+                        // phone-proportioned window on the TV, where Douyin draws 「全屏观看」
+                        // (a freeform window / 最大化 hides that entry in every density).
+                        // The chrome attaches a moment after the task starts: retry until
+                        // wmd tracks it, same pattern as the fullscreen mode above.
+                        final int[] tries = {0};
+                        final Runnable[] arm = new Runnable[1];
+                        arm[0] = () -> {
+                            if (isFinishing() || isDestroyed() || tries[0] >= 10) return;
+                            tries[0]++;
+                            if (!CaptionService.setWindowModePkg(pkg, 6)) {
+                                handler.postDelayed(arm[0], 500);
+                            }
+                        };
+                        handler.postDelayed(arm[0], 900);
+                    }
                     String label = String.valueOf(targetEntry.label);
-                    String how = asWindow ? "以窗口" : (asFull ? "全屏" : "最大化");
-                    String note = video ? ("已" + how + "投到外接屏并开启智能去黑边")
-                            : ("已" + how + "投到外接屏");
+                    String how = asPhoneFull ? "竖屏全屏" : (asWindow ? "以窗口" : (asFull ? "全屏" : "最大化"));
+                    String note = asPhoneFull
+                            ? "已投到外接屏 · 竖屏全屏（手机竖屏布局，抖音可点「全屏观看」）"
+                            : (video ? ("已" + how + "投到外接屏并开启智能去黑边")
+                            : ("已" + how + "投到外接屏"));
                     // MyOS 13 rejects TYPE_ACCESSIBILITY_OVERLAY windows on the external display
                     // (WMS BadTokenException), so the confirmation shown ON the TV is this Toast
                     // from the external-display LauncherActivity; it is the maximize/video-fit hint.

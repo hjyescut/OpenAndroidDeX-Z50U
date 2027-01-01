@@ -184,6 +184,8 @@ final class WindowChrome {
     /** v20.7 (TNT): task ids pinned to stay above the other app windows. */
     private static final HashSet<Integer> pinnedTasks = new HashSet<>();
     private static long lastPinRaiseAt;
+    /** v20.19: the root task currently kept as a system-fullscreen "竖屏全屏" window, or -1. */
+    private static int phoneFullTaskId = -1;
 
     private WindowChrome() {
     }
@@ -845,6 +847,13 @@ final class WindowChrome {
             Entry e = entries.valueAt(i);
             if (e.suppressed) continue;
             if (e.fullscreen) {
+                if (e.phoneFull) {
+                    // v20.19: a system fullscreen root task is resized to the new display by
+                    // WMS itself; its bounds are synced from TaskInfo on the next poll. Only
+                    // the exit pill needs to move.
+                    layoutOverlays(e);
+                    continue;
+                }
                 // TVSIZE/TVFIT/TVDPI can shrink or grow the logical display while a task is
                 // in true fullscreen. Keep the task exactly on the new display rect or the
                 // old bounds get cropped on the right/bottom (observed after TVFIT on a
@@ -957,6 +966,22 @@ final class WindowChrome {
         long now = SystemClock.uptimeMillis();
         Set<Integer> present = new HashSet<>();
         for (Wm.TaskRec t : tasks) present.add(t.taskId);
+        // v20.19: track the 竖屏全屏 task across app-side activity switches and daemon restarts.
+        if (phoneFullTaskId > 0 && !present.contains(phoneFullTaskId)) {
+            log("phonefull task=" + phoneFullTaskId + " gone");
+            phoneFullTaskId = -1;
+        }
+        if (phoneFullTaskId < 0) {
+            for (Wm.TaskRec t : tasks) {
+                if (!t.visible || t.windowingMode != 1 || t.activityType == 2) continue;
+                if (isDesktopTask(t) || "com.zte.mifavor.launcher".equals(t.pkg)) continue;
+                if (t.bounds.left > 0 || t.bounds.top > 0 || t.bounds.right < realWidth
+                        || t.bounds.bottom < realHeight) continue;
+                phoneFullTaskId = t.taskId;
+                log("phonefull adopt task=" + t.taskId + " " + t.pkg + "/" + t.activity);
+                break;
+            }
+        }
 
         // v20.7 (TNT): pinned windows stay above the other app windows. If the topmost
         // visible freeform task is not pinned, raise the first visible pinned one.
@@ -1062,7 +1087,16 @@ final class WindowChrome {
                     higher.add(hr);
                     continue;
                 }
-                if (t.windowingMode != 5) continue;
+                if (t.windowingMode != 5) {
+                    // v20.19: the 竖屏全屏 system-fullscreen root task occludes everything
+                    // below it (like a full-bounds freeform window) and owns only its exit pill.
+                    if (t.taskId == phoneFullTaskId) {
+                        if (topAppTaskId < 0) topAppTaskId = t.taskId;
+                        higher.add(new Rect(t.bounds));
+                        chromeAllowed.add(t.taskId);
+                    }
+                    continue;
+                }
                 if (topAppTaskId < 0) topAppTaskId = t.taskId;
                 Rect bar = new Rect(t.bounds.left, t.bounds.top - barPx,
                         t.bounds.right, t.bounds.top);
@@ -1177,7 +1211,11 @@ final class WindowChrome {
                 continue;
             }
             if (t.taskId != topAppTaskId) autoExitFullscreenIfNeeded(t, now);
-            boolean eligible = (t.visible || overlayTestDisplay) && t.windowingMode == 5;
+            // v20.19: the 竖屏全屏 task stays tracked while it is a system fullscreen root
+            // task (windowingMode 1); all other chrome still belongs to freeform (5) only.
+            boolean phoneFullTask = t.taskId == phoneFullTaskId;
+            boolean eligible = (t.visible || overlayTestDisplay)
+                    && (t.windowingMode == 5 || phoneFullTask);
             if (!eligible) {
                 Entry old = entries.get(t.taskId);
                 if (old != null) {
@@ -1199,6 +1237,31 @@ final class WindowChrome {
                 e.suppressed = false;
             }
             if (e.fullscreen) {
+                if (e.phoneFull && t.windowingMode == 5 && t.token != null
+                        && now >= e.phoneFullReapplyAt && e.phoneFullReapplies < 400) {
+                    // v20.19: one of the app's own activity switches (抖音 全屏观看 →
+                    // LandscapeFeedActivity) dropped the root task back to freeform.
+                    // Re-assert the system fullscreen task so isInMultiWindowMode() stays
+                    // false and the 「全屏观看」 entry is still there when the user comes
+                    // back to the feed. Bounded + throttled in case a launch keeps
+                    // converting back.
+                    e.phoneFullReapplyAt = now + 700L;
+                    e.phoneFullReapplies++;
+                    try {
+                        Object wct = Wm.newTransaction();
+                        Wm.setWindowingMode(wct, t.token, 1);
+                        Rect full = new Rect(0, 0, realWidth, realHeight);
+                        Wm.setBounds(wct, t.token, full);
+                        Wm.setAppBounds(wct, t.token, new Rect(full));
+                        Wm.transition(wct);
+                        e.token = t.token;
+                        e.bounds.set(full);
+                        log("phonefull re-assert task=" + t.taskId
+                                + " after app-side drop to freeform (" + e.phoneFullReapplies + ")");
+                    } catch (Throwable tt) {
+                        logThrottled("phonefull re-assert: " + tt);
+                    }
+                }
                 // Full screen: the task owns the whole display and has no caption strip.
                 // Keep tracking its bounds/token, but never let the freeform clamp or the
                 // strip machinery pull it back above the taskbar.
@@ -1294,9 +1357,10 @@ final class WindowChrome {
      * owns the foreground chrome.
      */
     private static void autoExitFullscreenIfNeeded(Wm.TaskRec t, long now) {
-        if (!t.visible || t.windowingMode != 5) return;
+        if (!t.visible) return;
         Entry e = entries.get(t.taskId);
         if (e == null) {
+            if (t.windowingMode != 5) return;
             boolean covers = t.bounds.left <= 0 && t.bounds.top <= 0
                     && t.bounds.right >= realWidth && t.bounds.bottom >= realHeight;
             if (!covers) return;
@@ -1304,6 +1368,9 @@ final class WindowChrome {
             entries.put(t.taskId, e);
         }
         if (!e.fullscreen) return;
+        // v20.19: a 竖屏全屏 root task (windowingMode 1) is a real fullscreen task too;
+        // restore it to an ordinary freeform window when it loses the foreground.
+        if (t.windowingMode != 5 && !e.phoneFull) return;
         exitFullscreen(e);
         boolean removed = removeViews(e);
         e.suppressed = true;
@@ -1379,6 +1446,9 @@ final class WindowChrome {
         Rect maxRestore;
         boolean maximized;
         boolean fullscreen;
+        boolean phoneFull;                 // v20.19: fullscreen = system fullscreen root task (竖屏全屏)
+        long phoneFullReapplyAt;           // v20.19: throttle for re-asserting the fullscreen root task
+        int phoneFullReapplies;            // v20.19: how many times we re-asserted after app-side drops
         boolean suppressed;                // chrome views detached while desktop is on top; state kept
         Rect fullRestore;                 // bounds to return to after full screen
         boolean fullRestoreMaximized;     // whether it was maximized before full screen
@@ -1432,12 +1502,15 @@ final class WindowChrome {
                 && t.appBounds.top <= e.bounds.top;
         if (alreadyFull) {
             e.fullscreen = true;
+            e.phoneFull = t.windowingMode != 5;       // v20.19: system fullscreen root task
+            if (e.phoneFull) phoneFullTaskId = t.taskId;
             e.fullRestore = defaultRestore(e);
             e.fullRestoreMaximized = false;
             ensureExitChip(e);
             layoutOverlays(e);
             log("attached fullscreen task=" + t.taskId + " " + t.pkg + "/" + t.activity
-                    + " bounds=" + e.bounds.toShortString());
+                    + " bounds=" + e.bounds.toShortString()
+                    + (e.phoneFull ? " phoneFull" : ""));
             return e;
         }
 
@@ -1654,6 +1727,23 @@ final class WindowChrome {
     static final int WINDOW_LANDSCAPE = 3;   // maximised landscape desktop window
     static final int WINDOW_FULL = 4;        // true fullscreen
     static final int WINDOW_WIDE = 5;        // v20.12: 19.5:9 landscape "wide" window (forced-landscape shaped)
+    /**
+     * v20.19 (全屏观看 / 竖屏全屏): a real fullscreen root task on the external display
+     * (WINDOWING_MODE_FULLSCREEN), not a freeform window stretched to full bounds.
+     *
+     * <p>MyOS desktop mode (force_desktop_mode_on_external_displays=1) puts every task on
+     * the external display into a freeform root task, so Activity.isInMultiWindowMode()
+     * is true there — and Douyin hides its 「全屏观看」 entry (view r-g / o4c) whenever it
+     * is in multi-window mode. That is why "投到外接屏 → 最大化 / 全屏" never showed the
+     * entry at any density. Flip the root task to fullscreen instead: WMS letterboxes the
+     * portrait-locked feed into a phone-proportioned window (521..1640 x 1440 at 213dpi,
+     * 840x1025dp), isInMultiWindowMode() becomes false, Douyin draws 全屏观看 and tapping
+     * it opens its full-screen LandscapeFeedActivity (verified on the Z50U, 2027-01-01).
+     * The mode is a tracked fullscreen Entry: OAD's exit pill / ESC restores it to a
+     * freeform window at the previous bounds, and it re-asserts itself if one of the
+     * app's own activity switches drops the task back to freeform.
+     */
+    static final int WINDOW_PHONE_FULL = 6;
 
     static void setWindowModeTask(int taskId, int mode) {
         if (main == null) return;
@@ -1741,10 +1831,17 @@ final class WindowChrome {
     }
 
     private static void applyWindowMode(Entry e, int mode) {
-        if (mode < WINDOW_RESET || mode > WINDOW_WIDE) mode = WINDOW_RESET;
+        if (mode < WINDOW_RESET || mode > WINDOW_PHONE_FULL) mode = WINDOW_RESET;
         long now = SystemClock.uptimeMillis();
+        // v20.19: 竖屏全屏 — the real fullscreen root task path (see WINDOW_PHONE_FULL).
+        if (mode == WINDOW_PHONE_FULL) {
+            if (!e.phoneFull) enterPhoneFull(e);
+            log("windowmode task=" + e.taskId + " mode=phonefull -> " + e.bounds.toShortString());
+            return;
+        }
         if (e.fullscreen && mode != WINDOW_FULL) exitFullscreen(e);
         if (mode == WINDOW_FULL) {
+            if (e.phoneFull) exitFullscreen(e);       // back to a freeform window first
             if (!e.fullscreen) enterFullscreen(e);
             log("windowmode task=" + e.taskId + " mode=full -> " + e.bounds.toShortString());
             return;
@@ -1844,15 +1941,83 @@ final class WindowChrome {
         publishFullscreenState();
     }
 
+    /**
+     * v20.19 竖屏全屏（全屏观看）: move the root task from freeform to a real system
+     * fullscreen task (WINDOWING_MODE_FULLSCREEN = 1) through a WindowContainerTransaction.
+     *
+     * <p>WMS then letterboxes the portrait-locked activity to a phone-proportioned window
+     * in the middle of the external display and Activity.isInMultiWindowMode() turns false.
+     * Douyin only draws its 「全屏观看」 entry (r-g / o4c) when that is false — in a freeform
+     * window (最大化 / OAD 全屏 / 任意密度) it is INVISIBLE. Verified A/B on the same task
+     * and video: freeform 5 → r-g I; fullscreen 1 → r-g V, 全屏观看 visible, tapping it opens
+     * LandscapeFeedActivity full-screen. The exit pill / ESC restores the freeform window.
+     */
+    private static void enterPhoneFull(Entry e) {
+        if (e.token == null || e.phoneFull) return;
+        if (!removeViews(e)) {
+            logThrottled("phonefull cleanup retry task=" + e.taskId);
+            return;
+        }
+        if (!e.fullscreen) {
+            e.fullRestore = new Rect(e.bounds);
+            e.fullRestoreMaximized = e.maximized;
+        }
+        try {
+            Object wct = Wm.newTransaction();
+            Wm.setWindowingMode(wct, e.token, 1 /* WINDOWING_MODE_FULLSCREEN */);
+            // The task may still carry explicit freeform bounds (a 手机比例小窗 etc.):
+            // windmode alone keeps them. Set the full display rect in the same transaction
+            // so WMS letterboxes the activity against the display (521..1640 x 1440 @213).
+            Rect full = new Rect(0, 0, realWidth, realHeight);
+            Wm.setBounds(wct, e.token, full);
+            Wm.setAppBounds(wct, e.token, new Rect(full));
+            Wm.transition(wct);
+            e.bounds.set(full);
+        } catch (Throwable t) {
+            log("phonefull " + e.taskId + ": " + t);
+            return;
+        }
+        e.fullscreen = true;
+        e.phoneFull = true;
+        e.phoneFullReapplies = 0;
+        long now = SystemClock.uptimeMillis();
+        e.phoneFullReapplyAt = now + 700L;
+        e.ignorePollUntil = now + IGNORE_MS;
+        phoneFullTaskId = e.taskId;
+        ensureExitChip(e);
+        layoutOverlays(e);
+        publishFullscreenState();
+        log("phonefull task=" + e.taskId + " -> system fullscreen (windowing mode 1), restore="
+                + (e.fullRestore != null ? e.fullRestore.toShortString() : "-"));
+    }
+
     private static void exitFullscreen(Entry e) {
         if (!e.fullscreen) return;
+        boolean wasPhoneFull = e.phoneFull;
         e.fullscreen = false;
+        e.phoneFull = false;
+        if (phoneFullTaskId == e.taskId) phoneFullTaskId = -1;
         Rect target = e.fullRestore != null ? new Rect(e.fullRestore) : defaultRestore(e);
         e.maximized = e.fullRestoreMaximized;
         e.fullRestore = null;
         e.fullRestoreMaximized = false;
         removeViews(e);
         fitIntoWorkArea(e, target);
+        if (wasPhoneFull && e.token != null) {
+            // v20.19: turn the system fullscreen root task back into a freeform window at
+            // the remembered rect (one transaction: mode + bounds together).
+            try {
+                Object wct = Wm.newTransaction();
+                Wm.setWindowingMode(wct, e.token, 5 /* WINDOWING_MODE_FREEFORM */);
+                Wm.setBounds(wct, e.token, target);
+                Wm.setAppBounds(wct, e.token, target);
+                Wm.transition(wct);
+                e.bounds.set(target);
+                log("phonefull exit task=" + e.taskId + " -> freeform window " + target.toShortString());
+            } catch (Throwable t) {
+                log("phonefull exit " + e.taskId + ": " + t);
+            }
+        }
         ensureViews(e);
         applyAnimated(e, target);
         e.ignorePollUntil = SystemClock.uptimeMillis() + IGNORE_MS;

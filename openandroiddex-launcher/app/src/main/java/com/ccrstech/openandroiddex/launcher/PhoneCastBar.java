@@ -569,7 +569,13 @@ final class PhoneCastBar {
             lp.gravity = Gravity.TOP | Gravity.START;
             lp.x = handleEdge == 0 ? dp(2) : Math.max(dp(2), screenW - panelW - dp(2));
             int anchorY = handleLp != null ? handleLp.y : Math.round(screenH * 0.42f);
-            lp.y = Math.max(dp(54), Math.min(Math.max(dp(54), screenH - dp(260)), anchorY - dp(20)));
+            int topY = Math.max(dp(54), Math.min(Math.max(dp(54), screenH - dp(260)), anchorY - dp(20)));
+            // v20.19: keep the whole scroll viewport on-screen. The panel is up to 620dp
+            // tall; anchored near the edge tab its bottom ran past the display edge (at
+            // 480dpi the window ended 567px below the screen) so the lower rows — App
+            // switch / 投到外接屏 / 竖屏全屏 — could not be scrolled into view.
+            topY = Math.max(dp(54), Math.min(topY, screenH - maxH - dp(8)));
+            lp.y = topY;
             lp.setTitle("OAD Cast Menu");
             root.onTouch = this::armMenuAutoHide;
             phoneWm.addView(root, lp);
@@ -871,7 +877,7 @@ final class PhoneCastBar {
         appView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         appView.setPadding(0, dp(2), 0, dp(4));
         panel.addView(appView);
-        castBtn = chipView(phoneCtx, "把当前手机 App 投到外接屏…（选 窗口 / 最大化 / 全屏）", this::showCastModes);
+        castBtn = chipView(phoneCtx, "把当前手机 App 投到外接屏…（窗口 / 最大化 / 全屏 / 竖屏全屏）", this::showCastModes);
         LinearLayout castRow = row();
         castRow.addView(castBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -879,8 +885,11 @@ final class PhoneCastBar {
         castModeRow = new LinearLayout(phoneCtx);
         castModeRow.setOrientation(LinearLayout.HORIZONTAL);
         castModeRow.setVisibility(View.GONE);
-        String[] modeLabels = {"窗口", "最大化", "全屏"};
-        String[] modeIds = {"window", "max", "full"};
+        // v20.19: 竖屏全屏 = real system fullscreen root task on the external display:
+        // WMS letterboxes the portrait-locked feed to a phone-proportioned fullscreen
+        // window and Douyin then shows its 「全屏观看」 entry (freeform windows hide it).
+        String[] modeLabels = {"窗口", "最大化", "全屏", "竖屏全屏"};
+        String[] modeIds = {"window", "max", "full", "pfull"};
         for (int k = 0; k < modeIds.length; k++) {
             final String mode = modeIds[k];
             TextView b = chipView(phoneCtx, modeLabels[k], () -> castCurrentApp(mode));
@@ -1568,7 +1577,8 @@ final class PhoneCastBar {
         }
         final String m = (mode == null || mode.isEmpty()) ? "max" : mode;
         final String label = phoneLabel == null ? pkg : phoneLabel;
-        toast("正在把 " + label + (m.equals("full") ? " 投到外接屏并全屏…"
+        toast("正在把 " + label + (m.equals("pfull") ? " 投到外接屏并切为竖屏全屏（全屏观看）…"
+                : m.equals("full") ? " 投到外接屏并全屏…"
                 : m.equals("window") ? " 投到外接屏（窗口）…" : " 投到外接屏并最大化…"));
         wm.post(() -> {
             String r = wm.castApp(pkg);

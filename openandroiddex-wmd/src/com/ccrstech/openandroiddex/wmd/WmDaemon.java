@@ -909,7 +909,11 @@ public final class WmDaemon {
             }
 
             case "WINDOWMODE": {
-                // v20.6: WINDOWMODE <task> <0 reset|1 phone|2 scaled|3 landscape|4 full>
+                // v20.6: WINDOWMODE <task> <0 reset|1 phone|2 scaled|3 landscape|4 full|5 wide>
+                // v20.19: mode 6 = 竖屏全屏（全屏观看）: the task becomes a real fullscreen
+                // root task on the external display; WMS letterboxes the portrait app to a
+                // phone-proportioned window and Douyin draws its 「全屏观看」 entry (a freeform
+                // window hides it). Exit pill / ESC restore the freeform window.
                 if (a.length < 3) { out.println("ERR usage: WINDOWMODE <task> <mode>"); return; }
                 WindowChrome.setWindowModeTask(i(a, 1), i(a, 2));
                 out.println("OK");
