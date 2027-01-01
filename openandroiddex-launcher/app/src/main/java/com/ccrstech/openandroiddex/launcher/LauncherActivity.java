@@ -156,6 +156,18 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      */
     static final int COMPACT_WIDTH_DP = 600;
 
+    /**
+     * v20.20: the desktop taskbar needs its own tight mode. At 480dpi a 2160px TV is only
+     * 720dp wide — above COMPACT_WIDTH_DP, so the shell itself stays in its normal look, yet
+     * far too narrow for the taskbar's three absolute clusters (left nav + centred apps +
+     * right tray) in a FrameLayout: the tray painted straight over the centred app strip.
+     * Below this width the taskbar alone switches to its elastic row layout with tight
+     * cluster sizes (see {@link #barCompact}); the centred DeX-style bar returns on wider
+     * displays. 900dp covers 480dpi (720dp) and 400dpi (864dp) while leaving 213/240dpi TVs
+     * (1500-1600dp) untouched.
+     */
+    static final int TASKBAR_TIGHT_DP = 900;
+
     static final class AppEntry {
         final CharSequence label;
         final Drawable icon;
@@ -390,6 +402,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private View taskbarView;
     /** Desktop taskbar edge (DexPrefs.EDGE_*); the phone dock always stays at the bottom. */
     private int taskbarEdge = DexPrefs.EDGE_BOTTOM;
+    /** v20.20: taskbar drawer tucked away (left edge › handle is wmd's overlay). */
+    private boolean taskbarCollapsed;
+    /** v20.20: play the drawer slide-in when the taskbar is rebuilt expanded. */
+    private boolean animateTaskbarIn;
     /** True while the desktop taskbar is a side rail (left/right). */
     private boolean taskbarVertical;
     /** Taskbar drag-to-dock gesture state (raw screen coordinates). */
@@ -425,6 +441,14 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private PopupWindow audioPopup;
     /** Z50U v20: taskbar layout flyout (side-by-side / stacked / grid / cascade). */
     private PopupWindow layoutPopup;
+    /** v20.20: desktop 投屏中心 flyout — same cast/display controls as the phone cast bar. */
+    private PopupWindow castCenterPopup;
+    private PhoneCastBar.CastState ccState;
+    private TextView ccStatus, ccModeTv, ccModeMirror, ccFitBtn, ccResBtn, ccDpiBtn;
+    private TextView ccBurnShade, ccPanelBtn, ccAutoBtn, ccFocusPhone, ccFocusExt;
+    private TextView ccPhoneLabel, ccExtLabel, ccCastBtn;
+    private LinearLayout ccResDrop, ccDpiDrop, ccCastModeRow;
+    private boolean ccShadeOn;
     /** Z50U v20: overlay desktop backdrop + stack preservation for taskbar flyouts/drawer. */
     private WmClient overlayWm;
     private TaskbarInputClient taskbarInput;
@@ -861,6 +885,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
     /** True when that width is too narrow for the full desktop chrome. */
     private boolean compact;
+    /** v20.20: taskbar-only tight mode (compact || desktop width < TASKBAR_TIGHT_DP). */
+    private boolean barCompact;
 
     /** Palette + surface geometry for this build of the view tree. */
     private DexTheme theme;
@@ -1438,7 +1464,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         final int dp = DexPrefs.captionBarDp(this);
         final boolean external = !onPhone();
         final String edge = external
-                ? DexPrefs.taskbarEdgeName(DexPrefs.taskbarEdge(this)) : null;
+                ? (DexPrefs.taskbarCollapsed(this) ? "none"
+                    : DexPrefs.taskbarEdgeName(DexPrefs.taskbarEdge(this))) : null;
         if (qsWm == null) qsWm = new WmClient();
         final WmClient client = qsWm;
         final boolean bottom = DexPrefs.captionBarBottom(this);
@@ -1634,7 +1661,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         uiDensity = density;
         uiWidthPx = size.x;
         uiDisplayId = display;
-        compact = Math.round(size.x * 160f / Math.max(1, density)) < COMPACT_WIDTH_DP;
+        int widthDp = Math.round(size.x * 160f / Math.max(1, density));
+        compact = widthDp < COMPACT_WIDTH_DP;
+        barCompact = compact || widthDp < TASKBAR_TIGHT_DP;
         return changed;
     }
 
@@ -1942,12 +1971,19 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // readings, and a fresh sampler would have to throw the first one away.
         if (sysStats == null) sysStats = new SysStats(this);
         taskbarEdge = onPhone() ? DexPrefs.EDGE_BOTTOM : DexPrefs.taskbarEdge(this);
-        taskbarVertical = !onPhone()
+        taskbarCollapsed = !onPhone() && DexPrefs.taskbarCollapsed(this);   // v20.20 drawer
+        taskbarVertical = !onPhone() && !taskbarCollapsed
                 && (taskbarEdge == DexPrefs.EDGE_LEFT || taskbarEdge == DexPrefs.EDGE_RIGHT);
         // Frames are counted for a desktop display only: the phone's own screen is
         // not streamed anywhere, so it has no FPS to show.
         sysStats.setFpsDisplay(displayId() > 0 ? displayId() : -1);
         setupPerfGauge();
+        if (taskbarCollapsed) {
+            // v20.20: the bar is tucked into the left edge; wmd draws the › pull handle
+            // (TASKBAR none -> EDGE_NONE: full-display work area + floating reveal overlay).
+            taskbarView = null;
+            return;
+        }
         taskbarView = buildTaskbar();
         // Its own window, an overlay of either kind, so the activity's pointers
         // do not reach it — a PointerIcon resolves inside one ViewRootImpl and
@@ -1983,6 +2019,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // off the bottom edge. A desktop taskbar belongs flush to its chosen edge.
         FrameLayout.LayoutParams lp = desktopTaskbarParams();
         rootFrame.addView(taskbarView, lp);
+        maybeAnimateTaskbarIn();   // v20.20: drawer slide-in after expanding
     }
 
     /** In-activity desktop taskbar params for the current dock edge. */
@@ -2293,6 +2330,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      */
     private int bottomChrome() {
         if (onPhone()) return dockLift() + dp(DOCK_DP);
+        // v20.20: a collapsed taskbar (drawer tucked into the left edge) reserves nothing;
+        // wmd's work area is the whole panel in that state (TASKBAR none).
+        if (taskbarCollapsed) return 0;
         // Desktop: only a bottom-docked taskbar eats bottom space. A top or
         // side rail is accounted for by the dedicated dock insets below and by
         // wmd's work rectangle.
@@ -2301,15 +2341,18 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
     /** Horizontal/vertical space a desktop side/top taskbar takes, in px. */
     private int dockInsetLeft() {
-        return !onPhone() && taskbarEdge == DexPrefs.EDGE_LEFT ? dp(TASKBAR_DP) : 0;
+        return !onPhone() && !taskbarCollapsed && taskbarEdge == DexPrefs.EDGE_LEFT
+                ? dp(TASKBAR_DP) : 0;
     }
 
     private int dockInsetRight() {
-        return !onPhone() && taskbarEdge == DexPrefs.EDGE_RIGHT ? dp(TASKBAR_DP) : 0;
+        return !onPhone() && !taskbarCollapsed && taskbarEdge == DexPrefs.EDGE_RIGHT
+                ? dp(TASKBAR_DP) : 0;
     }
 
     private int dockInsetTop() {
-        return !onPhone() && taskbarEdge == DexPrefs.EDGE_TOP ? dp(TASKBAR_DP) : 0;
+        return !onPhone() && !taskbarCollapsed && taskbarEdge == DexPrefs.EDGE_TOP
+                ? dp(TASKBAR_DP) : 0;
     }
 
     /**
@@ -2458,7 +2501,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // ── desktop layer: the icon grid fills the canvas, inset above the
         // taskbar strip and below the title / the grid's own "Remove" pill ──
         taskbarEdge = onPhone() ? DexPrefs.EDGE_BOTTOM : DexPrefs.taskbarEdge(this);
-        taskbarVertical = !onPhone()
+        taskbarCollapsed = !onPhone() && DexPrefs.taskbarCollapsed(this);   // v20.20 drawer
+        taskbarVertical = !onPhone() && !taskbarCollapsed
                 && (taskbarEdge == DexPrefs.EDGE_LEFT || taskbarEdge == DexPrefs.EDGE_RIGHT);
         desktopGrid = new DesktopGrid(this);
         // The insets are 0 on a desktop display, which has no system bars of
@@ -4457,12 +4501,15 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         View grip = buildTaskbarGrip(false);
 
         ViewGroup bar;
-        if (compact) {
+        if (barCompact) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setBaselineAligned(false);
             row.addView(grip, new LinearLayout.LayoutParams(dp(16),
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            // v20.20: drawer button at the leading edge — tucks the bar into the left edge.
+            row.addView(buildTaskbarCollapseButton(), new LinearLayout.LayoutParams(dp(24),
                     ViewGroup.LayoutParams.MATCH_PARENT));
             row.addView(nav, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -4476,13 +4523,21 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             bar = row;
         } else {
             FrameLayout frame = new FrameLayout(this);
-            frame.addView(grip, new FrameLayout.LayoutParams(dp(14),
-                    ViewGroup.LayoutParams.MATCH_PARENT,
+            LinearLayout left = new LinearLayout(this);
+            left.setOrientation(LinearLayout.HORIZONTAL);
+            left.setGravity(Gravity.CENTER_VERTICAL);
+            left.addView(grip, new LinearLayout.LayoutParams(dp(14),
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            // v20.20: drawer button at the leading edge — tucks the bar into the left edge.
+            left.addView(buildTaskbarCollapseButton(), new LinearLayout.LayoutParams(dp(28),
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            frame.addView(left, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
                     Gravity.START | Gravity.CENTER_VERTICAL));
             FrameLayout.LayoutParams navLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
                     Gravity.START | Gravity.CENTER_VERTICAL);
-            navLp.leftMargin = dp(14);
+            navLp.leftMargin = dp(42);
             frame.addView(nav, navLp);
             frame.addView(apps, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
@@ -4503,6 +4558,73 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
         updateClock();
         return bar;
+    }
+
+    // ── v20.20: taskbar drawer — tuck into the left edge, pull back from wmd's › handle ──
+
+    /** The small ‹ button at the taskbar's leading edge: slides the bar out to the left. */
+    private View buildTaskbarCollapseButton() {
+        TextView b = new TextView(this);
+        b.setText("‹");
+        b.setTextColor(theme.textDim);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 17 : 19));
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(0, 0, 0, 0);
+        b.setBackground(tapBackground(0x00000000, theme.hover, 8));
+        b.setContentDescription("收起任务栏（向左贴边）");
+        b.setOnClickListener(v -> collapseTaskbar());
+        return b;
+    }
+
+    /** Slide the bar out to the left, then persist the collapsed state (wmd frees the strip). */
+    private void collapseTaskbar() {
+        animateTaskbarIn = true;
+        Runnable done = () -> {
+            DexPrefs.put(this, DexPrefs.KEY_TASKBAR_COLLAPSED, true);
+            applyCaptionBarPref();
+        };
+        if (taskbarView != null && taskbarView.getWidth() > 0
+                && taskbarView.getParent() instanceof ViewGroup) {
+            taskbarView.animate()
+                    .translationX(-taskbarView.getWidth())
+                    .setDuration(200)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                    .withEndAction(done)
+                    .start();
+        } else {
+            done.run();
+        }
+    }
+
+    /** wmd's left-edge reveal handle was tapped (or Settings cleared it): pull the bar back. */
+    private void expandTaskbar() {
+        animateTaskbarIn = true;
+        DexPrefs.put(this, DexPrefs.KEY_TASKBAR_COLLAPSED, false);
+        applyCaptionBarPref();
+    }
+
+    /** v20.20: wmd's TaskbarRevealView queued TASKBAR_EXPAND (CaptionService calls this on main). */
+    static void expandTaskbarFromWmd() {
+        LauncherActivity d = liveDesktop();
+        if (d == null) return;
+        d.runOnUiThread(d::expandTaskbar);
+    }
+
+    /** Play the 200ms drawer slide-in after a rebuild brought the taskbar back. */
+    private void maybeAnimateTaskbarIn() {
+        if (!animateTaskbarIn) return;
+        animateTaskbarIn = false;
+        if (taskbarView == null || !(taskbarView.getParent() instanceof ViewGroup)) return;
+        taskbarView.post(() -> {
+            int w = taskbarView.getWidth();
+            if (w <= 0) return;
+            taskbarView.setTranslationX(-w);
+            taskbarView.animate().translationX(0f)
+                    .setDuration(200)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                    .start();
+        });
     }
 
     // ── Movable taskbar (v10): gripping / dragging to any screen edge ────────
@@ -5003,10 +5125,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.HORIZONTAL);
         left.setGravity(Gravity.CENTER_VERTICAL);
-        left.setPadding(dp(compact ? 4 : 8), 0, 0, 0);
+        left.setPadding(dp(barCompact ? 4 : 8), 0, 0, 0);
         LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
-                dp(compact ? 33 : 40), dp(compact ? 34 : 38));
-        navLp.setMargins(dp(compact ? 1 : 2), 0, dp(compact ? 1 : 2), 0);
+                dp(barCompact ? 33 : 40), dp(barCompact ? 34 : 38));
+        navLp.setMargins(dp(barCompact ? 1 : 2), 0, dp(barCompact ? 1 : 2), 0);
         // Back goes to the window in front, through the window daemon (taskbarBack)
         left.addView(navButton("◁", getString(R.string.lx_back),
                 v -> taskbarBack()), navLp);
@@ -5027,20 +5149,20 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // Compact keeps the glyph and drops the word: "Apps" is ~30dp that the
         // open-apps strip needs far more than this button does, and the tile is
         // still the same shape in the same place.
-        apps.setText(compact ? "⊞" : "⊞  " + getString(R.string.lx_apps));
+        apps.setText(barCompact ? "⊞" : "⊞  " + getString(R.string.lx_apps));
         apps.setContentDescription(getString(R.string.lx_apps));
         apps.setTextColor(theme.text);
         apps.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(14));
         apps.setGravity(Gravity.CENTER);
         apps.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        apps.setPadding(dp(compact ? 9 : 14), dp(8), dp(compact ? 9 : 14), dp(8));
+        apps.setPadding(dp(barCompact ? 9 : 14), dp(8), dp(barCompact ? 9 : 14), dp(8));
         apps.setBackground(tapBackground(theme.field, theme.hover, 10));
         apps.setOnClickListener(v -> toggleDrawer());
         center.addView(apps);
 
-        // The divider separates two clusters that compact has already pushed
+        // The divider separates two clusters that barCompact has already pushed
         // apart with the row's own spacing — it would only cost width.
-        if (!compact) {
+        if (!barCompact) {
             View divider = new View(this);
             divider.setBackgroundColor(theme.divider);
             LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(dp(1), dp(26));
@@ -5056,11 +5178,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         scroll.addView(openAppsRow);
         // Compact: the strip takes whatever the other two clusters leave and
         // scrolls inside it, so a tenth open app pushes nothing off the bar.
-        LinearLayout.LayoutParams scrollLp = compact
+        LinearLayout.LayoutParams scrollLp = barCompact
                 ? new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.MATCH_PARENT);
-        if (compact) scrollLp.leftMargin = dp(4);
+        if (barCompact) scrollLp.leftMargin = dp(4);
         center.addView(scroll, scrollLp);
         return center;
     }
@@ -5077,7 +5199,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.HORIZONTAL);
         left.setGravity(Gravity.CENTER_VERTICAL);
-        left.setPadding(dp(compact ? 4 : 8), 0, 0, 0);
+        left.setPadding(dp(barCompact ? 4 : 8), 0, 0, 0);
         // Back goes to the window in front, through the window daemon (taskbarBack)
         left.addView(win11BarButton(barGlyph("◁"), getString(R.string.lx_back),
                 v -> taskbarBack()));
@@ -5110,9 +5232,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         center.addView(win11BarButton(barGlyph("▭"), getString(R.string.w11_desktop),
                 v -> goHome()));
 
-        // The divider separates two clusters that compact has already pushed
+        // The divider separates two clusters that barCompact has already pushed
         // apart with the row's own spacing — it would only cost width.
-        if (!compact) {
+        if (!barCompact) {
             View divider = new View(this);
             divider.setBackgroundColor(theme.divider);
             LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(dp(1), dp(22));
@@ -5128,11 +5250,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         scroll.addView(openAppsRow);
         // Compact: the strip takes whatever the other two clusters leave and
         // scrolls inside it, so a tenth open app pushes nothing off the bar.
-        LinearLayout.LayoutParams scrollLp = compact
+        LinearLayout.LayoutParams scrollLp = barCompact
                 ? new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.MATCH_PARENT);
-        if (compact) scrollLp.leftMargin = dp(4);
+        if (barCompact) scrollLp.leftMargin = dp(4);
         center.addView(scroll, scrollLp);
         return center;
     }
@@ -5142,7 +5264,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         TextView glyphView = new TextView(this);
         glyphView.setText(glyph);
         glyphView.setTextColor(theme.textDim);
-        glyphView.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(compact ? 13 : 15));
+        glyphView.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 13 : 15));
         glyphView.setGravity(Gravity.CENTER);
         return glyphView;
     }
@@ -5161,13 +5283,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         button.setBackground(tapBackground(0x00000000, theme.hover, 6));
         button.setContentDescription(description);
         button.setOnClickListener(onClick);
-        int icon = dp(compact ? 17 : 20);
+        int icon = dp(barCompact ? 17 : 20);
         boolean drawn = content instanceof ImageView;
         button.addView(content, new FrameLayout.LayoutParams(
                 drawn ? icon : ViewGroup.LayoutParams.WRAP_CONTENT,
                 drawn ? icon : ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER));
-        int side = dp(compact ? 34 : 40);
+        int side = dp(barCompact ? 34 : 40);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(side, side);
         lp.setMargins(dp(1), 0, dp(1), 0);
         button.setLayoutParams(lp);
@@ -5186,18 +5308,18 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         LinearLayout tray = new LinearLayout(this);
         tray.setOrientation(LinearLayout.HORIZONTAL);
         tray.setGravity(Gravity.CENTER_VERTICAL);
-        tray.setPadding(0, 0, dp(compact ? 4 : 8), 0);
+        tray.setPadding(0, 0, dp(barCompact ? 4 : 8), 0);
 
-        int square = dp(compact ? 32 : 36);
-        int gap = dp(compact ? 3 : 6);
+        int square = dp(barCompact ? 32 : 36);
+        int gap = dp(barCompact ? 3 : 6);
 
         batteryPill = new TextView(this);
         batteryPill.setTextColor(theme.text);
-        batteryPill.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(compact ? 11 : 12));
+        batteryPill.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 11 : 12));
         batteryPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         batteryPill.setGravity(Gravity.CENTER);
-        batteryPill.setPadding(dp(compact ? 6 : 10), dp(compact ? 4 : 6),
-                dp(compact ? 6 : 10), dp(compact ? 4 : 6));
+        batteryPill.setPadding(dp(barCompact ? 6 : 10), dp(barCompact ? 4 : 6),
+                dp(barCompact ? 6 : 10), dp(barCompact ? 4 : 6));
         batteryPill.setBackground(tapBackground(theme.field, theme.hover, 10));
         batteryPill.setContentDescription(getString(R.string.lx_battery_info));
         batteryPill.setOnClickListener(v -> toggleBatteryPopup());
@@ -5210,7 +5332,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         TextView sound = new TextView(this);
         sound.setText("🔊");
         sound.setTextColor(theme.textDim);
-        sound.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(compact ? 13 : 15));
+        sound.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 13 : 15));
         sound.setGravity(Gravity.CENTER);
         sound.setPadding(0, 0, 0, 0);
         sound.setBackground(tapBackground(0x00000000, theme.hover, 10));
@@ -5224,7 +5346,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         TextView layoutBtn = new TextView(this);
         layoutBtn.setText("▦");
         layoutBtn.setTextColor(theme.textDim);
-        layoutBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(compact ? 13 : 15));
+        layoutBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 13 : 15));
         layoutBtn.setGravity(Gravity.CENTER);
         layoutBtn.setBackground(tapBackground(0x00000000, theme.hover, 10));
         layoutBtn.setContentDescription("窗口布局");
@@ -5233,10 +5355,28 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         layoutLp.setMargins(0, 0, gap, 0);
         tray.addView(layoutBtn, layoutLp);
 
+        // v20.20: 投屏中心 — the desktop-side entry to the same cast menu the phone's edge
+        // handle opens (TV/mirror, resolution/DPI, 去黑边, burn-in shield, focus hand-off,
+        // phone <-> TV app switching). Accent coloured so it reads as an action, not a state.
+        TextView castCenterBtn = new TextView(this);
+        castCenterBtn.setText("投屏");
+        castCenterBtn.setTextColor(theme.accent);
+        castCenterBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 11.5f : 12f));
+        castCenterBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        castCenterBtn.setGravity(Gravity.CENTER);
+        castCenterBtn.setPadding(dp(barCompact ? 6 : 8), dp(4), dp(barCompact ? 6 : 8), dp(4));
+        castCenterBtn.setBackground(tapBackground(theme.field, theme.hover, 10));
+        castCenterBtn.setContentDescription("投屏中心");
+        castCenterBtn.setOnClickListener(v -> toggleCastCenterPopup());
+        LinearLayout.LayoutParams castCenterLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        castCenterLp.setMargins(0, 0, gap, 0);
+        tray.addView(castCenterBtn, castCenterLp);
+
         ImageView gear = new ImageView(this);
         gear.setImageResource(android.R.drawable.ic_menu_preferences);
         gear.setColorFilter(theme.textDim);
-        int gearPad = dp(compact ? 7 : 8);
+        int gearPad = dp(barCompact ? 7 : 8);
         gear.setPadding(gearPad, gearPad, gearPad, gearPad);
         gear.setBackground(tapBackground(0x00000000, theme.hover, 10));
         gear.setContentDescription(getString(R.string.lx_quick_settings));
@@ -5266,7 +5406,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         ImageView exit = new ImageView(this);
         exit.setImageResource(android.R.drawable.ic_lock_power_off);
         exit.setColorFilter(theme.danger);
-        int exitPad = dp(compact ? 7 : 8);
+        int exitPad = dp(barCompact ? 7 : 8);
         exit.setPadding(exitPad, exitPad, exitPad, exitPad);
         exit.setBackground(tapBackground(0x00000000, theme.hover, 10));
         exit.setContentDescription(getString(R.string.lx_exit_dex));
@@ -5282,11 +5422,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         LinearLayout clockWrap = new LinearLayout(this);
         clockWrap.setOrientation(LinearLayout.VERTICAL);
         clockWrap.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-        clockWrap.setPadding(dp(compact ? 5 : 10), dp(3), dp(compact ? 5 : 10), dp(3));
+        clockWrap.setPadding(dp(barCompact ? 5 : 10), dp(3), dp(barCompact ? 5 : 10), dp(3));
         clockWrap.setBackground(tapBackground(0x00000000, theme.hover, 10));
         clockView = new TextView(this);
         clockView.setTextColor(theme.text);
-        clockView.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(compact ? 12.5f : 13.5f));
+        clockView.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 12.5f : 13.5f));
         clockView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         clockView.setGravity(Gravity.END);
         clockWrap.addView(clockView);
@@ -5298,7 +5438,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // the width of "14:05" and it is what sets the cluster's width. It is
         // one tap away in the calendar flyout this same control opens. The view
         // is still built, because updateClock writes to it either way.
-        if (!compact) clockWrap.addView(dateView);
+        clockWrap.addView(dateView);   // v20.20: keep the date line in tight mode too
         clockWrap.setOnClickListener(v -> toggleCalendarPopup());
         LinearLayout.LayoutParams clockLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -5348,7 +5488,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         TextView glyph = new TextView(this);
         glyph.setText("🔔");
         glyph.setTextColor(theme.textDim);
-        glyph.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(compact ? 12.5f : 14));
+        glyph.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 12.5f : 14));
         glyph.setGravity(Gravity.CENTER);
         wrap.addView(glyph, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -5363,7 +5503,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         bellBadge.setVisibility(View.GONE);
         FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(14), Gravity.TOP | Gravity.END);
-        badgeLp.setMargins(0, dp(compact ? 2 : 4), dp(compact ? 1 : 3), 0);
+        badgeLp.setMargins(0, dp(barCompact ? 2 : 4), dp(barCompact ? 1 : 3), 0);
         wrap.addView(bellBadge, badgeLp);
 
         bellButton = wrap;
@@ -5527,7 +5667,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** Whether any of the taskbar's flyouts is open. */
     private boolean popupShowing() {
         PopupWindow[] all = {recentsPopup, calendarPopup, batteryPopup, qsPopup, notifPopup,
-                exitPopup, widgetPicker, mediaPopup, audioPopup, padPopup, homePopup, layoutPopup};
+                exitPopup, widgetPicker, mediaPopup, audioPopup, padPopup, homePopup, layoutPopup,
+                castCenterPopup};
         for (PopupWindow p : all) {
             if (p != null && p.isShowing()) return true;
         }
@@ -5750,6 +5891,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         if (homePopup != null && homePopup.isShowing()) homePopup.dismiss();
         if (layoutPopup != null && layoutPopup.isShowing()) layoutPopup.dismiss();
         if (boostPopup != null && boostPopup.isShowing()) boostPopup.dismiss();
+        if (castCenterPopup != null && castCenterPopup.isShowing()) castCenterPopup.dismiss();
         recentsPopup = null;
         calendarPopup = null;
         batteryPopup = null;
@@ -5763,8 +5905,446 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         homePopup = null;
         layoutPopup = null;
         boostPopup = null;
+        castCenterPopup = null;
         if (overlayBackdropActive && !overlayLaunchPending && !drawerPending) {
             scheduleOverlayExit();
+        }
+    }
+
+    // ── v20.20: desktop 投屏中心 (the taskbar's 投屏 entry) ─────────────────
+
+    private WmClient ccWm() {
+        if (qsWm == null) qsWm = new WmClient();
+        return qsWm;
+    }
+
+    private void toggleCastCenterPopup() {
+        if (castCenterPopup != null && castCenterPopup.isShowing()) {
+            dismissPopups();
+            return;
+        }
+        dismissPopups();
+        final WmClient client = ccWm();
+        client.post(() -> {
+            String cs = client.castState();
+            String[] top = client.top(0);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                PhoneCastBar.CastState st = PhoneCastBar.CastState.parse(cs);
+                if (st == null) {
+                    Toast.makeText(this, "投屏中心：wmd 未响应", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                ccState = st;
+                ccShadeOn = PhoneCastBar.isBurnShadeOn();
+                View view = buildCastCenterView();
+                castCenterPopup = makePopup(view);
+                castCenterPopup.setWidth(dp(384));
+                showTrayPopup(castCenterPopup, Gravity.END);
+                applyCcState(top);
+            });
+        });
+    }
+
+    private void refreshCastCenter() {
+        if (castCenterPopup == null || !castCenterPopup.isShowing()) return;
+        final WmClient client = ccWm();
+        client.post(() -> {
+            String cs = client.castState();
+            String[] top = client.top(0);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                PhoneCastBar.CastState st = PhoneCastBar.CastState.parse(cs);
+                if (st != null) ccState = st;
+                ccShadeOn = PhoneCastBar.isBurnShadeOn();
+                applyCcState(top);
+            });
+        });
+    }
+
+    /** Refresh the flyout a few times after a command: wmd's display rebuild settles in ~1s. */
+    private void ccRefreshSoon() {
+        handler.postDelayed(this::refreshCastCenter, 650);
+        handler.postDelayed(this::refreshCastCenter, 1600);
+        handler.postDelayed(this::refreshCastCenter, 3000);
+    }
+
+    private String castLabelFor(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return "";
+        try {
+            PackageManager pm = getPackageManager();
+            return String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+        } catch (Throwable ignored) {
+            return pkg;
+        }
+    }
+
+    private void styleCastChip(TextView v, boolean on) {
+        if (v == null) return;
+        v.setTextColor(on ? Color.WHITE : theme.text);
+        v.setBackground(on ? roundedFill(theme.accent, 10)
+                : tapBackground(theme.field, theme.hover, 10));
+        v.setTypeface(Typeface.create(on ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+    }
+
+    private TextView castChip(String text, Runnable click) {
+        TextView v = new TextView(this);
+        v.setText(text);
+        v.setTextColor(theme.text);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12));
+        v.setGravity(Gravity.CENTER);
+        v.setPadding(dp(10), dp(7), dp(10), dp(7));
+        v.setBackground(tapBackground(theme.field, theme.hover, 10));
+        v.setOnClickListener(x -> click.run());
+        return v;
+    }
+
+    private View castDivider() {
+        View d = new View(this);
+        d.setBackgroundColor(theme.divider);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        lp.setMargins(0, dp(8), 0, dp(8));
+        d.setLayoutParams(lp);
+        return d;
+    }
+
+    private TextView castSection(String text) {
+        TextView v = new TextView(this);
+        v.setText(text);
+        v.setTextColor(theme.textFaint);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        v.setPadding(dp(2), dp(6), 0, dp(4));
+        return v;
+    }
+
+    private View buildCastCenterView() {
+        Point size = new Point();
+        getWindowManager().getDefaultDisplay().getRealSize(size);
+        final int maxH = Math.min(Math.round(size.y * 0.74f), dp(620));
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        // header
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("投屏中心");
+        title.setTextColor(theme.text);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(15.5f));
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        header.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(castChip("收起 ▸", this::dismissPopups));
+        panel.addView(header);
+
+        ccStatus = new TextView(this);
+        ccStatus.setTextColor(theme.textDim);
+        ccStatus.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        ccStatus.setPadding(0, dp(4), 0, dp(4));
+        panel.addView(ccStatus);
+
+        // mode
+        panel.addView(castSection("模式"));
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        ccModeTv = castChip("TV 模式（桌面）", () -> {
+            final WmClient c = ccWm();
+            c.post(() -> c.castMode("tv"));
+            Toast.makeText(this, "正在切换到 TV 模式（桌面）…", Toast.LENGTH_SHORT).show();
+            ccRefreshSoon();
+        });
+        ccModeMirror = castChip("镜像模式（手机画面）", () -> {
+            final WmClient c = ccWm();
+            c.post(() -> c.castMode("mirror"));
+            Toast.makeText(this, "正在切换到镜像模式（手机画面）…", Toast.LENGTH_SHORT).show();
+            ccRefreshSoon();
+        });
+        LinearLayout.LayoutParams lm = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lm.rightMargin = dp(5);
+        modeRow.addView(ccModeTv, lm);
+        modeRow.addView(ccModeMirror, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(modeRow);
+
+        // resolution + dpi
+        panel.addView(castSection("外接显示（分辨率 / DPI）"));
+        LinearLayout ddRow = new LinearLayout(this);
+        ddRow.setOrientation(LinearLayout.HORIZONTAL);
+        ccResBtn = castChip("分辨率 ▾", () -> {
+            if (ccResDrop == null) return;
+            ccResDrop.setVisibility(ccResDrop.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+            if (ccDpiDrop != null) ccDpiDrop.setVisibility(View.GONE);
+        });
+        ccDpiBtn = castChip("DPI ▾", () -> {
+            if (ccDpiDrop == null) return;
+            ccDpiDrop.setVisibility(ccDpiDrop.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+            if (ccResDrop != null) ccResDrop.setVisibility(View.GONE);
+        });
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        l1.rightMargin = dp(5);
+        ddRow.addView(ccResBtn, l1);
+        ddRow.addView(ccDpiBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(ddRow);
+
+        ccResDrop = new LinearLayout(this);
+        ccResDrop.setOrientation(LinearLayout.VERTICAL);
+        ccResDrop.setVisibility(View.GONE);
+        final int[][] resSpecs = {{3840, 2160}, {2560, 1440}, {2160, 1440}, {1920, 1080},
+                {1680, 1050}, {1600, 1200}, {1280, 800}, {1280, 720}, {1024, 768}};
+        for (int[] spec : resSpecs) {
+            TextView b = castChip(spec[0] + "×" + spec[1], () -> {
+                final WmClient c = ccWm();
+                final int w = spec[0], h = spec[1];
+                c.post(() -> c.tvSize(w, h));
+                ccResDrop.setVisibility(View.GONE);
+                Toast.makeText(this, "外接屏分辨率 → " + w + "×" + h, Toast.LENGTH_SHORT).show();
+                ccRefreshSoon();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(4);
+            ccResDrop.addView(b, lp);
+        }
+        panel.addView(ccResDrop);
+
+        ccDpiDrop = new LinearLayout(this);
+        ccDpiDrop.setOrientation(LinearLayout.VERTICAL);
+        ccDpiDrop.setVisibility(View.GONE);
+        final int[] dpiSpecs = {160, 200, 213, 240, 280, 320, 400, 480};
+        for (int dpi : dpiSpecs) {
+            TextView b = castChip("DPI " + dpi, () -> {
+                final WmClient c = ccWm();
+                final int d = dpi;
+                c.post(() -> c.tvDpi(d));
+                ccDpiDrop.setVisibility(View.GONE);
+                Toast.makeText(this, "外接屏 DPI → " + d, Toast.LENGTH_SHORT).show();
+                ccRefreshSoon();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(4);
+            ccDpiDrop.addView(b, lp);
+        }
+        panel.addView(ccDpiDrop);
+
+        // fit
+        panel.addView(castDivider());
+        LinearLayout fitRow = new LinearLayout(this);
+        fitRow.setOrientation(LinearLayout.HORIZONTAL);
+        fitRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView fitLabel = new TextView(this);
+        fitLabel.setText("视频去黑边（自动识别视频区域）");
+        fitLabel.setTextColor(theme.text);
+        fitLabel.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
+        fitRow.addView(fitLabel, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ccFitBtn = castChip("关", () -> {
+            boolean next = ccState == null || !ccState.fit;
+            final WmClient c = ccWm();
+            c.post(() -> c.tvFit(next));
+            Toast.makeText(this, next ? "已开启智能去黑边" : "已关闭去黑边", Toast.LENGTH_SHORT).show();
+            ccRefreshSoon();
+        });
+        fitRow.addView(ccFitBtn);
+        panel.addView(fitRow);
+
+        // burn-in shield
+        panel.addView(castDivider());
+        panel.addView(castSection("手机屏幕防烧屏（TV 模式）"));
+        LinearLayout burnRow = new LinearLayout(this);
+        burnRow.setOrientation(LinearLayout.HORIZONTAL);
+        ccBurnShade = castChip("黑幕（轻触唤醒）", () -> {
+            PhoneCastBar.toggleBurnShadeFromMenu();
+            ccRefreshSoon();
+        });
+        ccPanelBtn = castChip("熄灭手机面板", () -> {
+            boolean pOff = ccState != null && ccState.panel == 0;
+            final WmClient c = ccWm();
+            c.post(() -> c.screen(pOff));
+            Toast.makeText(this, pOff ? "已点亮手机面板" : "已熄灭手机面板", Toast.LENGTH_SHORT).show();
+            ccRefreshSoon();
+        });
+        LinearLayout.LayoutParams lb1 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lb1.rightMargin = dp(5);
+        burnRow.addView(ccBurnShade, lb1);
+        burnRow.addView(ccPanelBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(burnRow);
+        ccAutoBtn = castChip("闲置自动黑幕：关", () -> {
+            PhoneCastBar.cycleAutoBurnFromMenu();
+            ccRefreshSoon();
+        });
+        LinearLayout.LayoutParams la = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        la.topMargin = dp(5);
+        panel.addView(ccAutoBtn, la);
+
+        // keyboard/mouse focus
+        panel.addView(castDivider());
+        panel.addView(castSection("键鼠焦点（鼠标 / 键盘跟随）"));
+        LinearLayout focusRow = new LinearLayout(this);
+        focusRow.setOrientation(LinearLayout.HORIZONTAL);
+        ccFocusPhone = castChip("手机屏幕", () -> {
+            final WmClient c = ccWm();
+            c.post(() -> c.focusAny(0));
+            Toast.makeText(this, "键鼠与物理鼠标 → 手机屏幕", Toast.LENGTH_SHORT).show();
+            ccRefreshSoon();
+        });
+        ccFocusExt = castChip("外接显示器", () -> {
+            final WmClient c = ccWm();
+            int ext = ccState == null ? -1 : ccState.ext;
+            c.post(() -> c.focusAny(ext));
+            Toast.makeText(this, "键鼠焦点 → 外接显示器（系统原生鼠标）", Toast.LENGTH_SHORT).show();
+            ccRefreshSoon();
+        });
+        LinearLayout.LayoutParams lf1 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lf1.rightMargin = dp(5);
+        focusRow.addView(ccFocusPhone, lf1);
+        focusRow.addView(ccFocusExt, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(focusRow);
+
+        // app switching
+        panel.addView(castDivider());
+        panel.addView(castSection("App 切换（手机 ⇄ 外接屏）"));
+        ccPhoneLabel = new TextView(this);
+        ccPhoneLabel.setTextColor(theme.textDim);
+        ccPhoneLabel.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        ccPhoneLabel.setPadding(dp(2), dp(2), 0, dp(4));
+        panel.addView(ccPhoneLabel);
+        ccCastBtn = castChip("把手机当前 App 投到外接屏…", () -> {
+            if (ccCastModeRow == null) return;
+            ccCastModeRow.setVisibility(ccCastModeRow.getVisibility() == View.VISIBLE
+                    ? View.GONE : View.VISIBLE);
+        });
+        panel.addView(ccCastBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ccCastModeRow = new LinearLayout(this);
+        ccCastModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        ccCastModeRow.setVisibility(View.GONE);
+        final String[] modeLabels = {"窗口", "最大化", "全屏", "竖屏全屏"};
+        final String[] modeIds = {"window", "max", "full", "pfull"};
+        for (int k = 0; k < modeIds.length; k++) {
+            final String m = modeIds[k];
+            TextView b = castChip(modeLabels[k], () -> {
+                Object tag = ccCastBtn == null ? null : ccCastBtn.getTag();
+                String pkg = tag instanceof String ? (String) tag : null;
+                if (pkg == null || pkg.isEmpty()) {
+                    Toast.makeText(this, "手机端没有前台应用可投屏", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                final WmClient c = ccWm();
+                c.post(() -> {
+                    String r = c.castApp(pkg);
+                    runOnUiThread(() -> {
+                        if (r != null && r.startsWith("OK ")) castAppFromPhone(pkg, m);
+                        else Toast.makeText(this, "投屏失败：" + r, Toast.LENGTH_SHORT).show();
+                    });
+                });
+                dismissPopups();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.rightMargin = k == modeIds.length - 1 ? 0 : dp(4);
+            lp.topMargin = dp(5);
+            ccCastModeRow.addView(b, lp);
+        }
+        panel.addView(ccCastModeRow);
+
+        ccExtLabel = new TextView(this);
+        ccExtLabel.setTextColor(theme.textDim);
+        ccExtLabel.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        ccExtLabel.setPadding(dp(2), dp(8), 0, dp(4));
+        panel.addView(ccExtLabel);
+        panel.addView(castChip("把外接屏当前 App 切回手机屏", () -> {
+            final WmClient c = ccWm();
+            c.post(() -> {
+                String r = c.pullExtApp();
+                runOnUiThread(() -> {
+                    if (r == null) Toast.makeText(this, "切回失败：外接屏没有可切回的应用",
+                            Toast.LENGTH_SHORT).show();
+                    else Toast.makeText(this, "已切回手机屏", Toast.LENGTH_SHORT).show();
+                });
+            });
+            ccRefreshSoon();
+        }), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView note = new TextView(this);
+        note.setText("这里与手机贴边投屏条打开的是同一套「投屏中心」功能：切换 TV/镜像、改分辨率与 DPI、去黑边、防烧屏、键鼠焦点、手机⇄外接屏 App 互投。");
+        note.setTextColor(theme.textFaint);
+        note.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+        note.setPadding(0, dp(8), 0, 0);
+        panel.addView(note);
+
+        ScrollView scroll = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST));
+            }
+        };
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(panel);
+        return scroll;
+    }
+
+    private void applyCcState(String[] top) {
+        PhoneCastBar.CastState s = ccState;
+        if (s == null) return;
+        if (ccStatus != null) {
+            ccStatus.setText(("tv".equals(s.mode) ? "TV 模式（桌面）" : "镜像模式（手机画面）")
+                    + " · " + s.extW + "×" + s.extH + " @" + s.extDpi + "dpi · 去黑边 "
+                    + (s.fit ? "开" : "关"));
+        }
+        styleCastChip(ccModeTv, "tv".equals(s.mode));
+        styleCastChip(ccModeMirror, "mirror".equals(s.mode));
+        if (ccFitBtn != null) {
+            ccFitBtn.setText(s.fit ? "开" : "关");
+            styleCastChip(ccFitBtn, s.fit);
+        }
+        if (ccResBtn != null) ccResBtn.setText("分辨率：" + s.extW + "×" + s.extH + " ▾");
+        if (ccDpiBtn != null) ccDpiBtn.setText("DPI：" + s.extDpi + " ▾");
+        boolean pOff = s.panel == 0;
+        if (ccPanelBtn != null) {
+            ccPanelBtn.setText(pOff ? "点亮手机面板" : "熄灭手机面板");
+            styleCastChip(ccPanelBtn, pOff);
+        }
+        if (ccBurnShade != null) {
+            ccBurnShade.setText(ccShadeOn ? "关闭黑幕" : "黑幕（轻触唤醒）");
+            styleCastChip(ccBurnShade, ccShadeOn);
+        }
+        if (ccAutoBtn != null) {
+            int m = PhoneCastBar.autoBurnMin();
+            ccAutoBtn.setText("闲置自动黑幕：" + (m <= 0 ? "关" : m + " 分钟"));
+            styleCastChip(ccAutoBtn, m > 0);
+        }
+        boolean fExt = s.focus == s.ext;
+        styleCastChip(ccFocusPhone, !fExt && s.focus == 0);
+        styleCastChip(ccFocusExt, fExt);
+        String phonePkg = top != null && top.length >= 2 ? top[1] : null;
+        if (ccPhoneLabel != null) {
+            ccPhoneLabel.setText(phonePkg == null || phonePkg.isEmpty()
+                    ? "手机前台：—" : "手机前台：" + castLabelFor(phonePkg) + "（" + phonePkg + "）");
+        }
+        if (ccCastBtn != null) {
+            boolean has = phonePkg != null && !phonePkg.isEmpty();
+            ccCastBtn.setTag(phonePkg);
+            ccCastBtn.setAlpha(has ? 1f : 0.45f);
+        }
+        if (ccExtLabel != null) {
+            ccExtLabel.setText(s.extPkg == null || s.extPkg.isEmpty()
+                    ? "外接屏前台：桌面（没有可切回的应用）"
+                    : "外接屏前台：" + castLabelFor(s.extPkg) + "（" + s.extPkg + "）");
         }
     }
 
@@ -6077,29 +6657,42 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         Locale locale = Locale.getDefault();
         Calendar now = Calendar.getInstance();
         int today = now.get(Calendar.DAY_OF_MONTH);
-        int cell = dp(32);
+        // v20.20: Chinese lunar calendar — every cell shows the Gregorian day on top and the
+        // lunar day beneath (初一 shows the lunar month name, leap months prefixed 闰); the
+        // header carries the sexagenary year and today's lunar date. Values come from the
+        // platform's ICU ChineseCalendar (see LunarDate) — no bundled tables.
+        int cellW = dp(36);
+        int cellH = dp(44);
 
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(14), dp(12), dp(14), dp(12));
 
         TextView title = new TextView(this);
-        title.setText(new SimpleDateFormat("MMMM yyyy", locale).format(now.getTime()));
+        title.setText(new SimpleDateFormat("yyyy年M月", locale).format(now.getTime()));
         title.setTextColor(theme.text);
         title.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(14));
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        title.setPadding(dp(4), 0, 0, dp(8));
+        title.setPadding(dp(4), 0, 0, dp(2));
         panel.addView(title);
+
+        LunarDate ldToday = LunarDate.of(now.getTime());
+        TextView lunarToday = new TextView(this);
+        lunarToday.setText(ldToday == null ? "" : "农历" + ldToday.full() + " · " + ldToday.zodiac() + "年");
+        lunarToday.setTextColor(theme.accent);
+        lunarToday.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        lunarToday.setPadding(dp(4), 0, 0, dp(8));
+        panel.addView(lunarToday);
 
         LinearLayout week = new LinearLayout(this);
         week.setOrientation(LinearLayout.HORIZONTAL);
-        for (String wd : new String[]{"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"}) {
+        for (String wd : new String[]{"一", "二", "三", "四", "五", "六", "日"}) {
             TextView head = new TextView(this);
             head.setText(wd);
             head.setTextColor(theme.textFaint);
             head.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
             head.setGravity(Gravity.CENTER);
-            week.addView(head, new LinearLayout.LayoutParams(cell, ViewGroup.LayoutParams.WRAP_CONTENT));
+            week.addView(head, new LinearLayout.LayoutParams(cellW, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
         panel.addView(week);
 
@@ -6115,10 +6708,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 panel.addView(row);
             }
-            TextView dayCell = new TextView(this);
-            dayCell.setGravity(Gravity.CENTER);
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER);
             if (slot >= offset) {
                 int day = slot - offset + 1;
+                TextView dayCell = new TextView(this);
+                dayCell.setGravity(Gravity.CENTER);
                 dayCell.setText(String.valueOf(day));
                 dayCell.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
                 if (day == today) {
@@ -6126,13 +6722,25 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                     dayCell.setTypeface(Typeface.DEFAULT_BOLD);
                     GradientDrawable dot = new GradientDrawable();
                     dot.setColor(theme.accent);
-                    dot.setCornerRadius(cell / 2f);
+                    dot.setCornerRadius(dp(13));
                     dayCell.setBackground(dot);
                 } else {
                     dayCell.setTextColor(theme.textDim);
                 }
+                cell.addView(dayCell, new LinearLayout.LayoutParams(dp(26), dp(26)));
+
+                Calendar dayCal = (Calendar) first.clone();
+                dayCal.set(Calendar.DAY_OF_MONTH, day);
+                LunarDate ld = LunarDate.of(dayCal.getTime());
+                TextView lunarCell = new TextView(this);
+                lunarCell.setGravity(Gravity.CENTER);
+                lunarCell.setText(ld == null ? "" : ld.cellLabel());
+                lunarCell.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(8.5f));
+                lunarCell.setTextColor(day == today ? theme.text : theme.textFaint);
+                lunarCell.setSingleLine(true);
+                cell.addView(lunarCell, new LinearLayout.LayoutParams(cellW, ViewGroup.LayoutParams.WRAP_CONTENT));
             }
-            row.addView(dayCell, new LinearLayout.LayoutParams(cell, cell));
+            row.addView(cell, new LinearLayout.LayoutParams(cellW, cellH));
         }
         return panel;
     }

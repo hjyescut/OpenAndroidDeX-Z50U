@@ -91,14 +91,20 @@ final class WindowChrome {
     private static final int EDGE_TOP = 1;
     private static final int EDGE_LEFT = 2;
     private static final int EDGE_RIGHT = 3;
+    /** v20.20: taskbar tucked away (drawer collapsed) — work area is the whole display and a
+     *  semi-transparent OAD-blue "›" handle floats on the left edge (TaskbarRevealView). */
+    private static final int EDGE_NONE = 4;
     private static volatile int taskbarEdge = EDGE_BOTTOM;
     private static final int EDGE_DP = 36;         // v18: wider resize grip (outer-weighted)
     private static final int EDGE_INNER_DP = 10;   // v18: part of the grip inside the window
     private static final int TOP_EDGE_DP = 12;     // top-edge resize zone inside the title bar
     private static final int CORNER_DP = 30;
-    private static final int FULL_EXIT_W_DP = 48;  // transparent fullscreen toggle icon (no plate)
-    private static final int FULL_EXIT_H_DP = 32;
-    private static final int FULL_EXIT_TOP_DP = 8;
+    // v20.20: the top-centre exit-fullscreen control is restyled after Douyin's
+    // 「全屏观看」 button — a translucent dark capsule with a rotate-device glyph, instead of
+    // bare corner brackets floating over the video.
+    private static final int FULL_EXIT_W_DP = 68;
+    private static final int FULL_EXIT_H_DP = 30;
+    private static final int FULL_EXIT_TOP_DP = 10;
     private static final long POLL_MS = 150L;
     private static final long IGNORE_MS = 240L;
 
@@ -252,6 +258,7 @@ final class WindowChrome {
         if ("top".equals(edge)) v = EDGE_TOP;
         else if ("left".equals(edge)) v = EDGE_LEFT;
         else if ("right".equals(edge)) v = EDGE_RIGHT;
+        else if ("none".equals(edge)) v = EDGE_NONE;
         else v = EDGE_BOTTOM;
         if (main == null) return;
         main.post(() -> setTaskbarEdgeLocked(v));
@@ -292,6 +299,10 @@ final class WindowChrome {
             case EDGE_RIGHT:
                 workLeft = 0;
                 workRight = Math.max(200, realWidth - taskbarPx);
+                break;
+            case EDGE_NONE:
+                // v20.20: taskbar collapsed — no strip is eaten from the display; the app
+                // area gets the full panel and the taskbar reveal handle floats above it.
                 break;
             default:
                 workBottom = Math.max(barPx * 2, usableH - taskbarPx);
@@ -375,6 +386,126 @@ final class WindowChrome {
         }
         log("taskbar edge=" + taskbarEdge + " work=" + workLeft + "," + workTop
                 + "-" + workRight + "," + workBottom);
+        updateTaskbarRevealLocked();
+    }
+
+    // ── v20.20: taskbar drawer reveal handle (EDGE_NONE) ────────────────────
+
+    private static View taskbarReveal;
+    private static WindowManager.LayoutParams taskbarRevealLp;
+
+    private static void removeTaskbarReveal() {
+        if (windowManager != null && taskbarReveal != null) {
+            try {
+                windowManager.removeViewImmediate(taskbarReveal);
+            } catch (Throwable ignored) {
+            }
+        }
+        taskbarReveal = null;
+        taskbarRevealLp = null;
+    }
+
+    /**
+     * When the taskbar is tucked away (TASKBAR none) its 「›」 pull-out handle has to sit
+     * above every app window — a launcher view would be covered by a full-area window. A
+     * shell overlay (same TYPE_STATUS_BAR_PANEL family as the title bars) draws a
+     * semi-transparent OAD-blue rounded handle at the left edge, vertically centred, with a
+     * painted chevron (strokes only — wmd has no usable font). Tapping it queues
+     * "TASKBAR_EXPAND" for the launcher to bring the bar back.
+     */
+    private static void updateTaskbarRevealLocked() {
+        if (!enabled || paused || display == null || windowManager == null) {
+            removeTaskbarReveal();
+            return;
+        }
+        if (taskbarEdge != EDGE_NONE) {
+            removeTaskbarReveal();
+            return;
+        }
+        int w = Math.max(1, Math.round(22 * density));
+        int h = Math.max(1, Math.round(64 * density));
+        int x = 0;
+        int y = Math.max(0, (realHeight - h) / 2);
+        try {
+            if (taskbarReveal == null) {
+                taskbarReveal = new TaskbarRevealView(displayContext);
+                taskbarRevealLp = makeLp(w, h, x, y, "OADChromeTaskbarReveal");
+                windowManager.addView(taskbarReveal, taskbarRevealLp);
+            } else if (taskbarRevealLp != null && (taskbarRevealLp.width != w
+                    || taskbarRevealLp.height != h || taskbarRevealLp.x != x
+                    || taskbarRevealLp.y != y)) {
+                taskbarRevealLp.width = w;
+                taskbarRevealLp.height = h;
+                taskbarRevealLp.x = x;
+                taskbarRevealLp.y = y;
+                windowManager.updateViewLayout(taskbarReveal, taskbarRevealLp);
+            }
+        } catch (Throwable t) {
+            logThrottled("taskbar reveal: " + t);
+            removeTaskbarReveal();
+        }
+    }
+
+    private static final class TaskbarRevealView extends View {
+        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        boolean pressed;
+
+        TaskbarRevealView(Context c) {
+            super(c);
+            setClickable(true);
+            setWillNotDraw(false);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float r = Math.min(w, Math.max(8f, density * 9f));
+            Path p = new Path();
+            p.addRoundRect(0, 0, w, h, new float[]{0, 0, r, r, r, r, 0, 0}, Path.Direction.CW);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(pressed ? 0xF02F6FED : 0xCC2F6FED);
+            canvas.drawPath(p, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, density));
+            paint.setColor(0x55FFFFFF);
+            canvas.drawPath(p, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setStrokeWidth(Math.max(2f, density * 1.9f));
+            paint.setColor(0xFFFFFFFF);
+            float cx = w * 0.40f, cy = h / 2f, s = Math.max(4f, w * 0.22f);
+            canvas.drawLine(cx - s, cy - s, cx + s, cy, paint);
+            canvas.drawLine(cx + s, cy, cx - s, cy + s, paint);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            int a = ev.getActionMasked();
+            if (a == MotionEvent.ACTION_DOWN) {
+                if (!primaryPointer(ev)) return true;
+                pressed = true;
+                invalidate();
+                return true;
+            }
+            if (a == MotionEvent.ACTION_UP) {
+                boolean was = pressed;
+                pressed = false;
+                invalidate();
+                if (was) {
+                    enqueueEvent("TASKBAR_EXPAND");
+                    log("taskbar reveal tapped -> TASKBAR_EXPAND");
+                }
+                return true;
+            }
+            if (a == MotionEvent.ACTION_CANCEL) {
+                pressed = false;
+                invalidate();
+                return true;
+            }
+            return true;
+        }
     }
 
     /** v20.6: choose the top (keyboard/mouse) or bottom (touch, larger buttons) title bar. */
@@ -496,6 +627,7 @@ final class WindowChrome {
             }
             for (Entry e : orphanEntries) removeViews(e);
             removeGuides();
+            removeTaskbarReveal();
         }
         entries.clear();
         orphanEntries.clear();
@@ -706,6 +838,7 @@ final class WindowChrome {
                 + " keyguardGuard=" + guardKeyguard + " type=" + type);
         main.removeCallbacks(POLL);
         main.post(POLL);
+        updateTaskbarRevealLocked();
         return true;
     }
 
@@ -716,6 +849,7 @@ final class WindowChrome {
         main.removeCallbacks(TASK_KICK);
         interaction = null;
         removeGuides();
+        removeTaskbarReveal();
         clearAllStrips();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
@@ -744,6 +878,7 @@ final class WindowChrome {
         paused = true;
         interaction = null;
         removeGuides();
+        removeTaskbarReveal();
         clearAllStrips();
         for (int i = 0; i < entries.size(); i++) {
             Entry e = entries.valueAt(i);
@@ -906,6 +1041,7 @@ final class WindowChrome {
             }
             layoutOverlays(e);
         }
+        updateTaskbarRevealLocked();
     }
 
     private static final Runnable POLL = new Runnable() {
@@ -1328,6 +1464,7 @@ final class WindowChrome {
         boolean active = !desktopOnTop && frontTask != null && !isDesktopTask(frontTask)
                 && !isTaskbarMenuTask(frontTask)
                 && !"com.zte.mifavor.launcher".equals(frontTask.pkg)
+                && taskbarEdge != EDGE_NONE
                 && frontTask.windowingMode == 5 && !anyFull;
         if (!enabled || paused) active = false;
         int tb = Math.round(TASKBAR_DP * density);
@@ -2047,7 +2184,11 @@ final class WindowChrome {
             case 2: // full screen / exit full screen
                 toggleFullscreen(e);
                 break;
-            case 3: // close
+            case 3: // v20.20: 竖屏全屏（全屏观看）— system fullscreen root task on the external display
+                applyWindowMode(e, WINDOW_PHONE_FULL);
+                log("titlebar phonefull task=" + e.taskId);
+                break;
+            case 4: // close
                 closingUntil.put(e.taskId, SystemClock.uptimeMillis() + 3500L);
                 try {
                     Wm.removeTask(e.taskId);
@@ -2396,7 +2537,42 @@ final class WindowChrome {
         }
     }
 
-    /** v20.5.5: transparent fullscreen toggle icon shown only in full screen; one tap restores the window. */
+    /**
+     * v20.20: the Douyin 「全屏观看」-style device-rotate glyph — a rounded-rect screen with a
+     * curved arrow wrapping its top-right corner. Strokes + a filled arrowhead only: wmd has
+     * no usable font, so nothing is drawn with text (see the header note). Shared by the
+     * fullscreen exit capsule and the title bar's fullscreen button.
+     */
+    private static void drawRotateGlyph(Canvas canvas, Paint paint, float cx, float cy,
+                                        float s, float stroke, int color) {
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(stroke);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+        paint.setColor(color);
+        float w = s * 1.9f, h = s * 1.18f;
+        float left = cx - w / 2f, top = cy - h / 2f + s * 0.2f;
+        float r = Math.max(2f, s * 0.3f);
+        canvas.drawRoundRect(new android.graphics.RectF(left, top, left + w, top + h), r, r, paint);
+        android.graphics.RectF oval = new android.graphics.RectF(
+                cx - s * 1.12f, cy - s * 0.98f, cx + s * 1.12f, cy + s * 1.06f);
+        canvas.drawArc(oval, -88f, 60f, false, paint);
+        float endDeg = -28f;
+        float ex = (oval.left + oval.right) / 2f
+                + (oval.width() / 2f) * (float) Math.cos(Math.toRadians(endDeg));
+        float ey = (oval.top + oval.bottom) / 2f
+                + (oval.height() / 2f) * (float) Math.sin(Math.toRadians(endDeg));
+        paint.setStyle(Paint.Style.FILL);
+        float ah = Math.max(2.2f, s * 0.42f);
+        Path tri = new Path();
+        tri.moveTo(ex + ah * 0.85f, ey + ah * 0.35f);
+        tri.lineTo(ex - ah * 0.95f, ey - ah * 0.05f);
+        tri.lineTo(ex + ah * 0.15f, ey - ah * 1.0f);
+        tri.close();
+        canvas.drawPath(tri, paint);
+    }
+
+    /** v20.5.5: fullscreen exit control shown only in full screen; one tap restores the window. */
     private static final class FullscreenExitView extends View {
         final Entry entry;
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2413,38 +2589,28 @@ final class WindowChrome {
             setWillNotDraw(false);
         }
 
-        private void drawBrackets(Canvas canvas, float left, float top, float right, float bottom,
-                                  float arm, float stroke, int color) {
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(stroke);
-            paint.setStrokeCap(Paint.Cap.SQUARE);
-            paint.setColor(color);
-            // Four inward-facing corner brackets: the familiar exit-fullscreen glyph.
-            canvas.drawLine(left, top, left + arm, top, paint);
-            canvas.drawLine(left, top, left, top + arm, paint);
-            canvas.drawLine(right, top, right - arm, top, paint);
-            canvas.drawLine(right, top, right, top + arm, paint);
-            canvas.drawLine(left, bottom, left + arm, bottom, paint);
-            canvas.drawLine(left, bottom, left, bottom - arm, paint);
-            canvas.drawLine(right, bottom, right - arm, bottom, paint);
-            canvas.drawLine(right, bottom, right, bottom - arm, paint);
-        }
-
         @Override
         protected void onDraw(Canvas canvas) {
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
-            // v20.5.5: no plate/border at all — just a small glyph with a dark halo so it
-            // stays legible on bright video without painting a pill over the picture.
             float cx = glyphW > 0 ? glyphX + glyphW / 2f : w / 2f;
             float cy = glyphH > 0 ? glyphY + glyphH / 2f : h / 2f;
-            float s = Math.max(6f, density * 6.6f);
-            float arm = Math.max(4f, density * 4.4f);
-            float stroke = Math.max(2f, density * 1.9f);
-            float halo = stroke + Math.max(2.2f, density * 1.8f);
-            int glyph = pressed ? 0xFFFFFFFF : 0xCCFFFFFF;
-            drawBrackets(canvas, cx - s, cy - s, cx + s, cy + s, arm, halo, 0x99000000);
-            drawBrackets(canvas, cx - s, cy - s, cx + s, cy + s, arm, stroke, glyph);
+            float cw = glyphW > 0 ? glyphW : Math.max(1f, w);
+            float chh = glyphH > 0 ? glyphH : Math.max(1f, h);
+            // v20.20: translucent dark capsule (抖音「全屏观看」的胶囊底) with a soft hairline,
+            // pressed state brightens it; the rotate-device glyph sits centred inside.
+            android.graphics.RectF cap = new android.graphics.RectF(
+                    cx - cw / 2f, cy - chh / 2f, cx + cw / 2f, cy + chh / 2f);
+            float r = chh / 2f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(pressed ? 0xB8000000 : 0x70000000);
+            canvas.drawRoundRect(cap, r, r, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, density * 0.9f));
+            paint.setColor(pressed ? 0x77FFFFFF : 0x38FFFFFF);
+            canvas.drawRoundRect(cap, r, r, paint);
+            drawRotateGlyph(canvas, paint, cx, cy, Math.max(4f, chh * 0.28f),
+                    Math.max(1.6f, density * 1.5f), pressed ? 0xFFFFFFFF : 0xF2FFFFFF);
         }
 
         @Override
@@ -2483,9 +2649,9 @@ final class WindowChrome {
     }
 
     /**
-     * One title bar. 44dp tall; rightmost 3 button slots (minimise, maximise/restore, close);
-     * the rest is a drag area, with a thin top zone / top corners acting as resize handles.
-     * No text is drawn — glyphs are strokes and rectangles.
+     * One title bar. 44dp tall; rightmost 5 button slots (minimise, maximise/restore,
+     * fullscreen, 竖屏全屏/全屏观看, close); the rest is a drag area, with a thin top zone /
+     * top corners acting as resize handles. No text is drawn — glyphs are strokes/rectangles.
      */
     private static final class TitleBarView extends View {
         final Entry entry;
@@ -2536,9 +2702,9 @@ final class WindowChrome {
             }
 
             float bw = buttonWidth(w, h);
-            float bx0 = w - 4 * bw;
+            float bx0 = w - 5 * bw;
             // subtle separators / pressed background
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < 5; i++) {
                 float left = bx0 + i * bw;
                 if (pressedButton == i + 1) {
                     paint.setStyle(Paint.Style.FILL);
@@ -2561,21 +2727,26 @@ final class WindowChrome {
                     } else {
                         canvas.drawRect(cx - s, cy - s, cx + s, cy + s, paint);
                     }
-                } else if (i == 2) { // full screen: four corner brackets
-                    float q = s * 0.9f;
-                    float arm = Math.max(3f, s * 0.55f);
-                    // top-left
-                    canvas.drawLine(cx - q, cy - q, cx - q + arm, cy - q, paint);
-                    canvas.drawLine(cx - q, cy - q, cx - q, cy - q + arm, paint);
-                    // top-right
-                    canvas.drawLine(cx + q, cy - q, cx + q - arm, cy - q, paint);
-                    canvas.drawLine(cx + q, cy - q, cx + q, cy - q + arm, paint);
-                    // bottom-left
-                    canvas.drawLine(cx - q, cy + q, cx - q + arm, cy + q, paint);
-                    canvas.drawLine(cx - q, cy + q, cx - q, cy + q - arm, paint);
-                    // bottom-right
-                    canvas.drawLine(cx + q, cy + q, cx + q - arm, cy + q, paint);
-                    canvas.drawLine(cx + q, cy + q, cx + q, cy + q - arm, paint);
+                } else if (i == 2) { // v20.20 full screen: Douyin-style rotate-device glyph
+                    drawRotateGlyph(canvas, paint, cx, cy, Math.max(4.6f, s * 0.78f),
+                            Math.max(1.6f, density * 1.5f), 0xF2FFFFFF);
+                } else if (i == 3) { // v20.20 竖屏全屏（全屏观看）: portrait phone + play glyph
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(Math.max(2f, density * 1.7f));
+                    paint.setStrokeCap(Paint.Cap.ROUND);
+                    paint.setStrokeJoin(Paint.Join.ROUND);
+                    paint.setColor(0xF2FFFFFF);
+                    float pw = s * 1.05f, ph = s * 1.7f;
+                    float pl = cx - pw / 2f, pt = cy - ph / 2f;
+                    canvas.drawRoundRect(new android.graphics.RectF(pl, pt, pl + pw, pt + ph),
+                            pw * 0.3f, pw * 0.3f, paint);
+                    Path tri = new Path();
+                    tri.moveTo(cx - pw * 0.18f, cy - ph * 0.15f);
+                    tri.lineTo(cx + pw * 0.24f, cy);
+                    tri.lineTo(cx - pw * 0.18f, cy + ph * 0.15f);
+                    tri.close();
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawPath(tri, paint);
                 } else { // close: X
                     canvas.drawLine(cx - s, cy - s, cx + s, cy + s, paint);
                     canvas.drawLine(cx + s, cy - s, cx - s, cy + s, paint);
@@ -2590,7 +2761,7 @@ final class WindowChrome {
                 int h = Math.max(1, getHeight());
                 float vx = event.getX(), vy = event.getY();
                 float bw = buttonWidth(w, h);
-                float bx0 = w - 4 * bw;
+                float bx0 = w - 5 * bw;
                 if (!barAtBottom && vx < bx0 && vy <= topEdgePx) {
                     int type;
                     if (vx <= cornerPx) {
@@ -2614,9 +2785,9 @@ final class WindowChrome {
     }
 
     private static float buttonWidth(int w, int h) {
-        // Four buttons (min / max / fullscreen / close), leaving 1/5 of the bar as drag area
-        // even on a minimum-width window.
-        return Math.max(1f, Math.min(h, w / 5f));
+        // Five buttons (min / max / fullscreen / 竖屏全屏 / close), leaving 1/6 of the bar as
+        // drag area even on a minimum-width window.
+        return Math.max(1f, Math.min(h, w / 6f));
     }
 
     // ── v20.6 (TNT-inspired): alignment guides + edge/window snapping ───────
@@ -2882,11 +3053,11 @@ final class WindowChrome {
             int w = Math.max(1, bar.getWidth());
             int h = Math.max(1, bar.getHeight());
             float bw = buttonWidth(w, h);
-            float bx0 = w - 4 * bw;
+            float bx0 = w - 5 * bw;
             if (vx >= bx0) {
                 int idx = (int) ((vx - bx0) / bw);
                 if (idx < 0) idx = 0;
-                if (idx > 3) idx = 3;
+                if (idx > 4) idx = 4;
                 d.button = idx + 1;
             } else if (!barAtBottom && vy <= topEdgePx) {
                 if (vx <= cornerPx) d.mode = M_TOP_LEFT;
@@ -2957,7 +3128,7 @@ final class WindowChrome {
                     int w = Math.max(1, bar.getWidth());
                     int h = Math.max(1, bar.getHeight());
                     float bw = buttonWidth(w, h);
-                    float bx0 = w - 4 * bw;
+                    float bx0 = w - 5 * bw;
                     int idx = (int) ((vx - bx0) / bw);
                     int want = d.button - 1;
                     if (vx >= bx0 && idx == want) performButton(e, want);

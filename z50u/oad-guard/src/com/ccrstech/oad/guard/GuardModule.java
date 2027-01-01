@@ -31,9 +31,14 @@ public final class GuardModule extends XposedModule {
     private static final int ID_CAPTION = 0x0102023d;
     private boolean dialogHooked;
     private boolean captionHooked;
+    /** v1.8 probe: process name + the isInMultiWindowMode experiment (Douyin only). */
+    private String processName = "";
+    private boolean multiWindowHooked;
+    private int multiWindowCalls;
 
     @Override
     public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
+        processName = param.getProcessName() == null ? "" : param.getProcessName();
         Log.i(TAG, "onModuleLoaded " + param.getProcessName());
         install("module:" + param.getProcessName());
     }
@@ -85,6 +90,35 @@ public final class GuardModule extends XposedModule {
                 Log.i(TAG, "caption hook installed via " + src);
             } catch (Throwable t) {
                 Log.e(TAG, "caption hook failed via " + src, t);
+            }
+        }
+        // v1.8 probe: Douyin hides its 「全屏观看」 entry (r-g / o4c) in freeform windows —
+        // is it the Activity.isInMultiWindowMode() check? Log calls and force false.
+        if (!multiWindowHooked && processName != null && processName.contains("aweme")) {
+            try {
+                Method mw = android.app.Activity.class.getDeclaredMethod("isInMultiWindowMode");
+                mw.setAccessible(true);
+                hook(mw).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) {
+                        Object orig = null;
+                        try {
+                            orig = chain.proceed();
+                        } catch (Throwable ignored) {
+                        }
+                        int n = multiWindowCalls++;
+                        if (n < 10) {
+                            Object self = chain.getThisObject();
+                            Log.i(TAG, "isInMultiWindowMode call#" + n + " orig=" + orig
+                                    + " activity=" + (self == null ? "?" : self.getClass().getName()));
+                        }
+                        return Boolean.FALSE;
+                    }
+                });
+                multiWindowHooked = true;
+                Log.i(TAG, "multi-window probe hook installed via " + src);
+            } catch (Throwable t) {
+                Log.e(TAG, "multi-window probe failed via " + src, t);
             }
         }
     }

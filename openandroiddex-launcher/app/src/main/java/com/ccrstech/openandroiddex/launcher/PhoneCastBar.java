@@ -76,6 +76,38 @@ final class PhoneCastBar {
         }
     }
 
+    /** v20.20: desktop 投屏中心 reads/toggles the phone burn-in shade through these hooks. */
+    static boolean isBurnShadeOn() {
+        return inst != null && inst.burnShadeOn;
+    }
+
+    static void toggleBurnShadeFromMenu() {
+        final PhoneCastBar b = inst;
+        if (b == null) return;
+        b.main.post(() -> {
+            if (b.burnShadeOn) b.hideBurnShade(true);
+            else b.showBurnShade();
+        });
+    }
+
+    static void cycleAutoBurnFromMenu() {
+        final PhoneCastBar b = inst;
+        if (b != null) b.main.post(b::cycleAutoBurn);
+    }
+
+    static int autoBurnMin() {
+        return inst == null ? 0 : inst.autoBurnMin;
+    }
+
+    private void removeHandleViewsOnly() {
+        if (phoneWm != null && handle != null && handleAdded) {
+            try {
+                phoneWm.removeView(handle);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private final WmClient wm = new WmClient();
     private CaptionService service;
@@ -135,8 +167,14 @@ final class PhoneCastBar {
     // stays for MENU_AUTO_HIDE_MS without a touch.
     private static final long MENU_AUTO_HIDE_MS = 15000L;
     private static final long HANDLE_IDLE_MS = 3000L;
-    private static final int HANDLE_W_DP = 26, HANDLE_H_DP = 92;
-    private static final int STRIP_W_DP = 7, STRIP_H_DP = 52;
+    // v20.20: one-state 灵犀边栏-style slim edge handle — a semi-transparent OAD-blue capsule
+    // with a chevron (‹ / ›). No separate collapsed strip vs pulled-out tab any more: a tap
+    // opens the 投屏中心 panel directly, a drag moves it along the edge. This is also the
+    // root fix for the "enlarged blue block after burn-in shade wakes" bug: ensureHandle()
+    // used to run styleHandleForEdge() while the old handleCollapsed flag was still true,
+    // painting the blue/empty collapsed style onto a freshly created 26x92dp window.
+    private static final int HANDLE_W_DP = 16, HANDLE_H_DP = 60;
+    private static final int STRIP_W_DP = 7, STRIP_H_DP = 52; // legacy sizes (unused)
     private int handleEdge = 1;              // 0 = left edge, 1 = right edge
     private float handleYFrac = 0.42f;
     private boolean tabUserPlaced;
@@ -151,10 +189,8 @@ final class PhoneCastBar {
         hideMenu();
         armHandleIdle();
     };
-    /** v20.10: HANDLE_IDLE_MS with no touch and no menu open: the tab slides into its edge. */
-    private final Runnable handleIdle = () -> {
-        if (quickRoot == null && menuRoot == null) setHandleCollapsed(true);
-    };
+    /** v20.20: the handle is always the slim capsule; idle folds nothing. */
+    private final Runnable handleIdle = () -> { };
     private LinearLayout resDrop;
     private LinearLayout dpiDrop;
     private final List<TextView> resChips = new ArrayList<>();
@@ -256,8 +292,8 @@ final class PhoneCastBar {
             handleAnim.cancel();
             handleAnim = null;
         }
-        int w = handleCollapsed ? dp(STRIP_W_DP) : dp(HANDLE_W_DP);
-        int h = handleCollapsed ? dp(STRIP_H_DP) : dp(HANDLE_H_DP);
+        int w = dp(HANDLE_W_DP);
+        int h = dp(HANDLE_H_DP);
         handleLp.width = w;
         handleLp.height = h;
         handleLp.x = handleEdge == 0 ? 0 : Math.max(0, screenW - w);
@@ -277,15 +313,21 @@ final class PhoneCastBar {
             removeHandle();
             return;
         }
-        if (handleAdded && handle != null) return;
+        if (handleAdded && handle != null) {
+            styleHandleForEdge();
+            return;
+        }
         try {
+            handleCollapsed = false;   // v20.20: BEFORE styleHandleForEdge (old bug painted collapsed style)
+            removeHandleViewsOnly();
             handle = new TextView(phoneCtx);
             handle.setTextColor(TEXT);
-            handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+            handle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
             handle.setGravity(Gravity.CENTER);
-            handle.setLineSpacing(dp(1), 1f);
-            handle.setPadding(0, dp(4), 0, dp(4));
+            handle.setPadding(0, 0, 0, 0);
             handle.setElevation(dp(6));
+            handle.setAlpha(0.96f);
             styleHandleForEdge();
             handle.setOnTouchListener((v, ev) -> onHandleTouch(ev));
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
@@ -335,17 +377,20 @@ final class PhoneCastBar {
         return handleEdge == 0 ? 0 : Math.max(0, screenW - w);
     }
 
-    /** v20.8: the pointer arrow and the rounded corners follow the edge the tab is docked to. */
+    /**
+     * v20.20: 灵犀边栏-like edge handle — a slim rounded capsule flush with the screen edge,
+     * painted in OAD blue (semi-transparent, white hairline, white chevron) so it reads as
+     * the cast handle and never as the system's own sidebar. The chevron and the rounded
+     * side follow the docked edge (left: › rounded on the right; right: ‹ rounded on left).
+     */
     private void styleHandleForEdge() {
         if (handle == null) return;
-        // v20.10: the folded strip is a slim accent bar with no text; the pulled-out tab is
-        // the "◀ 投屏" plate it always was.
-        handle.setText(handleCollapsed ? "" : (handleEdge == 0 ? "▶\n投\n屏" : "◀\n投\n屏"));
+        handle.setText(handleEdge == 0 ? "›" : "‹");
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setColor(handleCollapsed ? 0xFF2F6FED : 0xFF1B2230);
-        bg.setStroke(dp(1), ACCENT);
-        float r = dp(handleCollapsed ? 4 : 12);
+        bg.setColor(0xCC2F6FED);
+        bg.setStroke(dp(1), 0x66FFFFFF);
+        float r = dp(10);
         if (handleEdge == 0) bg.setCornerRadii(new float[]{0, 0, r, r, r, r, 0, 0});
         else bg.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
         handle.setBackground(bg);
@@ -370,6 +415,11 @@ final class PhoneCastBar {
      * so it reads as a drawer sliding out of it.
      */
     private void setHandleCollapsed(boolean collapsed) {
+        // v20.20: single-state handle — kept as a no-op for old call sites.
+        return;
+    }
+
+    private void setHandleCollapsedLegacy(boolean collapsed) {
         if (handle == null || handleLp == null || phoneWm == null) return;
         if (handleCollapsed == collapsed && handleAnim == null) return;
         handleCollapsed = collapsed;
@@ -443,17 +493,14 @@ final class PhoneCastBar {
                 if (handleDragging) {
                     handleDragging = false;
                     finishHandleDrag();
-                } else if (quickRoot != null) {
-                    hideQuickMenu();
                 } else if (menuRoot != null) {
                     hideMenu();
-                } else if (handleCollapsed) {
-                    // v20.10: the strip was tapped — the drawer slides out to the tab;
-                    // the next tap on the tab opens the quick menu.
-                    setHandleCollapsed(false);
-                    armHandleIdle();
+                } else if (quickRoot != null) {
+                    hideQuickMenu();
                 } else {
-                    showQuickMenu();
+                    // v20.20: 灵犀边栏 style — tapping the edge handle opens the 投屏中心 panel
+                    // in one step (was strip → tab → quick menu → 更多设置 → panel).
+                    showMenu();
                 }
                 return true;
             case MotionEvent.ACTION_CANCEL:
@@ -737,7 +784,7 @@ final class PhoneCastBar {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(phoneCtx);
-        title.setText("投屏与显示");
+        title.setText("投屏中心");
         title.setTextColor(TEXT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
         title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
@@ -1185,6 +1232,8 @@ final class PhoneCastBar {
             toast("已唤醒手机屏幕");
             DexLog.warn("cast", "burn-in shade off (tap)");
         }
+        hideQuickMenu();
+        hideMenu();
         if (attached && state.ext > 0 && state.panel != 0 && !panelOff) ensureHandle(true);
         updateMenuState();
     }
@@ -1562,7 +1611,7 @@ final class PhoneCastBar {
         });
     }
 
-    /** v20.12: show the 窗口 / 最大化 / 全屏 choices for the cast button. */
+    /** v20.19: show the 窗口 / 最大化 / 全屏 / 竖屏全屏 choices for the cast button. */
     private void showCastModes() {
         if (castModeRow == null) return;
         castModeRow.setVisibility(castModeRow.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);

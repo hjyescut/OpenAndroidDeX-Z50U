@@ -955,6 +955,13 @@ public final class CaptionService extends AccessibilityService {
             }
             return;
         }
+        if (p.length >= 1 && "TASKBAR_EXPAND".equalsIgnoreCase(p[0])) {
+            // v20.20: wmd's left-edge semi-transparent › handle was tapped — the launcher
+            // pulls its taskbar drawer back out.
+            trace("chrome TASKBAR_EXPAND");
+            LauncherActivity.expandTaskbarFromWmd();
+            return;
+        }
         if (p.length >= 2 && "MIN".equalsIgnoreCase(p[0])) {
             try {
                 int id = Integer.parseInt(p[1]);

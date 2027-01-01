@@ -101,3 +101,18 @@ aapt2.exe link -o base.apk -I android.jar --manifest AndroidManifest.xml
 - 抖音窗口外：桌面点击红果图标成功启动红果、任务栏切换抖音/红果成功；
 - 红果无 Presentation，窗口移动/缩放/最小化/任务栏恢复回归通过；
 - 仅对 `com.ss.android.ugc.aweme` 生效；其他 App 无影响。
+
+---
+
+## v1.8（versionCode 11，2027-01-01）——抖音自由窗口下恢复「全屏观看」
+
+**背景**：v20.19 已定位：外接屏桌面模式把每个任务放进 freeform 根任务，抖音在
+`Activity.isInMultiWindowMode()==true` 时把「全屏观看」容器（`app:id/r-g` / `o4c`）设为 INVISIBLE。
+**v1.8 做法**：只对抖音进程（`processName.contains("aweme")`）hook
+`android.app.Activity#isInMultiWindowMode()`，日志打印前 10 次调用（原值/Activity 类名）后返回
+`false`。实测：
+- 抖音在普通自由窗口（“最大化”/OAD 全屏）里「全屏观看」出现，点它进入 LandscapeFeedActivity；
+- 手机屏 display 0 全屏时原值本来就是 false，行为不变；
+- 其它 24 个 scope 包不装该 hook（按进程名门控），Presentation 限权与 caption 隐藏 hook 不变。
+
+回滚：重装 `Z50U-OAD-PresentationGuard-v1.7.apk`（v1.5 行为，versionCode 10）即可。

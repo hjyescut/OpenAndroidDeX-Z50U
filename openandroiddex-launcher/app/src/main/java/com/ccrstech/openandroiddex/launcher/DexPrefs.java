@@ -153,6 +153,14 @@ final class DexPrefs {
     static final int EDGE_LEFT = 2;
     static final int EDGE_RIGHT = 3;
 
+    /** v20.20: taskbar drawer collapsed — bar hidden behind the left edge, wmd floats a
+     *  semi-transparent OAD-blue › handle (EDGE_NONE full work area). */
+    static final String KEY_TASKBAR_COLLAPSED = "taskbar_collapsed";
+
+    static boolean taskbarCollapsed(Context ctx) {
+        return getBool(ctx, KEY_TASKBAR_COLLAPSED, false);
+    }
+
     static int taskbarEdge(Context ctx) {
         return parseTaskbarEdge(getString(ctx, KEY_TASKBAR_EDGE, "bottom"));
     }
