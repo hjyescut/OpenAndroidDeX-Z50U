@@ -92,7 +92,7 @@ public class SettingsActivity extends Activity {
     static final int WINDOW_W_DP = 940;
     static final int WINDOW_H_DP = 640;
 
-    private static final String REPO_URL = "https://github.com/dotnetdreamer/open-android-dex";
+    private static final String REPO_URL = "https://github.com/hjyescut/OpenAndroidDeX-Z50U";
     private static final String RELEASES_URL = REPO_URL + "/releases/latest";
     private static final String WMD_URL = REPO_URL + "/tree/main/openandroiddex-wmd";
 
@@ -3511,7 +3511,7 @@ public class SettingsActivity extends Activity {
         hero.addView(version);
         // v20.12: this fork's build stack, so 关于与更新 shows what the device actually runs.
         TextView fork = new TextView(this);
-        fork.setText("Z50U fork（nubia NX712J / MyOS 13）· wmd v20.11 · oad-guard v1.6 · 模块 v3.2");
+        fork.setText("Z50U fork（nubia NX712J / MyOS 13）· wmd v20.25 · oad-guard v1.8 · 模块 v3.10");
         fork.setTextColor(theme.textFaint);
         fork.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
         fork.setGravity(Gravity.CENTER_HORIZONTAL);

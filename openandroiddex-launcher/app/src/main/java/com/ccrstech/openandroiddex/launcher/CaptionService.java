@@ -669,6 +669,7 @@ public final class CaptionService extends AccessibilityService {
         }
         wm = new WmClient();
         PhoneCastBar.attach(this);
+        MirrorCastBar.attach(this);
         if (!captionsOff) edges = new ResizeEdges(this);
         running = true;
         android.content.IntentFilter f =
@@ -707,6 +708,7 @@ public final class CaptionService extends AccessibilityService {
     public void onDestroy() {
         running = false;
         PhoneCastBar.detach();
+        MirrorCastBar.detach();
         live = null;
         // Our overlays go with us, the desktop's taskbar among them: it moves to one that stays.
         LauncherActivity.captionServiceChanged();

@@ -650,6 +650,33 @@ final class WmClient {
         return request("CLOSEOTHERS " + keepTaskId);
     }
 
+    /** v20.25: mirror auto-rotate policy (follow the phone's gravity) and rotation lock. */
+    String rotAuto(boolean on) {
+        String r = requestLong("ROTAUTO " + (on ? 1 : 0));
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
+    String rotLock(boolean on) {
+        String r = requestLong("ROTLOCK " + (on ? 1 : 0));
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
+    /** v20.25: mirror-mode phone picture logical size/density override (<=0 restores). */
+    String phoneSize(int w, int h) {
+        String r = requestLong("PHONESIZE " + w + " " + h);
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
+    String phoneDpi(int dpi) {
+        String r = requestLong("PHONEDPI " + dpi);
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
+    String phoneReset() {
+        String r = requestLong("PHONERESET");
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
     /** v10: tell wmd which screen edge the desktop taskbar docks to. */
     String taskbarDock(String edge) {
         String r = requestLong("TASKBAR " + edge);
@@ -704,6 +731,13 @@ final class WmClient {
     String tvRot(int deg) {
         String r = requestLong("TVROT " + deg);
         return r != null && r.startsWith("OK ") ? r : null;
+    }
+
+    /** v20.25: show/clear a bitmap on wmd's external mirror-bar root layer (slot 0 tab, 1 panel, 2 all). */
+    String mirrorBar(int slot, int x, int y, int w, int h, String base64) {
+        String r = requestLong("MIRRORBAR " + slot + " " + x + " " + y + " " + w + " " + h
+                + " " + (base64 == null ? "-" : base64));
+        return r != null && r.startsWith("OK") ? r : null;
     }
 
     boolean mirrorTouch(int want, int x, int y) {

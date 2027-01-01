@@ -153,6 +153,12 @@ final class PhoneCastBar {
     private TextView burnShadeBtn;
     private TextView burnPanelBtn;
     private TextView burnAutoBtn;
+    private TextView rotAutoBtn;
+    private TextView rotLockBtn;
+    private LinearLayout mirrorAdaptBox;
+    private TextView mirrorAdaptState;
+    private TextView mirrorLandBtn;
+    private TextView mirrorPortBtn;
     private View burnShade;
     private boolean burnShadeOn;
     private int autoBurnMin;
@@ -786,6 +792,9 @@ final class PhoneCastBar {
         focusNow = focusPhone = focusExt = appView = castBtn = extAppView = pullBtn = null;
         castModeRow = null;
         burnStateView = burnShadeBtn = burnPanelBtn = burnAutoBtn = null;
+        rotAutoBtn = rotLockBtn = null;
+        mirrorAdaptBox = null;
+        mirrorAdaptState = mirrorLandBtn = mirrorPortBtn = null;
         resDrop = dpiDrop = null;
         resChips.clear();
         resSpecs.clear();
@@ -842,6 +851,21 @@ final class PhoneCastBar {
             rotRow.addView(rb, rlp);
         }
         panel.addView(rotRow);
+        LinearLayout rotPolicyRow = row();
+        rotAutoBtn = chipView(phoneCtx, "跟随手机重力：关", this::toggleRotAuto);
+        rotLockBtn = chipView(phoneCtx, "旋转锁定：关", this::toggleRotLock);
+        rotPolicyRow.addView(rotAutoBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rotPolicyRow.addView(spacer(dp(5)));
+        rotPolicyRow.addView(rotLockBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(rotPolicyRow);
+        TextView rotPolicyHint = new TextView(phoneCtx);
+        rotPolicyHint.setText("跟随手机重力/旋转锁定在镜像模式生效；手动点角度会退出自动跟随。");
+        rotPolicyHint.setTextColor(FAINT);
+        rotPolicyHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        rotPolicyHint.setPadding(0, dp(3), 0, 0);
+        panel.addView(rotPolicyHint);
 
         // resolution + dpi dropdown buttons
         panel.addView(sectionLabel("TV 显示（外接显示器）"));
@@ -884,6 +908,65 @@ final class PhoneCastBar {
         dpiDrop.setVisibility(View.GONE);
         panel.addView(dpiDrop);
 
+        // v20.25: mirror picture adaptation (phone display logical size/dpi override)
+        mirrorAdaptBox = new LinearLayout(phoneCtx);
+        mirrorAdaptBox.setOrientation(LinearLayout.VERTICAL);
+        mirrorAdaptBox.addView(divider());
+        mirrorAdaptBox.addView(sectionLabel("镜像画面（手机分辨率 / DPI 自适应）"));
+        mirrorAdaptState = new TextView(phoneCtx);
+        mirrorAdaptState.setTextColor(DIM);
+        mirrorAdaptState.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        mirrorAdaptState.setPadding(0, dp(2), 0, dp(4));
+        mirrorAdaptBox.addView(mirrorAdaptState);
+        HorizontalScrollView mh1 = new HorizontalScrollView(phoneCtx);
+        mh1.setHorizontalScrollBarEnabled(false);
+        LinearLayout mline1 = row();
+        TextView followBtn = chipView(phoneCtx, "跟随手机（还原）", this::resetMirrorPhoneAdapt);
+        mirrorLandBtn = chipView(phoneCtx, "适配横屏", () -> applyMirrorAdapt(false));
+        mirrorPortBtn = chipView(phoneCtx, "适配竖屏 + 旋转90°", () -> applyMirrorAdapt(true));
+        mline1.addView(followBtn);
+        mline1.addView(spacer(dp(5)));
+        mline1.addView(mirrorLandBtn);
+        mline1.addView(spacer(dp(5)));
+        mline1.addView(mirrorPortBtn);
+        mh1.addView(mline1);
+        mirrorAdaptBox.addView(mh1);
+        HorizontalScrollView mh2 = new HorizontalScrollView(phoneCtx);
+        mh2.setHorizontalScrollBarEnabled(false);
+        LinearLayout mline2 = row();
+        int[][] mirrorRes = {{1920, 1080}, {1080, 1920}, {2560, 1440}, {1440, 2560},
+                {1280, 720}, {720, 1280}, {1600, 900}, {900, 1600}};
+        for (int[] r : mirrorRes) {
+            TextView c = chipView(phoneCtx, r[0] + "×" + r[1],
+                    () -> applyMirrorPhoneSize(r[0], r[1]));
+            mline2.addView(c);
+            mline2.addView(spacer(dp(5)));
+        }
+        mh2.addView(mline2);
+        mirrorAdaptBox.addView(mh2);
+        HorizontalScrollView mh3 = new HorizontalScrollView(phoneCtx);
+        mh3.setHorizontalScrollBarEnabled(false);
+        LinearLayout mline3 = row();
+        TextView autoDpiBtn = chipView(phoneCtx, "自动 DPI", this::applyMirrorAutoDpi);
+        mline3.addView(autoDpiBtn);
+        mline3.addView(spacer(dp(5)));
+        int[] mirrorDpis = {160, 213, 240, 320, 480};
+        for (int d : mirrorDpis) {
+            TextView c = chipView(phoneCtx, String.valueOf(d), () -> applyMirrorPhoneDpi(d));
+            mline3.addView(c);
+            mline3.addView(spacer(dp(5)));
+        }
+        mh3.addView(mline3);
+        mirrorAdaptBox.addView(mh3);
+        TextView mirrorAdaptNote = new TextView(phoneCtx);
+        mirrorAdaptNote.setText("仅镜像模式生效：临时调整手机显示逻辑分辨率/DPI（不改物理屏），镜像画面按新尺寸渲染；退出镜像、点亮手机面板或 wmd 重启自动还原。“适配竖屏”会同时把外接屏物理旋转 90°（显示器竖放时自适应 1920×1080→手机 1080×1920）。“跟随手机”恢复原分辨率与 DPI。");
+        mirrorAdaptNote.setTextColor(FAINT);
+        mirrorAdaptNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        mirrorAdaptNote.setLineSpacing(dp(1), 1.05f);
+        mirrorAdaptNote.setPadding(0, dp(4), 0, 0);
+        mirrorAdaptBox.addView(mirrorAdaptNote);
+        panel.addView(mirrorAdaptBox);
+
         // video fit toggle
         panel.addView(divider());
         LinearLayout fitRow = row();
@@ -920,7 +1003,7 @@ final class PhoneCastBar {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(burnAutoRow);
         TextView burnHint = new TextView(phoneCtx);
-        burnHint.setText("黑幕：手机整屏纯黑（OLED 像素熄灭），轻触手机即唤醒。熄灭面板：只关内置屏，外接桌面继续运行，点亮时点外接桌面任务栏右端 ⚙（快捷设置）→“手机屏幕”，或拔掉 HDMI 自动恢复。镜像模式是手机画面镜像，不能用黑幕/熄屏。");
+        burnHint.setText("黑幕：手机整屏纯黑（仅 TV 模式，轻触手机即唤醒）。熄灭面板：只关内置屏，外接桌面/镜像继续显示；点亮时点外接镜像投屏条或外接桌面任务栏右端 ⚙（快捷设置）→“手机屏幕”，或拔掉 HDMI 自动恢复。镜像模式现在也可以熄灭手机面板，只保留外接显示。");
         burnHint.setTextColor(FAINT);
         burnHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         burnHint.setLineSpacing(dp(1), 1.05f);
@@ -1303,10 +1386,6 @@ final class PhoneCastBar {
     /** Panel power off/on through wmd SCREEN; only the built-in panel is touched. */
     private void togglePanel() {
         if (state.ext <= 0) return;
-        if (!"tv".equals(state.mode)) {
-            toast("镜像模式不能用面板熄屏：外接屏镜像的是手机屏幕；请切到 TV 模式");
-            return;
-        }
         final boolean wasOff = panelOff || state.panel == 0;
         if (wasOff) {
             panelOff = false;
@@ -1369,6 +1448,80 @@ final class PhoneCastBar {
         });
     }
 
+    // ── v20.25: mirror rotation policy + phone picture adaptation ───────────
+
+    private void toggleRotAuto() {
+        if (state == null || state.ext <= 0) return;
+        final boolean on = state.auto == 0;
+        toast(on ? "跟随手机重力：开（镜像模式）" : "跟随手机重力：关");
+        wm.post(() -> wm.rotAuto(on));
+        refreshSoon(400);
+    }
+
+    private void toggleRotLock() {
+        if (state == null || state.ext <= 0) return;
+        final boolean on = state.lock == 0;
+        toast(on ? "旋转锁定：开" : "旋转锁定：关");
+        wm.post(() -> wm.rotLock(on));
+        refreshSoon(400);
+    }
+
+    private void refreshSoon(long ms) {
+        main.postDelayed(() -> {
+            if (attached) refreshOnce();
+        }, ms);
+    }
+
+    private void resetMirrorPhoneAdapt() {
+        toast("手机画面恢复跟随手机");
+        wm.post(() -> wm.phoneReset());
+        refreshSoon(800);
+        refreshSoon(1600);
+    }
+
+    private void applyMirrorAdapt(boolean portrait) {
+        if (state == null || state.ext <= 0) return;
+        int pw = state.physW > 0 ? state.physW : state.extW;
+        int ph = state.physH > 0 ? state.physH : state.extH;
+        final int w = portrait ? ph : pw;
+        final int h = portrait ? pw : ph;
+        final int dpi = recommendedDpi(w, h);
+        final int rot = portrait ? 90 : 0;
+        toast("镜像适配 " + w + "×" + h + " @" + dpi + "dpi · 外接屏旋转 " + rot + "°");
+        wm.post(() -> {
+            wm.phoneSize(w, h);
+            wm.phoneDpi(dpi);
+            wm.tvRot(rot);
+            main.postDelayed(() -> {
+                if (attached) refreshOnce();
+            }, 1200);
+        });
+        refreshSoon(900);
+        refreshSoon(2000);
+    }
+
+    private void applyMirrorPhoneSize(int w, int h) {
+        final int dpi = recommendedDpi(w, h);
+        toast("手机画面 " + w + "×" + h + " @" + dpi + "dpi（镜像）");
+        wm.post(() -> {
+            wm.phoneSize(w, h);
+            wm.phoneDpi(dpi);
+        });
+        refreshSoon(900);
+        refreshSoon(1800);
+    }
+
+    private void applyMirrorPhoneDpi(int dpi) {
+        toast("手机画面 DPI → " + dpi);
+        wm.post(() -> wm.phoneDpi(dpi));
+        refreshSoon(700);
+    }
+
+    private void applyMirrorAutoDpi() {
+        if (state == null || state.phoneW <= 0 || state.phoneH <= 0) return;
+        applyMirrorPhoneDpi(recommendedDpi(state.phoneW, state.phoneH));
+    }
+
     private void updateMenuState() {
         updateQuickState();
         if (menuRoot == null) return;
@@ -1396,6 +1549,35 @@ final class PhoneCastBar {
         for (int i = 0; i < rotChips.size(); i++) {
             styleChip(rotChips.get(i), state.rot == i * 90);
         }
+        if (rotAutoBtn != null) {
+            rotAutoBtn.setText(state.auto == 1 ? "跟随手机重力：开" : "跟随手机重力：关");
+            styleChip(rotAutoBtn, state.auto == 1);
+            rotAutoBtn.setAlpha(extOn ? 1f : 0.45f);
+        }
+        if (rotLockBtn != null) {
+            rotLockBtn.setText(state.lock == 1 ? "旋转锁定：开" : "旋转锁定：关");
+            styleChip(rotLockBtn, state.lock == 1);
+            rotLockBtn.setAlpha(extOn ? 1f : 0.45f);
+        }
+        if (mirrorAdaptBox != null) {
+            boolean isMirror = "mirror".equals(state.mode);
+            mirrorAdaptBox.setVisibility(isMirror ? View.VISIBLE : View.GONE);
+            if (isMirror) {
+                if (mirrorAdaptState != null) {
+                    mirrorAdaptState.setText("手机画面：" + state.phoneW + "×" + state.phoneH
+                            + " @" + state.phoneDpi + "dpi · "
+                            + (state.phoneOverride == 1 ? "已适配（临时）" : "跟随手机"));
+                }
+                int pw = state.physW > 0 ? state.physW : state.extW;
+                int ph = state.physH > 0 ? state.physH : state.extH;
+                if (mirrorLandBtn != null) {
+                    mirrorLandBtn.setText("适配横屏 " + pw + "×" + ph + "（旋转0°）");
+                }
+                if (mirrorPortBtn != null) {
+                    mirrorPortBtn.setText("适配竖屏 " + ph + "×" + pw + " + 旋转90°");
+                }
+            }
+        }
 
         if (resBtn != null) {
             resBtn.setText(String.format(Locale.ROOT, "分辨率：%d×%d %s",
@@ -1421,15 +1603,18 @@ final class PhoneCastBar {
         }
 
         boolean tvActive = extOn && "tv".equals(state.mode);
+        boolean mirrorNow = extOn && "mirror".equals(state.mode);
         boolean pOff = panelOff || state.panel == 0;
         if (burnStateView != null) {
             String burn;
             if (burnShadeOn) {
                 burn = "当前：防烧屏黑幕中（轻触手机屏幕唤醒）";
+            } else if (pOff && mirrorNow) {
+                burn = "当前：镜像模式 · 手机面板已熄灭（只显示外接屏）";
             } else if (pOff) {
                 burn = "当前：手机面板已熄灭（外接桌面任务栏右端 ⚙ 快捷设置 →“手机屏幕”点亮）";
-            } else if (!tvActive) {
-                burn = "当前：手机屏幕开启（镜像模式不遮挡手机画面）";
+            } else if (mirrorNow) {
+                burn = "当前：镜像模式 · 手机屏幕开启（可熄灭内置面板，只留外接显示）";
             } else if (autoBurnMin > 0) {
                 burn = "当前：手机屏幕开启 · 闲置 " + autoBurnMin + " 分钟自动黑幕";
             } else {
@@ -1445,7 +1630,7 @@ final class PhoneCastBar {
         if (burnPanelBtn != null) {
             burnPanelBtn.setText(pOff ? "点亮手机面板" : "熄灭手机面板");
             styleChip(burnPanelBtn, pOff);
-            burnPanelBtn.setAlpha(tvActive ? 1f : 0.45f);
+            burnPanelBtn.setAlpha(extOn ? 1f : 0.45f);
         }
         if (burnAutoBtn != null) {
             burnAutoBtn.setText("闲置自动黑幕：" + (autoBurnMin == 0 ? "关" : autoBurnMin + " 分钟"));
@@ -1731,6 +1916,7 @@ final class PhoneCastBar {
 
     private boolean mirrorOverlayTried;
     private int mirrorOverlayTriedExt = -1;
+    private long mirrorOverlayNextTryAt;
 
     private void ensureMirrorOverlay(CastState s) {
         boolean want = "mirror".equals(s.mode) && s.ext > 0;
@@ -1739,7 +1925,10 @@ final class PhoneCastBar {
             return;
         }
         if (mirrorView != null && mirrorExt == s.ext) return;
-        if (mirrorOverlayTried && mirrorOverlayTriedExt == s.ext) return;
+        if (mirrorOverlayTried && mirrorOverlayTriedExt == s.ext) {
+            if (android.os.SystemClock.uptimeMillis() < mirrorOverlayNextTryAt) return;
+            mirrorOverlayTried = false; // retry after a transient token/display failure
+        }
         removeMirrorOverlay();
         for (int pass = 0; pass < 2; pass++) {
             Context ctx = overlayCtx(service, s.ext, pass);
@@ -1774,6 +1963,7 @@ final class PhoneCastBar {
         }
         mirrorOverlayTried = true;
         mirrorOverlayTriedExt = s.ext;
+        mirrorOverlayNextTryAt = android.os.SystemClock.uptimeMillis() + 8000L;
         DexLog.step("cast", "mirror overlay unavailable on display " + s.ext
                 + " — LauncherActivity dispatch fallback handles input");
     }
@@ -1804,11 +1994,14 @@ final class PhoneCastBar {
         mirrorExt = -1;
         mirrorOverlayTried = false;
         mirrorOverlayTriedExt = -1;
+        mirrorOverlayNextTryAt = 0;
     }
 
     private static final class MirrorTouchView extends View {
         private final WmClient client;
         private boolean touching;
+        /** v20.25: this touch stream is interacting with the external mirror cast bar. */
+        private boolean barTouching;
 
         MirrorTouchView(Context ctx, WmClient client) {
             super(ctx);
@@ -1821,6 +2014,19 @@ final class PhoneCastBar {
         @Override
         public boolean onTouchEvent(MotionEvent ev) {
             int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (MirrorCastBar.handleExternalTouch(action, ev.getX(), ev.getY())) {
+                    barTouching = true;
+                    return true;
+                }
+                barTouching = false;
+            } else if (barTouching) {
+                MirrorCastBar.handleExternalTouch(action, ev.getX(), ev.getY());
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    barTouching = false;
+                }
+                return true;
+            }
             switch (action) {
                 case MotionEvent.ACTION_DOWN: {
                     int buttons = ev.getButtonState();
@@ -2108,6 +2314,8 @@ final class PhoneCastBar {
         int focus = -1, extTask = -1;
         int panel = 1;
         int rot = 0;
+        int auto = 0, lock = 0;
+        int phoneW = 0, phoneH = 0, phoneDpi = 0, phoneRot = 0, phoneOverride = 0;
         boolean mouse;
         String extPkg = "";
 
@@ -2139,6 +2347,13 @@ final class PhoneCastBar {
                         case "mouse": s.mouse = "1".equals(v); break;
                         case "panel": s.panel = Integer.parseInt(v); break;
                         case "rot": s.rot = Integer.parseInt(v); break;
+                        case "auto": s.auto = Integer.parseInt(v); break;
+                        case "lock": s.lock = Integer.parseInt(v); break;
+                        case "phoneW": s.phoneW = Integer.parseInt(v); break;
+                        case "phoneH": s.phoneH = Integer.parseInt(v); break;
+                        case "phoneDpi": s.phoneDpi = Integer.parseInt(v); break;
+                        case "phoneRot": s.phoneRot = Integer.parseInt(v); break;
+                        case "phoneOverride": s.phoneOverride = Integer.parseInt(v); break;
                         case "dest": {
                             String[] d = v.split(",");
                             if (d.length == 4) {

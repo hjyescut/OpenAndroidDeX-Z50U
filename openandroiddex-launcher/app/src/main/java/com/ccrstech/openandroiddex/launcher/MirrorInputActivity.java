@@ -34,6 +34,8 @@ public class MirrorInputActivity extends Activity {
     private boolean finishing;
     private boolean secondaryDown;
     private boolean tertiaryDown;
+    /** v20.25: this touch stream targets the external mirror cast bar (tab/panel). */
+    private boolean barTouching;
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -107,7 +109,24 @@ public class MirrorInputActivity extends Activity {
         if (wm == null) return true;
         float x = ev.getX();
         float y = ev.getY();
-        switch (ev.getActionMasked()) {
+        int action = ev.getActionMasked();
+        // v20.25: the external mirror cast bar (tab + 投屏中心 panel) is drawn by the
+        // launcher onto wmd root layers above the mirror; hit-test it here as well as in
+        // the accessibility overlay, so a missing overlay token can never swallow taps.
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (MirrorCastBar.handleExternalTouch(action, x, y)) {
+                barTouching = true;
+                return true;
+            }
+            barTouching = false;
+        } else if (barTouching) {
+            MirrorCastBar.handleExternalTouch(action, x, y);
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                barTouching = false;
+            }
+            return true;
+        }
+        switch (action) {
             case MotionEvent.ACTION_DOWN:
                 secondaryDown = (ev.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0;
                 tertiaryDown = (ev.getButtonState() & MotionEvent.BUTTON_TERTIARY) != 0;

@@ -411,6 +411,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** Taskbar drag-to-dock gesture state (raw screen coordinates). */
     private float tbDragDownX, tbDragDownY;
     private boolean tbDragMoved;
+    private boolean tbScrollCanScroll;
     private boolean taskbarOverlay = false;
     /** What added the taskbar's window, and so what moves and removes it. */
     private WindowManager taskbarWm;
@@ -4513,7 +4514,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setBaselineAligned(false);
-            row.addView(grip, new LinearLayout.LayoutParams(dp(16),
+            row.addView(grip, new LinearLayout.LayoutParams(dp(20),
                     ViewGroup.LayoutParams.MATCH_PARENT));
             // v20.20: drawer button at the leading edge — tucks the bar into the left edge.
             row.addView(buildTaskbarCollapseButton(), new LinearLayout.LayoutParams(dp(24),
@@ -4533,7 +4534,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             LinearLayout left = new LinearLayout(this);
             left.setOrientation(LinearLayout.HORIZONTAL);
             left.setGravity(Gravity.CENTER_VERTICAL);
-            left.addView(grip, new LinearLayout.LayoutParams(dp(14),
+            left.addView(grip, new LinearLayout.LayoutParams(dp(20),
                     ViewGroup.LayoutParams.MATCH_PARENT));
             // v20.20: drawer button at the leading edge — tucks the bar into the left edge.
             left.addView(buildTaskbarCollapseButton(), new LinearLayout.LayoutParams(dp(28),
@@ -4569,17 +4570,18 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
     // ── v20.20: taskbar drawer — tuck into the left edge, pull back from wmd's › handle ──
 
-    /** The small ‹ button at the taskbar's leading edge: slides the bar out to the left. */
+    /** The small drawer button at the taskbar's leading edge: slides the bar out to its dock edge. */
     private View buildTaskbarCollapseButton() {
+        boolean right = taskbarEdge == DexPrefs.EDGE_RIGHT;
         TextView b = new TextView(this);
-        b.setText("‹");
+        b.setText(right ? "›" : "‹");
         b.setTextColor(theme.textDim);
         b.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 17 : 19));
         b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         b.setGravity(Gravity.CENTER);
         b.setPadding(0, 0, 0, 0);
         b.setBackground(tapBackground(0x00000000, theme.hover, 8));
-        b.setContentDescription("收起任务栏（向左贴边）");
+        b.setContentDescription(right ? "收起任务栏（向右贴边）" : "收起任务栏（向左贴边）");
         b.setOnClickListener(v -> collapseTaskbar());
         return b;
     }
@@ -4593,8 +4595,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         };
         if (taskbarView != null && taskbarView.getWidth() > 0
                 && taskbarView.getParent() instanceof ViewGroup) {
+            float out = taskbarEdge == DexPrefs.EDGE_RIGHT
+                    ? taskbarView.getWidth() : -taskbarView.getWidth();
             taskbarView.animate()
-                    .translationX(-taskbarView.getWidth())
+                    .translationX(out)
                     .setDuration(200)
                     .setInterpolator(new android.view.animation.DecelerateInterpolator())
                     .withEndAction(done)
@@ -4626,7 +4630,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         taskbarView.post(() -> {
             int w = taskbarView.getWidth();
             if (w <= 0) return;
-            taskbarView.setTranslationX(-w);
+            taskbarView.setTranslationX(taskbarEdge == DexPrefs.EDGE_RIGHT ? w : -w);
             taskbarView.animate().translationX(0f)
                     .setDuration(200)
                     .setInterpolator(new android.view.animation.DecelerateInterpolator())
@@ -4797,6 +4801,70 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         });
     }
 
+    /**
+     * v20.25: the open-apps ScrollView fills most of a taskbar body, and used to swallow
+     * swipes that were meant to re-dock the bar. Watch its events: normal scrolling stays
+     * the child's, but a clearly outward drag (horizontal for the vertical rail, vertical
+     * for the horizontal bar) starts a taskbar drag and docks at the nearest edge on release.
+     */
+    private void attachTaskbarScrollDrag(View scroll, boolean verticalRail) {
+        scroll.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    tbDragDownX = ev.getRawX();
+                    tbDragDownY = ev.getRawY();
+                    tbDragMoved = false;
+                    // If the open-apps list actually needs scrolling along the rail, leave
+                    // gestures on that axis to it; otherwise (empty/short list) any drag on
+                    // the body re-docks the taskbar in any direction, not only outward.
+                    tbScrollCanScroll = verticalRail
+                            ? (v.canScrollVertically(-1) || v.canScrollVertically(1))
+                            : (v.canScrollHorizontally(-1) || v.canScrollHorizontally(1));
+                    return false; // let scroll/click handling work until we know it is a drag
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = ev.getRawX() - tbDragDownX;
+                    float dy = ev.getRawY() - tbDragDownY;
+                    if (!tbDragMoved) {
+                        float alongScroll = verticalRail ? dy : dx;
+                        float across = verticalRail ? dx : dy;
+                        if (tbScrollCanScroll && Math.abs(alongScroll) > dp(12)
+                                && Math.abs(alongScroll) > Math.abs(across) * 0.9f) {
+                            return false; // real scroll of the open-apps list
+                        }
+                        if (Math.hypot(dx, dy) > dp(18)) tbDragMoved = true;
+                    }
+                    if (tbDragMoved) {
+                        if (taskbarView != null) taskbarView.setAlpha(0.82f);
+                        return true;
+                    }
+                    return false;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL: {
+                    boolean moved = tbDragMoved;
+                    tbDragMoved = false;
+                    if (taskbarView != null) taskbarView.setAlpha(1f);
+                    if (moved) {
+                        try {
+                            MotionEvent cancel = MotionEvent.obtain(ev);
+                            cancel.setAction(MotionEvent.ACTION_CANCEL);
+                            v.onTouchEvent(cancel);
+                            cancel.recycle();
+                        } catch (Throwable ignored) {
+                        }
+                        if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
+                            dockTaskbarAt(nearestTaskbarEdge(ev.getRawX(), ev.getRawY()));
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                default:
+                    return false;
+            }
+        });
+    }
+
     /** Screen edge nearest to the pointer release, from the desktop root's bounds. */
     private int nearestTaskbarEdge(float rawX, float rawY) {
         if (rootFrame == null) return taskbarEdge;
@@ -4845,7 +4913,10 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         rail.setPadding(0, 0, 0, 0);
 
         rail.addView(buildTaskbarGrip(true), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(18)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(26)));
+        // v20.25: the vertical rail had no drawer button at all — tuck it into its dock edge.
+        rail.addView(buildTaskbarCollapseButton(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(32)));
 
         // Navigation (top)
         LinearLayout nav = new LinearLayout(this);
@@ -4897,6 +4968,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
         ScrollView scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
+        attachTaskbarScrollDrag(scroll, true);
         openAppsRow = new LinearLayout(this);
         openAppsRow.setOrientation(LinearLayout.VERTICAL);
         openAppsRow.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -5004,6 +5076,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         }
         rail.addView(tray, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // second, touch-friendly drag grip at the other end of the vertical rail
+        rail.addView(buildTaskbarGrip(true), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(24)));
 
         rail.setBackground(theme.surface(theme.bar(), 0f));
         rail.setElevation(theme.perf ? 0f : dp(8));
@@ -5179,6 +5254,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
         HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setHorizontalScrollBarEnabled(false);
+        attachTaskbarScrollDrag(scroll, false);
         openAppsRow = new LinearLayout(this);
         openAppsRow.setOrientation(LinearLayout.HORIZONTAL);
         openAppsRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -5251,6 +5327,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
         HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setHorizontalScrollBarEnabled(false);
+        attachTaskbarScrollDrag(scroll, false);
         openAppsRow = new LinearLayout(this);
         openAppsRow.setOrientation(LinearLayout.HORIZONTAL);
         openAppsRow.setGravity(Gravity.CENTER_VERTICAL);

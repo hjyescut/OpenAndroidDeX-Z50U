@@ -143,6 +143,8 @@ public final class WmDaemon {
         WindowChrome.init();
         AppKeepAlive.init();
         Screen.recoverManual();
+        PhoneDisplay.recover();   // v20.25: restore a phone display size/dpi left by mirror adaptation
+        MirrorOrientation.start(DisplayMirror::onPhoneGravityQuarter);
         try {
             ServerSocket server = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
             System.out.println("wmd listening on 127.0.0.1:" + port + " uid=" + Wm.uid());
@@ -968,6 +970,9 @@ public final class WmDaemon {
                 boolean on = !"0".equals(a[1]);
                 Screen.power(on);
                 Screen.manualOff(!on);
+                // v20.25: lighting the phone panel means using the phone again — put its
+                // normal logical size/density back if mirror adaptation changed them.
+                if (on) PhoneDisplay.restoreAll();
                 out.println("OK");
                 return;
             }
@@ -1466,6 +1471,7 @@ public final class WmDaemon {
                 int trotExt = DisplayMirror.externalId();
                 if (trotExt < 0) { out.println("ERR no external display"); return; }
                 String tv = a[1].toLowerCase();
+                DisplayMirror.noteManualTvRot();   // v20.25: a manual angle stops auto-follow
                 if ("free".equals(tv)) {
                     DisplayMirror.saveTvRot(-1);
                     WmDaemon.sh("wm user-rotation -d " + trotExt + " free");
@@ -1480,6 +1486,71 @@ public final class WmDaemon {
                     WmDaemon.sh("wm user-rotation -d " + trotExt + " lock " + rot);
                     out.println("OK " + (rot * 90));
                 }
+                return;
+            }
+
+            case "ROTAUTO": {
+                if (a.length < 2) { out.println("ERR usage: ROTAUTO 0|1"); return; }
+                DisplayMirror.setTvRotAuto(!"0".equals(a[1]));
+                out.println("OK auto=" + (DisplayMirror.isTvRotAuto() ? 1 : 0)
+                        + " lock=" + (DisplayMirror.isTvRotLock() ? 1 : 0));
+                return;
+            }
+
+            case "ROTLOCK": {
+                if (a.length < 2) { out.println("ERR usage: ROTLOCK 0|1"); return; }
+                DisplayMirror.setTvRotLock(!"0".equals(a[1]));
+                out.println("OK auto=" + (DisplayMirror.isTvRotAuto() ? 1 : 0)
+                        + " lock=" + (DisplayMirror.isTvRotLock() ? 1 : 0));
+                return;
+            }
+
+            case "PHONESIZE": {
+                // v20.25: PHONESIZE <w> <h> (<=0 restores the original phone display size)
+                if (a.length < 3) { out.println("ERR usage: PHONESIZE <w> <h>"); return; }
+                out.println(PhoneDisplay.setSize(i(a, 1), i(a, 2)));
+                return;
+            }
+
+            case "PHONEDPI": {
+                // v20.25: PHONEDPI <dpi> (<=0 restores the original phone display density)
+                if (a.length < 2) { out.println("ERR usage: PHONEDPI <dpi>"); return; }
+                out.println(PhoneDisplay.setDpi(i(a, 1)));
+                return;
+            }
+
+            case "PHONERESET": {
+                out.println(PhoneDisplay.restoreAll());
+                return;
+            }
+
+            case "ORIENT": {
+                // debug/test hook: feed a gravity angle to the mirror auto-rotate policy
+                if (a.length < 2) { out.println("ERR usage: ORIENT <0|90|180|270>"); return; }
+                MirrorOrientation.injectDegrees(i(a, 1));
+                out.println("OK");
+                return;
+            }
+
+            case "MIRRORBAR": {
+                // MIRRORBAR <slot 0 tab|1 panel|2 all> <x> <y> <w> <h> <base64 png|" -">
+                if (a.length < 2) { out.println("ERR usage: MIRRORBAR <slot> ..."); return; }
+                int slot = i(a, 1);
+                if (slot == 2) {
+                    out.println(DisplayMirror.setMirrorBarImage(2, 0, 0, 0, 0, null));
+                    return;
+                }
+                if (a.length < 7) {
+                    // slot 0/1 with 0 0 0 0 - still clears via b64 "-"
+                    if (a.length == 6 && "-".equals(a[5])) {
+                        out.println(DisplayMirror.setMirrorBarImage(slot, 0, 0, 0, 0, "-"));
+                    } else {
+                        out.println("ERR usage: MIRRORBAR <slot> <x> <y> <w> <h> <png|->");
+                    }
+                    return;
+                }
+                out.println(DisplayMirror.setMirrorBarImage(slot, i(a, 2), i(a, 3),
+                        i(a, 4), i(a, 5), a[6]));
                 return;
             }
 

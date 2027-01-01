@@ -279,6 +279,17 @@ final class DisplayMirror {
                         .append(" stack=").append(d.layerStack);
             }
             b.append(" rot=").append(tvRotDegrees());
+            b.append(" auto=").append(isTvRotAuto() ? 1 : 0);
+            b.append(" lock=").append(isTvRotLock() ? 1 : 0);
+            try {
+                PhoneScreen ps = PhoneScreen.now();
+                b.append(" phoneW=").append(ps.width)
+                        .append(" phoneH=").append(ps.height)
+                        .append(" phoneDpi=").append(ps.dpi)
+                        .append(" phoneRot=").append(ps.rot);
+            } catch (Throwable ignored) {
+            }
+            b.append(" phoneOverride=").append(PhoneDisplay.active() ? 1 : 0);
             b.append(" dest=").append(dest.left).append(',').append(dest.top).append(',')
                     .append(dest.right).append(',').append(dest.bottom);
             b.append(" dstate=").append(stateName(dispState))
@@ -570,6 +581,17 @@ final class DisplayMirror {
         shown = false;
     }
 
+    /** v20.25: launcher-rendered cast bar images above the mirror layer (see MirrorBarOverlay). */
+    static String setMirrorBarImage(int slot, int x, int y, int w, int h, String b64) {
+        if (slot == 2) {
+            MirrorBarOverlay.clear();
+            return "OK";
+        }
+        Ext d = external();
+        if (d == null) return "ERR no external display";
+        return MirrorBarOverlay.set(slot, d.layerStack, x, y, w, h, b64);
+    }
+
     private static void setLayerVisible(boolean on) {
         if (layer == null || shown == on) return;
         SurfaceControl.Transaction t = new SurfaceControl.Transaction();
@@ -600,7 +622,7 @@ final class DisplayMirror {
     }
 
     private static void startPicture(Ext d, PhoneScreen ps) {
-        if (layer == null || layerW != d.pw || layerH != d.ph || layerStack != d.layerStack) {
+        if (layer == null || layerW != d.w || layerH != d.h || layerStack != d.layerStack) {
             makeLayer(d);
         }
         dest.set(fitRect(ps.width, ps.height, layerW, layerH));
@@ -635,6 +657,7 @@ final class DisplayMirror {
                 stopPicture();
                 baseW = baseH = 0;
                 activeExt = null;
+                PhoneDisplay.restoreAll();
                 return "ERR no external display; mode=" + mode;
             }
             if (dispState != DS_READY || readyDisplayId != d.id) {
@@ -654,6 +677,9 @@ final class DisplayMirror {
                 startPicture(d, ps);
                 activeExt = d;
                 mode = "mirror";
+                // v20.25: if "follow phone gravity" is enabled (and not locked), pick the
+                // external rotation matching the phone's attitude right away.
+                applyAutoRotationLocked(false);
                 WmDaemon.sh("am start --user 0 --display " + d.id + " -n "
                         + WmDaemon.LAUNCHER + "/" + WmDaemon.LAUNCHER + ".MirrorInputActivity");
                 // v20.11: video去黑边 also works over the mirror picture.
@@ -668,10 +694,13 @@ final class DisplayMirror {
             }
             // TV: reveal the desktop we already keep behind the mirror layer.
             stopPicture();
+            MirrorBarOverlay.clear();
             // v20.11: the mirror crop is a display projection over the mirror picture; drop it.
             if (videoCropActive || !videoCrop.isEmpty()) clearVideoCropLocked(d);
             mode = "tv";
             activeExt = d;
+            // v20.25: phone-display size/dpi adaptation is mirror-only; restore on leaving.
+            PhoneDisplay.restoreAll();
             return stateLine();
         }
     }
@@ -896,6 +925,113 @@ final class DisplayMirror {
             WmDaemon.sh("wm user-rotation -d " + d.id + " lock " + saved);
         } catch (Throwable t) {
             System.out.println("tvrot: re-apply failed " + t);
+        }
+    }
+
+    // ── v20.25: mirror-mode rotation policy (follow phone gravity / rotation lock) ──
+
+    private static final String TVROT_PREFS_FILE = "/data/local/tmp/oadx-tvrot-prefs";
+    private static boolean tvRotAuto, tvRotLock, tvRotPrefsLoaded;
+    private static volatile int lastGravityQuarter = -1;
+
+    private static synchronized void loadTvRotPrefs() {
+        if (tvRotPrefsLoaded) return;
+        tvRotPrefsLoaded = true;
+        try {
+            java.io.File f = new java.io.File(TVROT_PREFS_FILE);
+            if (!f.exists()) return;
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f));
+            String line = r.readLine();
+            r.close();
+            if (line == null) return;
+            String[] p = line.trim().split("\\s+");
+            if (p.length >= 1) tvRotAuto = "1".equals(p[0]);
+            if (p.length >= 2) tvRotLock = "1".equals(p[1]);
+            if (tvRotLock) tvRotAuto = false;
+        } catch (Throwable ignored) {
+        }
+        System.out.println("tvrot: prefs auto=" + (tvRotAuto ? 1 : 0) + " lock=" + (tvRotLock ? 1 : 0));
+        System.out.flush();
+    }
+
+    private static synchronized void saveTvRotPrefs() {
+        try {
+            java.io.File f = new java.io.File(TVROT_PREFS_FILE);
+            java.io.FileOutputStream o = new java.io.FileOutputStream(f, false);
+            o.write(((tvRotAuto ? "1" : "0") + " " + (tvRotLock ? "1" : "0")).getBytes("US-ASCII"));
+            o.close();
+        } catch (Throwable t) {
+            System.out.println("tvrot: prefs save failed " + t);
+        }
+    }
+
+    static boolean isTvRotAuto() {
+        loadTvRotPrefs();
+        return tvRotAuto;
+    }
+
+    static boolean isTvRotLock() {
+        loadTvRotPrefs();
+        return tvRotLock;
+    }
+
+    static synchronized void setTvRotAuto(boolean on) {
+        loadTvRotPrefs();
+        tvRotAuto = on;
+        if (on) tvRotLock = false;
+        saveTvRotPrefs();
+        System.out.println("tvrot: auto=" + (tvRotAuto ? 1 : 0) + " lock=" + (tvRotLock ? 1 : 0));
+        System.out.flush();
+        if (on) applyAutoRotationLocked(true);
+    }
+
+    static synchronized void setTvRotLock(boolean on) {
+        loadTvRotPrefs();
+        tvRotLock = on;
+        if (on) tvRotAuto = false;
+        saveTvRotPrefs();
+        System.out.println("tvrot: auto=" + (tvRotAuto ? 1 : 0) + " lock=" + (tvRotLock ? 1 : 0));
+        System.out.flush();
+    }
+
+    /** A manual TVROT command from a UI chip: stop auto so the chosen angle sticks. */
+    static synchronized void noteManualTvRot() {
+        loadTvRotPrefs();
+        if (!tvRotAuto) return;
+        tvRotAuto = false;
+        saveTvRotPrefs();
+    }
+
+    /** Map the phone's gravity quarter to an external rotation matching its orientation. */
+    private static void applyAutoRotationLocked(boolean force) {
+        if (!"mirror".equals(mode)) return;
+        loadTvRotPrefs();
+        if (!tvRotAuto || tvRotLock) return;
+        int q = lastGravityQuarter;
+        if (q < 0) q = MirrorOrientation.lastQuarter();
+        if (q < 0) {
+            try {
+                q = PhoneScreen.now().rot & 3;
+            } catch (Throwable ignored) {
+                q = 0;
+            }
+        }
+        int rot = (1 - (q & 3)) & 3;
+        if (!force && rot == tvRotDegrees()) return;
+        Ext d = external();
+        int ext = d != null ? d.id : -1;
+        saveTvRot(rot);
+        System.out.println("mirror auto-rot: phone quarter=" + q + " -> external "
+                + (rot * 90) + "deg");
+        System.out.flush();
+        if (ext > 0) WmDaemon.sh("wm user-rotation -d " + ext + " lock " + rot);
+    }
+
+    /** Called from the accelerometer listener thread on a stable quarter change. */
+    static void onPhoneGravityQuarter(int quarter) {
+        synchronized (LOCK) {
+            lastGravityQuarter = quarter & 3;
+            applyAutoRotationLocked(false);
         }
     }
 
@@ -1733,6 +1869,8 @@ final class DisplayMirror {
                     hasFullscreenHint = false;
                     lastProjectionResetFor = -1;
                     MouseRouter.stop();
+                    PhoneDisplay.restoreAll();
+                    MirrorBarOverlay.clear();
                     return;
                 }
                 String sd = sig(d);
@@ -1750,6 +1888,8 @@ final class DisplayMirror {
                     hasFullscreenHint = false;
                     lastProjectionResetFor = -1;
                     dispState = DS_NONE;
+                    PhoneDisplay.restoreAll();
+                    MirrorBarOverlay.clear();
                     dispGen++;
                     dispStateSince = now;
                     readyDisplayId = -1;
