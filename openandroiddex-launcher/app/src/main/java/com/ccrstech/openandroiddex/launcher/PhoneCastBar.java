@@ -173,7 +173,7 @@ final class PhoneCastBar {
     // root fix for the "enlarged blue block after burn-in shade wakes" bug: ensureHandle()
     // used to run styleHandleForEdge() while the old handleCollapsed flag was still true,
     // painting the blue/empty collapsed style onto a freshly created 26x92dp window.
-    private static final int HANDLE_W_DP = 16, HANDLE_H_DP = 60;
+    private static final int HANDLE_W_DP = 18, HANDLE_H_DP = 78;
     private static final int STRIP_W_DP = 7, STRIP_H_DP = 52; // legacy sizes (unused)
     private int handleEdge = 1;              // 0 = left edge, 1 = right edge
     private float handleYFrac = 0.42f;
@@ -385,12 +385,16 @@ final class PhoneCastBar {
      */
     private void styleHandleForEdge() {
         if (handle == null) return;
-        handle.setText(handleEdge == 0 ? "›" : "‹");
+        // v20.21: aligned with the Z50U's own 灵犀边栏 handle observed on device — a plain
+        // translucent rounded tab flush with the screen edge (no text/glyph), ~14x78dp
+        // visible; only the colour differs (OAD blue instead of the system's white-grey) so
+        // the two never look like the same control.
+        handle.setText("");
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setColor(0xCC2F6FED);
-        bg.setStroke(dp(1), 0x66FFFFFF);
-        float r = dp(10);
+        bg.setColor(0xB32F6FED);
+        bg.setStroke(dp(1), 0x33FFFFFF);
+        float r = dp(9);
         if (handleEdge == 0) bg.setCornerRadii(new float[]{0, 0, r, r, r, r, 0, 0});
         else bg.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
         handle.setBackground(bg);
@@ -626,6 +630,11 @@ final class PhoneCastBar {
             lp.setTitle("OAD Cast Menu");
             root.onTouch = this::armMenuAutoHide;
             phoneWm.addView(root, lp);
+            // v20.21: quick slide-in from the docked edge (灵犀边栏-style sidebar feel)
+            root.setTranslationX(handleEdge == 0 ? -dp(36) : dp(36));
+            root.animate().translationX(0f).setDuration(160)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                    .start();
             menuRoot = root;
             armMenuAutoHide();
             idleSince = 0;
