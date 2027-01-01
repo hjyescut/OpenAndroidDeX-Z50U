@@ -173,8 +173,12 @@ final class PhoneCastBar {
     // root fix for the "enlarged blue block after burn-in shade wakes" bug: ensureHandle()
     // used to run styleHandleForEdge() while the old handleCollapsed flag was still true,
     // painting the blue/empty collapsed style onto a freshly created 26x92dp window.
-    private static final int HANDLE_W_DP = 18, HANDLE_H_DP = 78;
-    private static final int STRIP_W_DP = 7, STRIP_H_DP = 52; // legacy sizes (unused)
+    // v20.22: restored the two-state drawer — collapsed slim strip (7x52dp, plain OAD-blue)
+    // and the pulled-out tab (26x92dp, shows the "▶ 投屏"/"◀ 投屏" arrow + label); 3 s idle
+    // folds it back into the strip. The v20.19/v20.20 "enlarged blue block after burn-in
+    // shade wakes" bug stays fixed: ensureHandle() resets handleCollapsed BEFORE styling.
+    private static final int HANDLE_W_DP = 26, HANDLE_H_DP = 92;
+    private static final int STRIP_W_DP = 7, STRIP_H_DP = 52;
     private int handleEdge = 1;              // 0 = left edge, 1 = right edge
     private float handleYFrac = 0.42f;
     private boolean tabUserPlaced;
@@ -189,8 +193,10 @@ final class PhoneCastBar {
         hideMenu();
         armHandleIdle();
     };
-    /** v20.20: the handle is always the slim capsule; idle folds nothing. */
-    private final Runnable handleIdle = () -> { };
+    /** v20.22: 3 s without a touch (and no open menu) folds the tab back into the edge strip. */
+    private final Runnable handleIdle = () -> {
+        if (quickRoot == null && menuRoot == null) setHandleCollapsed(true);
+    };
     private LinearLayout resDrop;
     private LinearLayout dpiDrop;
     private final List<TextView> resChips = new ArrayList<>();
@@ -292,8 +298,8 @@ final class PhoneCastBar {
             handleAnim.cancel();
             handleAnim = null;
         }
-        int w = dp(HANDLE_W_DP);
-        int h = dp(HANDLE_H_DP);
+        int w = handleCollapsed ? dp(STRIP_W_DP) : dp(HANDLE_W_DP);
+        int h = handleCollapsed ? dp(STRIP_H_DP) : dp(HANDLE_H_DP);
         handleLp.width = w;
         handleLp.height = h;
         handleLp.x = handleEdge == 0 ? 0 : Math.max(0, screenW - w);
@@ -322,12 +328,13 @@ final class PhoneCastBar {
             removeHandleViewsOnly();
             handle = new TextView(phoneCtx);
             handle.setTextColor(TEXT);
-            handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+            handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             handle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
             handle.setGravity(Gravity.CENTER);
+            handle.setLineSpacing(dp(1), 1f);
             handle.setPadding(0, 0, 0, 0);
             handle.setElevation(dp(6));
-            handle.setAlpha(0.96f);
+            handle.setAlpha(0.97f);
             styleHandleForEdge();
             handle.setOnTouchListener((v, ev) -> onHandleTouch(ev));
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
@@ -385,16 +392,17 @@ final class PhoneCastBar {
      */
     private void styleHandleForEdge() {
         if (handle == null) return;
-        // v20.21: aligned with the Z50U's own 灵犀边栏 handle observed on device — a plain
-        // translucent rounded tab flush with the screen edge (no text/glyph), ~14x78dp
-        // visible; only the colour differs (OAD blue instead of the system's white-grey) so
-        // the two never look like the same control.
-        handle.setText("");
+        // v20.22: restored drawer look — collapsed is a plain 7x52dp semi-transparent
+        // OAD-blue strip (no text); pulled out is the 26x92dp "▶ 投屏" / "◀ 投屏" tab with
+        // arrow + vertical label. OAD blue (translucent) distinguishes it from the system
+        // 灵犀边栏's grey pill; its rounded side and arrow follow the docked edge.
+        handle.setText(handleCollapsed ? "" : (handleEdge == 0 ? "▶\n投\n屏" : "◀\n投\n屏"));
+        handle.setPadding(0, handleCollapsed ? 0 : dp(4), 0, handleCollapsed ? 0 : dp(4));
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setColor(0xB32F6FED);
-        bg.setStroke(dp(1), 0x33FFFFFF);
-        float r = dp(9);
+        bg.setColor(handleCollapsed ? 0xCC2F6FED : 0xE62F6FED);
+        bg.setStroke(dp(1), handleCollapsed ? 0x33FFFFFF : 0x80FFFFFF);
+        float r = dp(handleCollapsed ? 4 : 12);
         if (handleEdge == 0) bg.setCornerRadii(new float[]{0, 0, r, r, r, r, 0, 0});
         else bg.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
         handle.setBackground(bg);
@@ -419,11 +427,6 @@ final class PhoneCastBar {
      * so it reads as a drawer sliding out of it.
      */
     private void setHandleCollapsed(boolean collapsed) {
-        // v20.20: single-state handle — kept as a no-op for old call sites.
-        return;
-    }
-
-    private void setHandleCollapsedLegacy(boolean collapsed) {
         if (handle == null || handleLp == null || phoneWm == null) return;
         if (handleCollapsed == collapsed && handleAnim == null) return;
         handleCollapsed = collapsed;
@@ -501,9 +504,13 @@ final class PhoneCastBar {
                     hideMenu();
                 } else if (quickRoot != null) {
                     hideQuickMenu();
+                } else if (handleCollapsed) {
+                    // v20.22: drawer — tapping the slim strip pulls out the 「▶ 投屏」 tab
+                    // (arrow + label); 3 s idle folds it back into the strip, the next tap
+                    // opens the 投屏中心 panel.
+                    setHandleCollapsed(false);
+                    armHandleIdle();
                 } else {
-                    // v20.20: 灵犀边栏 style — tapping the edge handle opens the 投屏中心 panel
-                    // in one step (was strip → tab → quick menu → 更多设置 → panel).
                     showMenu();
                 }
                 return true;
