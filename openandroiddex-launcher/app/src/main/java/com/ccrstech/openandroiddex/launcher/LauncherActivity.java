@@ -440,13 +440,133 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private PopupWindow mediaPopup;
     /** Z50U: tray sound flyout — output switch + volume sliders. */
     private PopupWindow audioPopup;
-    /** Z50U v20: taskbar layout flyout (side-by-side / stacked / grid / cascade). */
+    /** v20.27: Douyin-style upright volume HUD shown at the screen edge while sliding. */
+    private PopupWindow volumeHudPopup;
+    private VolumeHudView volumeHudView;
+    private int volumeHudStream = AudioManager.STREAM_MUSIC;
+    private VolumeSliderView volumeHudPeer;
+    private long volumeHudTouchedAt;
+    private final Runnable volumeHudHide = () -> {
+        if (volumeHudPopup != null && volumeHudPopup.isShowing()
+                && SystemClock.uptimeMillis() - volumeHudTouchedAt >= 1400L) {
+            hideVolumeHud();
+        }
+    };
+    /** v20.27: 网络连接 flyout (Wi-Fi scan/connect through wmd's root wifi backend). */
+    private PopupWindow networkPopup;
+    private LinearLayout netPanel;
+    private TextView netStatusView;
+    private TextView netWifiToggle;
+    private TextView netPwdTitle;
+    private LinearLayout netListView;
+    private boolean netWifiOn;
+    private LinearLayout netPwdBox;
+    private EditText netPassEdit;
+    private String netPwdSsid = "";
+    private String netPwdSec = "wpa2";
+    private int netRefreshSeq;
+    private boolean netBusy;
+    /** v20.27: taskbar layout flyout (yes this comment sits beside the network fields). */
     private PopupWindow layoutPopup;
+    /** v20.27: packages with running tasks / processes on the phone display (taskbar icons). */
+    private final LinkedHashSet<String> phonePkgs = new LinkedHashSet<>();
+    /** Subset of phonePkgs that actually holds a task on display 0 (not just a live process). */
+    private final LinkedHashSet<String> phoneTaskPkgs = new LinkedHashSet<>();
+    /**
+     * v20.28: taskbar icons temporarily hidden from the long-press menu ("临时隐藏").
+     * Memory only; a package drops out of the set as soon as it is closed & reopened (or the
+     * desktop restarts), so the icon returns on the next run — always-on background apps
+     * can be decluttered without closing them.
+     */
+    private final LinkedHashSet<String> tempHiddenPkgs = new LinkedHashSet<>();
+    private final Runnable phoneAppPoll = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed() || onPhone()) return;
+            if (qsWm == null) qsWm = new WmClient();
+            final WmClient client = qsWm;
+            final int disp = displayId();
+            final String imePkg = defaultImePkg();
+            client.post(() -> {
+                final List<WmClient.Task> extTasks = client.list(disp);
+                final List<WmClient.PhoneApp> apps = client.phoneApps();
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    // Keep the external running set converged even if CaptionService's first
+                    // ACTION_RUNNING broadcast raced the activity's receiver registration.
+                    if (extTasks != null) {
+                        LinkedHashSet<String> nextRun = new LinkedHashSet<>();
+                        for (WmClient.Task t : extTasks) {
+                            if (!t.visible) continue;
+                            String p = t.pkg == null ? "" : t.pkg;
+                            if (p.isEmpty() || "?".equals(p)) continue;
+                            if (p.equals(getPackageName())) continue;
+                            nextRun.add(p);
+                        }
+                        nextRun.addAll(minimisedPkgs);
+                        if (!nextRun.equals(runningPkgs)) {
+                            runningPkgs.clear();
+                            runningPkgs.addAll(nextRun);
+                            refreshOpenApps();
+                        }
+                    }                    if (apps == null) return;
+                    LinkedHashSet<String> next = new LinkedHashSet<>();
+                    LinkedHashSet<String> nextTasks = new LinkedHashSet<>();
+                    for (WmClient.PhoneApp a : apps) {
+                        if (a.pkg == null || a.pkg.isEmpty()) continue;
+                        if (a.pkg.equals(imePkg)) continue;
+                        if (isSystemApp(a.pkg)) continue;
+                        if (findByPackage(a.pkg) == null) continue;
+                        next.add(a.pkg);
+                        if (a.taskId > 0) nextTasks.add(a.pkg);
+                    }
+                    if (!next.equals(phonePkgs) || !nextTasks.equals(phoneTaskPkgs)) {
+                        phonePkgs.clear();
+                        phonePkgs.addAll(next);
+                        phoneTaskPkgs.clear();
+                        phoneTaskPkgs.addAll(nextTasks);
+                        refreshOpenApps();
+                    }
+                    // v20.28: a temporarily hidden taskbar icon returns once its app closes
+                    // (no longer in running or phone sets), so "hidden once" is never sticky.
+                    if (!tempHiddenPkgs.isEmpty()) {
+                        boolean changed = false;
+                        java.util.Iterator<String> it = tempHiddenPkgs.iterator();
+                        while (it.hasNext()) {
+                            String p = it.next();
+                            if (!runningPkgs.contains(p) && !phonePkgs.contains(p)) {
+                                it.remove();
+                                changed = true;
+                            }
+                        }
+                        if (changed) refreshOpenApps();
+                    }
+                });
+            });
+            handler.postDelayed(this, 3000L);
+        }
+    };
+
+    /** v20.27: the active IME package is never shown as a phone-side background app. */
+    private String defaultImePkg() {
+        try {
+            String ime = Settings.Secure.getString(getContentResolver(),
+                    Settings.Secure.DEFAULT_INPUT_METHOD);
+            if (ime != null) {
+                int slash = ime.indexOf('/');
+                if (slash > 0) return ime.substring(0, slash);
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
     /** v20.20: desktop 投屏中心 flyout — same cast/display controls as the phone cast bar. */
     private PopupWindow castCenterPopup;
     private PhoneCastBar.CastState ccState;
     private TextView[] ccRotChips = new TextView[4];
     private TextView ccStatus, ccModeTv, ccModeMirror, ccFitBtn, ccResBtn, ccDpiBtn;
+    private TextView ccTouchAssist;
+    private TextView ccMirrorWin;
     private TextView ccBurnShade, ccPanelBtn, ccAutoBtn, ccFocusPhone, ccFocusExt;
     private TextView ccPhoneLabel, ccExtLabel, ccCastBtn;
     private TextView ccAudioNow;
@@ -1444,12 +1564,17 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     protected void onStart() {
         super.onStart();
         handler.post(perfTick);
+        handler.removeCallbacks(phoneAppPoll);
+        handler.postDelayed(phoneAppPoll, 1200L);
+        OadGuard.resumeIfEnabled(this);
+        TouchAssist.syncToWmd(this);
     }
 
     @Override
     protected void onStop() {
         super.onStop();
         handler.removeCallbacks(perfTick);
+        handler.removeCallbacks(phoneAppPoll);
     }
 
     @Override
@@ -4503,6 +4628,95 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      * expressible, and gives the middle one all the slack — so the open-apps
      * strip is what shrinks and scrolls, and the tray keeps its full width.
      */
+    /**
+     * v20.28: wide-screen taskbar container — left cluster at the edge, tray at the
+     * right edge, and the Apps/open-apps cluster in between. The cluster stays centred
+     * while it fits and slides LEFT (and scrolls its strip) once the open apps would
+     * otherwise run into the tray — the Windows-11-style behaviour, no more overlapping
+     * icons when many windows are open.
+     */
+    private static final class TaskbarBar extends FrameLayout {
+        View left, center, tray;
+        int gap;
+
+        TaskbarBar(Context c, int gap) {
+            super(c);
+            this.gap = gap;
+            setWillNotDraw(true);
+        }
+
+        @Override
+        protected void onMeasure(int wSpec, int hSpec) {
+            int w = MeasureSpec.getSize(wSpec);
+            int h = MeasureSpec.getSize(hSpec);
+            int leftW = 0, trayW = 0;
+            if (left != null) {
+                left.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.AT_MOST),
+                        MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
+                leftW = left.getMeasuredWidth();
+            }
+            if (tray != null) {
+                tray.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.AT_MOST),
+                        MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
+                trayW = tray.getMeasuredWidth();
+            }
+            int avail = Math.max(1, w - leftW - trayW - 2 * gap);
+            if (center != null) {
+                center.measure(MeasureSpec.makeMeasureSpec(avail, MeasureSpec.AT_MOST),
+                        MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
+            }
+            setMeasuredDimension(w, h);
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int w = r - l, h = b - t;
+            if (left != null) {
+                int lh = left.getMeasuredHeight();
+                int ly = Math.max(0, (h - lh) / 2);
+                left.layout(0, ly, left.getMeasuredWidth(), ly + lh);
+            }
+            if (tray != null) {
+                int tw = tray.getMeasuredWidth();
+                int th = tray.getMeasuredHeight();
+                int ty = Math.max(0, (h - th) / 2);
+                tray.layout(w - tw, ty, w, ty + th);
+            }
+            if (center != null) {
+                int cw = center.getMeasuredWidth();
+                int ch = center.getMeasuredHeight();
+                int leftW = left == null ? 0 : left.getMeasuredWidth();
+                int trayW = tray == null ? 0 : tray.getMeasuredWidth();
+                int spanLeft = leftW + gap;
+                int spanRight = w - trayW - gap;
+                int span = Math.max(0, spanRight - spanLeft);
+                int want = (w - cw) / 2;                 // true screen-centred when it fits
+                int maxX = Math.max(spanLeft, spanRight - cw);
+                int x = cw >= span ? spanLeft : Math.max(spanLeft, Math.min(want, maxX));
+                int y = Math.max(0, (h - ch) / 2);
+                center.layout(x, y, x + cw, y + ch);
+            }
+        }
+    }
+
+    /** v20.28: a HorizontalScrollView that never measures wider than its AT_MOST spec. */
+    private static final class TaskbarScrollView extends HorizontalScrollView {
+        TaskbarScrollView(Context c) {
+            super(c);
+            setHorizontalScrollBarEnabled(false);
+        }
+
+        @Override
+        protected void onMeasure(int wSpec, int hSpec) {
+            super.onMeasure(wSpec, hSpec);
+            int mode = MeasureSpec.getMode(wSpec);
+            int max = MeasureSpec.getSize(wSpec);
+            if (mode != MeasureSpec.UNSPECIFIED && getMeasuredWidth() > max) {
+                setMeasuredDimension(max, getMeasuredHeight());
+            }
+        }
+    }
+
     private View buildTaskbar() {
         if (onPhone()) return buildPhoneDock();
         if (taskbarVertical) return buildVerticalTaskbar();
@@ -4533,7 +4747,9 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                     ViewGroup.LayoutParams.MATCH_PARENT));
             bar = row;
         } else {
-            FrameLayout frame = new FrameLayout(this);
+            // v20.28: bounded middle cluster — centred when it fits, slides left and scrolls
+            // instead of overlapping the tray when many windows/apps are open.
+            TaskbarBar frame = new TaskbarBar(this, dp(8));
             LinearLayout left = new LinearLayout(this);
             left.setOrientation(LinearLayout.HORIZONTAL);
             left.setGravity(Gravity.CENTER_VERTICAL);
@@ -4542,20 +4758,18 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             // v20.20: drawer button at the leading edge — tucks the bar into the left edge.
             left.addView(buildTaskbarCollapseButton(), new LinearLayout.LayoutParams(dp(28),
                     ViewGroup.LayoutParams.MATCH_PARENT));
+            left.addView(nav, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            frame.left = left;
+            frame.center = apps;
+            frame.tray = tray;
             frame.addView(left, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
-                    Gravity.START | Gravity.CENTER_VERTICAL));
-            FrameLayout.LayoutParams navLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
-                    Gravity.START | Gravity.CENTER_VERTICAL);
-            navLp.leftMargin = dp(42);
-            frame.addView(nav, navLp);
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
             frame.addView(apps, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
-                    Gravity.CENTER));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
             frame.addView(tray, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
-                    Gravity.END | Gravity.CENTER_VERTICAL));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
             bar = frame;
         }
 
@@ -4653,7 +4867,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         grip.setPadding(0, 0, 0, 0);
         grip.setContentDescription("拖动任务栏到屏幕其他边缘");
         grip.setBackground(tapBackground(0x00000000, theme.hover, 8));
-        attachTaskbarDrag(grip);
+        attachTaskbarDrag(grip, true);
         return grip;
     }
 
@@ -4775,6 +4989,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
     /** Drag a grip or empty taskbar area; release near the closest edge to dock there. */
     private void attachTaskbarDrag(View handle) {
+        attachTaskbarDrag(handle, false);
+    }
+
+    /** v20.29: grip tap (no drag) shows what the ⋮ handle is for. */
+    private void attachTaskbarDrag(View handle, boolean showTapHint) {
         handle.setOnTouchListener((v, ev) -> {
             switch (ev.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN:
@@ -4792,10 +5011,13 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 case android.view.MotionEvent.ACTION_UP:
                 case android.view.MotionEvent.ACTION_CANCEL:
                     if (taskbarView != null) taskbarView.setAlpha(1f);
-                    if (ev.getActionMasked() == android.view.MotionEvent.ACTION_UP
-                            && tbDragMoved) {
+                    boolean consumedUp = ev.getActionMasked() == android.view.MotionEvent.ACTION_UP;
+                    if (consumedUp && tbDragMoved) {
                         dockTaskbarAt(nearestTaskbarEdge(touchScreenX(v, ev), touchScreenY(v, ev)));
-                    }
+                    } else if (consumedUp && showTapHint)
+                        Toast.makeText(this,
+                                "⋮ 是任务栏拖动把手：按住拖动可停靠到屏幕的上/下/左/右边缘",
+                                Toast.LENGTH_SHORT).show();
                     tbDragMoved = false;
                     return true;
                 default:
@@ -5029,6 +5251,19 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         tray.addView(batteryPill, pillLp);
         updateBatteryPill();
 
+        // v20.27: 网络 entry in the rail tray (Wi-Fi status picker).
+        TextView netBtn = new TextView(this);
+        netBtn.setText("📶");
+        netBtn.setTextColor(theme.textDim);
+        netBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(14));
+        netBtn.setGravity(Gravity.CENTER);
+        netBtn.setBackground(tapBackground(0x00000000, theme.hover, 10));
+        netBtn.setContentDescription("网络连接（Wi‑Fi）");
+        netBtn.setOnClickListener(v -> toggleNetworkPopup());
+        LinearLayout.LayoutParams netLp = new LinearLayout.LayoutParams(square, square);
+        netLp.bottomMargin = gap;
+        tray.addView(netBtn, netLp);
+
         TextView sound = new TextView(this);
         sound.setText("🔊");
         sound.setTextColor(theme.textDim);
@@ -5255,8 +5490,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             center.addView(divider, divLp);
         }
 
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
+        TaskbarScrollView scroll = new TaskbarScrollView(this);
         attachTaskbarScrollDrag(scroll, false);
         openAppsRow = new LinearLayout(this);
         openAppsRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -5328,8 +5562,7 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
             center.addView(divider, divLp);
         }
 
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
+        TaskbarScrollView scroll = new TaskbarScrollView(this);
         attachTaskbarScrollDrag(scroll, false);
         openAppsRow = new LinearLayout(this);
         openAppsRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -5415,6 +5648,19 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         pillLp.setMargins(0, 0, gap, 0);
         tray.addView(batteryPill, pillLp);
         updateBatteryPill();
+
+        // v20.27: 网络 entry (Wi-Fi picker) beside the sound icon.
+        TextView netBtn = new TextView(this);
+        netBtn.setText("📶");
+        netBtn.setTextColor(theme.textDim);
+        netBtn.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(barCompact ? 12 : 14));
+        netBtn.setGravity(Gravity.CENTER);
+        netBtn.setBackground(tapBackground(0x00000000, theme.hover, 10));
+        netBtn.setContentDescription("网络连接（Wi‑Fi）");
+        netBtn.setOnClickListener(v -> toggleNetworkPopup());
+        LinearLayout.LayoutParams netLp = new LinearLayout.LayoutParams(square, square);
+        netLp.setMargins(0, 0, gap, 0);
+        tray.addView(netBtn, netLp);
 
         TextView sound = new TextView(this);
         sound.setText("🔊");
@@ -5754,8 +6000,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     /** Whether any of the taskbar's flyouts is open. */
     private boolean popupShowing() {
         PopupWindow[] all = {recentsPopup, calendarPopup, batteryPopup, qsPopup, notifPopup,
-                exitPopup, widgetPicker, mediaPopup, audioPopup, padPopup, homePopup, layoutPopup,
-                castCenterPopup};
+                exitPopup, widgetPicker, mediaPopup, audioPopup, networkPopup, padPopup,
+                homePopup, layoutPopup, castCenterPopup};
         for (PopupWindow p : all) {
             if (p != null && p.isShowing()) return true;
         }
@@ -5974,6 +6220,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         if (widgetPicker != null && widgetPicker.isShowing()) widgetPicker.dismiss();
         if (mediaPopup != null && mediaPopup.isShowing()) mediaPopup.dismiss();
         if (audioPopup != null && audioPopup.isShowing()) audioPopup.dismiss();
+        if (networkPopup != null && networkPopup.isShowing()) networkPopup.dismiss();
+        hideVolumeHud();
         if (padPopup != null && padPopup.isShowing()) padPopup.dismiss();
         if (homePopup != null && homePopup.isShowing()) homePopup.dismiss();
         if (layoutPopup != null && layoutPopup.isShowing()) layoutPopup.dismiss();
@@ -5988,6 +6236,14 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         widgetPicker = null;
         mediaPopup = null;
         audioPopup = null;
+        networkPopup = null;
+        netPanel = null;
+        netStatusView = null;
+        netWifiToggle = null;
+        netPwdTitle = null;
+        netListView = null;
+        netPwdBox = null;
+        netPassEdit = null;
         padPopup = null;
         homePopup = null;
         layoutPopup = null;
@@ -6322,6 +6578,63 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         fitRow.addView(ccFitBtn);
         panel.addView(fitRow);
 
+        // v20.29: touch click-assist (small icons get a ~22dp snapping halo)
+        panel.addView(castDivider());
+        LinearLayout taRow = new LinearLayout(this);
+        taRow.setOrientation(LinearLayout.HORIZONTAL);
+        taRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView taLabel = new TextView(this);
+        taLabel.setText("触控辅助（小图标点击容错）");
+        taLabel.setTextColor(theme.text);
+        taLabel.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
+        taRow.addView(taLabel, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ccTouchAssist = castChip("关", () -> {
+            boolean next = !TouchAssist.isEnabled(this);
+            TouchAssist.setEnabled(this, next);
+            Toast.makeText(this, next
+                            ? "触控辅助已开启：点击小控件附近会自动吸附（不改分辨率/DPI）"
+                            : "触控辅助已关闭", Toast.LENGTH_SHORT).show();
+            ccRefreshSoon();
+        });
+        taRow.addView(ccTouchAssist);
+        panel.addView(taRow);
+        TextView taHint = new TextView(this);
+        taHint.setText("不改变分辨率/DPI：点击落在小控件附近约 22dp 内会吸附到控件中心；拖动/长按/多指不受影响。");
+        taHint.setTextColor(theme.textFaint);
+        taHint.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+        taHint.setPadding(0, dp(4), 0, 0);
+        panel.addView(taHint);
+
+        // v20.30: floating phone-screen mirror window on the external desktop
+        panel.addView(castDivider());
+        LinearLayout mwRow = new LinearLayout(this);
+        mwRow.setOrientation(LinearLayout.HORIZONTAL);
+        mwRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView mwLabel = new TextView(this);
+        mwLabel.setText("手机屏幕镜像窗口（悬浮窗）");
+        mwLabel.setTextColor(theme.text);
+        mwLabel.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
+        mwRow.addView(mwLabel, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ccMirrorWin = castChip("关", () -> {
+            boolean next = ccState == null || !ccState.mirrorWin;
+            final WmClient c = ccWm();
+            c.post(() -> c.mirrorWindow(next));
+            Toast.makeText(this, next
+                    ? "手机屏幕镜像窗口：已开启（仅 TV 模式桌面显示）"
+                    : "手机屏幕镜像窗口：已关闭", Toast.LENGTH_SHORT).show();
+            ccRefreshSoon();
+        });
+        mwRow.addView(ccMirrorWin);
+        panel.addView(mwRow);
+        TextView mwHint = new TextView(this);
+        mwHint.setText("把手机屏幕画面镜像成一个可拖动/缩放的外接桌面悬浮窗口，窗口内可直接轻触操作手机；仅 TV 模式显示，右上角 ✕ 关闭。");
+        mwHint.setTextColor(theme.textFaint);
+        mwHint.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+        mwHint.setPadding(0, dp(4), 0, 0);
+        panel.addView(mwHint);
+
         // burn-in shield
         panel.addView(castDivider());
         panel.addView(castSection("手机屏幕防烧屏（TV 模式）"));
@@ -6360,15 +6673,19 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         LinearLayout focusRow = new LinearLayout(this);
         focusRow.setOrientation(LinearLayout.HORIZONTAL);
         ccFocusPhone = castChip("手机屏幕", () -> {
-            final WmClient c = ccWm();
-            c.post(() -> c.focusAny(0));
+            if (!PhoneCastBar.focusSetting(0)) {
+                final WmClient c = ccWm();
+                c.post(() -> c.focusAny(0));
+            }
             Toast.makeText(this, "键鼠与物理鼠标 → 手机屏幕", Toast.LENGTH_SHORT).show();
             ccRefreshSoon();
         });
         ccFocusExt = castChip("外接显示器", () -> {
-            final WmClient c = ccWm();
             int ext = ccState == null ? -1 : ccState.ext;
-            c.post(() -> c.focusAny(ext));
+            if (!PhoneCastBar.focusSetting(ext)) {
+                final WmClient c = ccWm();
+                c.post(() -> c.focusAny(ext));
+            }
             Toast.makeText(this, "键鼠焦点 → 外接显示器（系统原生鼠标）", Toast.LENGTH_SHORT).show();
             ccRefreshSoon();
         });
@@ -6482,6 +6799,15 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         if (ccFitBtn != null) {
             ccFitBtn.setText(s.fit ? "开" : "关");
             styleCastChip(ccFitBtn, s.fit);
+        }
+        if (ccTouchAssist != null) {
+            boolean ta = TouchAssist.isEnabled(this);
+            ccTouchAssist.setText(ta ? "开" : "关");
+            styleCastChip(ccTouchAssist, ta);
+        }
+        if (ccMirrorWin != null) {
+            ccMirrorWin.setText(s.mirrorWin ? "开" : "关");
+            styleCastChip(ccMirrorWin, s.mirrorWin);
         }
         if (ccResBtn != null) ccResBtn.setText("分辨率：" + s.extW + "×" + s.extH + " ▾");
         if (ccDpiBtn != null) ccDpiBtn.setText("DPI：" + s.extDpi + " ▾");
@@ -7085,7 +7411,233 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         addInfoRow(panel, "🔁", getString(R.string.lx_current), current);
         addInfoRow(panel, "💚", getString(R.string.lx_health), health);
         addInfoRow(panel, "🔬", getString(R.string.lx_technology), tech);
+        // v20.27: 充电分离 (bypass charging) is a MyOS feature gated by
+        // ro.vendor.feature.zte_feature_separation_charger; its state lives in
+        // Settings.Global (charge_separation_switch / _function + the auto thresholds the
+        // z50u_charge_separation module watches). Show the section only where the keys or
+        // the feature property exist, and write the same values the dedicated tile app does.
+        if (chargeSepSupported()) {
+            View sep = new View(this);
+            sep.setBackgroundColor(theme.divider);
+            LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(dp(250), dp(1));
+            sepLp.topMargin = dp(12);
+            sepLp.bottomMargin = dp(10);
+            panel.addView(sep, sepLp);
+            panel.addView(buildChargeSepSection());
+        }
         return panel;
+    }
+
+    // ── v20.27: 充电分离 (bypass charging) inside the battery flyout ──
+
+    private static final String CS_SWITCH = "charge_separation_switch";
+    private static final String CS_FUNCTION = "charge_separation_function";
+    private static final String CS_AUTO = "charge_sep_auto";
+    private static final String CS_HIGH = "charge_sep_high";
+    private static final String CS_LOW = "charge_sep_low";
+
+    private int globalInt(String key, int def) {
+        try {
+            return Settings.Global.getInt(getContentResolver(), key, def);
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    /** Feature detection: MyOS exposes these Settings.Global keys only when supported. */
+    private boolean chargeSepSupported() {
+        try {
+            String fn = Settings.Global.getString(getContentResolver(), CS_FUNCTION);
+            String sw = Settings.Global.getString(getContentResolver(), CS_SWITCH);
+            if (fn != null || sw != null) return true;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Process p = new ProcessBuilder("/system/bin/getprop",
+                    "ro.vendor.feature.zte_feature_separation_charger")
+                    .redirectErrorStream(true).start();
+            String out = "";
+            try (java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = r.readLine()) != null) out += line.trim();
+            }
+            p.waitFor();
+            return "true".equalsIgnoreCase(out.trim());
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private boolean chargeSepWriteInt(String key, int value) {
+        try {
+            Settings.Global.putInt(getContentResolver(), key, value);
+            return true;
+        } catch (SecurityException e) {
+            Toast.makeText(this, "写入设置失败：需要 WRITE_SECURE_SETTINGS 权限", Toast.LENGTH_LONG).show();
+            return false;
+        } catch (Throwable t) {
+            Toast.makeText(this, "写入设置失败：" + t, Toast.LENGTH_SHORT).show();
+            return false;
+        }
+    }
+
+    private TextView chargeSepChip(String text, Runnable onClick) {
+        TextView b = new TextView(this);
+        b.setText(text);
+        b.setTextColor(theme.text);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(8), dp(6), dp(8), dp(6));
+        b.setBackground(tapBackground(theme.field, theme.hover, 9));
+        b.setOnClickListener(v -> onClick.run());
+        return b;
+    }
+
+    /** v20.27: 充电分离 controls — switch, auto-threshold toggle and high/low steppers. */
+    private View buildChargeSepSection() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutParams(new LinearLayout.LayoutParams(dp(250),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView head = new TextView(this);
+        head.setText("充电分离（直充供电）");
+        head.setTextColor(theme.text);
+        head.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
+        head.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        box.addView(head);
+
+        final TextView status = new TextView(this);
+        status.setTextColor(theme.textDim);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+        status.setPadding(0, dp(3), 0, dp(6));
+        box.addView(status);
+
+        final Runnable[] refresh = new Runnable[1];
+        final TextView toggle = chargeSepChip("", null);
+        final TextView auto = chargeSepChip("", null);
+        final TextView hiVal = new TextView(this);
+        final TextView loVal = new TextView(this);
+
+        toggle.setOnClickListener(v -> {
+            boolean on = globalInt(CS_SWITCH, 0) == 1;
+            if (!on) {
+                boolean plugged = lastBattery != null
+                        && lastBattery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+                int pct = batteryPercent();
+                if (!plugged) {
+                    Toast.makeText(this, "请先连接充电器再开启充电分离", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (pct >= 0 && pct < 20) {
+                    Toast.makeText(this, "电量低于 20%，暂不能开启充电分离", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (chargeSepWriteInt(CS_FUNCTION, 3) && chargeSepWriteInt(CS_SWITCH, 1)) {
+                    Toast.makeText(this, "充电分离已开启", Toast.LENGTH_SHORT).show();
+                }
+            } else {
+                if (chargeSepWriteInt(CS_SWITCH, 0) && chargeSepWriteInt(CS_FUNCTION, -3)) {
+                    Toast.makeText(this, "充电分离已关闭", Toast.LENGTH_SHORT).show();
+                }
+            }
+            refresh[0].run();
+        });
+        auto.setOnClickListener(v -> {
+            boolean on = globalInt(CS_AUTO, 1) != 0;
+            if (chargeSepWriteInt(CS_AUTO, on ? 0 : 1)) {
+                Toast.makeText(this, on ? "自动阈值切换已关闭" : "自动阈值切换已开启",
+                        Toast.LENGTH_SHORT).show();
+            }
+            refresh[0].run();
+        });
+
+        box.addView(chargeSepLine("充电分离", toggle));
+        box.addView(chargeSepLine("自动阈值切换", auto));
+
+        LinearLayout hiRow = chargeSepStepperRow("高阈值（达到后开启）", hiVal, delta -> {
+            int high = globalInt(CS_HIGH, 80);
+            int low = globalInt(CS_LOW, 60);
+            int next = Math.max(21, Math.min(100, high + delta));
+            if (next <= low) next = Math.min(100, low + 1);
+            chargeSepWriteInt(CS_HIGH, next);
+            refresh[0].run();
+        });
+        box.addView(hiRow);
+        LinearLayout loRow = chargeSepStepperRow("低阈值（低于后恢复）", loVal, delta -> {
+            int high = globalInt(CS_HIGH, 80);
+            int low = globalInt(CS_LOW, 60);
+            int next = Math.max(20, Math.min(99, low + delta));
+            if (next >= high) next = high - 1;
+            if (next < 20) next = 20;
+            chargeSepWriteInt(CS_LOW, next);
+            refresh[0].run();
+        });
+        box.addView(loRow);
+
+        refresh[0] = () -> {
+            boolean on = globalInt(CS_SWITCH, 0) == 1;
+            boolean autoOn = globalInt(CS_AUTO, 1) != 0;
+            int high = Math.max(21, Math.min(100, globalInt(CS_HIGH, 80)));
+            int low = Math.max(20, Math.min(99, globalInt(CS_LOW, 60)));
+            boolean plugged = lastBattery != null
+                    && lastBattery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+            int pct = batteryPercent();
+            toggle.setText(on ? "已开启 ✓" : "已关闭");
+            toggle.setTextColor(on ? theme.positive : theme.text);
+            auto.setText(autoOn ? "已开启" : "已关闭");
+            auto.setTextColor(autoOn ? theme.accent : theme.textDim);
+            hiVal.setText(high + "%");
+            loVal.setText(low + "%");
+            StringBuilder sb = new StringBuilder();
+            sb.append(plugged ? "已连接充电器" : "未连接充电器");
+            if (pct >= 0) sb.append(" · 电量 ").append(pct).append("%");
+            sb.append(" · ");
+            sb.append(autoOn ? ("自动 ≥" + high + "% 开启 / ≤" + low + "% 恢复") : "仅手动开关");
+            status.setText(sb.toString());
+        };
+        refresh[0].run();
+        return box;
+    }
+
+    private LinearLayout chargeSepLine(String label, View control) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(5), 0, dp(5));
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextColor(theme.textDim);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        row.addView(name, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(control, new LinearLayout.LayoutParams(dp(78),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
+    private LinearLayout chargeSepStepperRow(String label, TextView value,
+                                             java.util.function.IntConsumer onStep) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(3), 0, dp(3));
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextColor(theme.textDim);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11f));
+        row.addView(name, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView minus = chargeSepChip("−", () -> onStep.accept(-5));
+        value.setTextColor(theme.text);
+        value.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        value.setGravity(Gravity.CENTER);
+        TextView plus = chargeSepChip("+", () -> onStep.accept(5));
+        row.addView(minus, new LinearLayout.LayoutParams(dp(34), dp(32)));
+        row.addView(value, new LinearLayout.LayoutParams(dp(46), dp(32)));
+        row.addView(plus, new LinearLayout.LayoutParams(dp(34), dp(32)));
+        return row;
     }
 
     // ── Tray: quick-settings flyout (DeX-style toggle tiles) ──
@@ -7411,67 +7963,168 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     }
 
     /**
-     * One volume slider.
-     *
-     * Committed live rather than on release, unlike the sliders in the Settings
-     * window: those repaint the whole shell on every value, this one moves a
-     * number in AudioManager, and a volume control that only takes effect when
-     * you let go is a volume control you cannot aim.
+     * One volume slider, v20.27 touch-friendly: the whole 52dp row is the target
+     * (tap to jump, slide with one finger, wheel with a mouse), the thumb is large
+     * and the current value is printed beside the label. While the media slider is
+     * held, the Douyin-style upright volume HUD also appears at the screen edge so a
+     * finger can slide up/down there instead of aiming at the small panel row.
      */
     private View buildVolumeRow(int stream, String label, int panelWidth) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(dp(4), dp(2), dp(4), dp(2));
+        wrap.setPadding(dp(2), dp(2), dp(2), dp(4));
 
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(dp(8), 0, dp(8), 0);
         TextView name = new TextView(this);
         name.setText(label);
         name.setTextColor(theme.textDim);
-        name.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
-        name.setPadding(dp(6), 0, 0, 0);
-        wrap.addView(name);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11f));
+        head.addView(name, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView val = new TextView(this);
+        val.setTextColor(theme.textFaint);
+        val.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+        val.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        head.addView(val);
+        wrap.addView(head, new LinearLayout.LayoutParams(panelWidth,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        SeekBar bar = new SeekBar(this);
-        bar.setMax(DexMedia.max(this, stream));
-        bar.setProgress(DexMedia.volume(this, stream));
-        // Tinted to the shell's accent so the slider belongs to this panel
-        // rather than to the phone's own theme. Null-checked because the track
-        // and thumb come from the platform's SeekBar style, which an OEM
-        // framework is free to have replaced with something that supplies
-        // neither — and a crash here would take the whole tray down.
-        android.graphics.PorterDuffColorFilter tint = new android.graphics.PorterDuffColorFilter(
-                theme.accent, android.graphics.PorterDuff.Mode.SRC_IN);
-        if (bar.getProgressDrawable() != null) bar.getProgressDrawable().setColorFilter(tint);
-        if (bar.getThumb() != null) bar.getThumb().setColorFilter(tint);
-        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+        final VolumeSliderView slider = new VolumeSliderView(this,
+                theme.accent, theme.divider, theme.text);
+        final int max = DexMedia.max(this, stream);
+        final int start = DexMedia.volume(this, stream);
+        slider.setRange(max, start);
+        val.setText(start + " / " + max);
+        if (stream == AudioManager.STREAM_MUSIC) mediaVolumeVal = val;
+        slider.setListener(new VolumeSliderView.Listener() {
             /** Said once per drag, not once per pixel, when the phone refuses. */
             private boolean complained;
 
             @Override
-            public void onProgressChanged(SeekBar seekBar, int value, boolean fromUser) {
-                if (!fromUser) return;
-                if (DexMedia.setVolume(LauncherActivity.this, stream, value) || complained) return;
-                complained = true;
-                Toast.makeText(LauncherActivity.this,
-                        getString(R.string.lx_volume_refused), Toast.LENGTH_LONG).show();
-                // Put the thumb back where the phone actually is, so the slider
-                // is not left showing a level that was never applied.
-                seekBar.setProgress(DexMedia.volume(LauncherActivity.this, stream));
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar seekBar) {
+            public void onStart(VolumeSliderView v) {
                 complained = false;
+                if (stream == AudioManager.STREAM_MUSIC) showVolumeHud(stream, v);
             }
 
             @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {
+            public void onChanged(VolumeSliderView v, int value, boolean fromUser) {
+                if (!fromUser) return;
+                if (!DexMedia.setVolume(LauncherActivity.this, stream, value)
+                        && !complained) {
+                    complained = true;
+                    Toast.makeText(LauncherActivity.this,
+                            getString(R.string.lx_volume_refused), Toast.LENGTH_LONG).show();
+                    int actual = DexMedia.volume(LauncherActivity.this, stream);
+                    v.setValue(actual);
+                    val.setText(actual + " / " + v.getMax());
+                    if (stream == AudioManager.STREAM_MUSIC && volumeHudView != null) {
+                        volumeHudView.setValue(actual);
+                    }
+                    return;
+                }
+                val.setText(value + " / " + v.getMax());
+                if (stream == AudioManager.STREAM_MUSIC && volumeHudView != null
+                        && volumeHudPeer == v) {
+                    volumeHudView.setValue(value);
+                }
+            }
+
+            @Override
+            public void onStop(VolumeSliderView v, int value) {
+                armVolumeHudHide();
             }
         });
-        wrap.addView(bar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        wrap.addView(slider, new LinearLayout.LayoutParams(panelWidth, dp(52)));
         wrap.setLayoutParams(new LinearLayout.LayoutParams(panelWidth,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         return wrap;
+    }
+
+    /** v20.27: field pointing at the media slider value text (kept in sync by the HUD). */
+    private TextView mediaVolumeVal;
+
+    /**
+     * v20.27: the upright volume HUD (Douyin / 红果 style) — a floating bar at the right
+     * edge of the external screen, slid up/down with a finger. It appears when the user
+     * starts dragging the media slider, or from the 大音量条 chip.
+     */
+    private void showVolumeHud(int stream, VolumeSliderView peer) {
+        hideVolumeHudState();
+        if (rootFrame == null) return;
+        volumeHudStream = stream;
+        volumeHudPeer = peer;
+        int max = DexMedia.max(this, stream);
+        int cur = DexMedia.volume(this, stream);
+        VolumeHudView v = new VolumeHudView(this, theme.accent, theme.divider);
+        v.setRange(max, cur, stream == AudioManager.STREAM_MUSIC ? "媒体音量" : "铃声音量");
+        volumeHudView = v;
+        v.setListener(new VolumeHudView.Listener() {
+            @Override
+            public void onChanged(VolumeHudView view, int value) {
+                volumeHudTouchedAt = SystemClock.uptimeMillis();
+                if (!DexMedia.setVolume(LauncherActivity.this, volumeHudStream, value)) {
+                    Toast.makeText(LauncherActivity.this, getString(R.string.lx_volume_refused),
+                            Toast.LENGTH_SHORT).show();
+                    view.setValue(DexMedia.volume(LauncherActivity.this, volumeHudStream));
+                    return;
+                }
+                if (volumeHudPeer != null) volumeHudPeer.setValue(value);
+                if (volumeHudStream == AudioManager.STREAM_MUSIC && mediaVolumeVal != null) {
+                    mediaVolumeVal.setText(value + " / " + max);
+                }
+            }
+
+            @Override
+            public void onStop(VolumeHudView view, int value) {
+                armVolumeHudHide();
+            }
+        });
+        PopupWindow p = new PopupWindow(v, dp(72), dp(340));
+        p.setBackgroundDrawable(roundedFill(0xE61B2230, 18));
+        p.setOutsideTouchable(false);
+        p.setFocusable(false);
+        p.setElevation(dp(18));
+        volumeHudPopup = p;
+        Point size = new Point();
+        getWindowManager().getDefaultDisplay().getRealSize(size);
+        int y = Math.max(0, (size.y - dp(340)) / 2);
+        try {
+            p.showAtLocation(rootFrame, Gravity.TOP | Gravity.END, dp(12), y);
+            v.setTranslationX(dp(40));
+            v.animate().translationX(0f).setDuration(150).start();
+            volumeHudTouchedAt = SystemClock.uptimeMillis();
+            handler.removeCallbacks(volumeHudHide);
+            handler.postDelayed(volumeHudHide, 1600L);
+        } catch (Throwable t) {
+            DexLog.warn("cast", "volume hud show failed", t);
+            volumeHudPopup = null;
+            volumeHudView = null;
+        }
+    }
+
+    private void hideVolumeHudState() {
+        handler.removeCallbacks(volumeHudHide);
+        if (volumeHudPopup != null) {
+            try {
+                if (volumeHudPopup.isShowing()) volumeHudPopup.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        volumeHudPopup = null;
+        volumeHudView = null;
+    }
+
+    private void hideVolumeHud() {
+        hideVolumeHudState();
+    }
+
+    private void armVolumeHudHide() {
+        handler.removeCallbacks(volumeHudHide);
+        volumeHudTouchedAt = SystemClock.uptimeMillis();
+        handler.postDelayed(volumeHudHide, 1500L);
     }
 
     /**
@@ -7560,7 +8213,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // tap away, at the bottom of the flyout, for everything it alone can
         // do — casting, mostly.
         panel.addView(qsValueRow(getString(R.string.lx_media_output),
-                DexMedia.modeLabel(this), panelWidth, this::toggleMediaOutputPopup));
+                AudioOutputs.selectedLabel(this, AudioOutputs.list(this)), panelWidth,
+                this::toggleMediaOutputPopup));
     }
 
     /**
@@ -7606,46 +8260,21 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     }
 
     /**
-     * The flyout's choices: the computer, the computer and the phone, each of
-     * the phone's own outputs, and the phone's own picker. Kept as items so a
-     * window's sound button (CaptionService#onSound) offers exactly these, and
-     * picking one there does exactly what it does here.
+     * The flyout's choices (v20.27): one unified list of every output the phone can play
+     * through — system auto, built-in speaker, external HDMI, and each connected USB /
+     * Bluetooth / wired audio device — exactly what the tray sound icon's flyout and the
+     * cast centres offer. Picking one routes through wmd (AUDIOOUT / AUDIOROUTE); the last
+     * row opens the platform's own picker for everything only it can do (casting targets).
+     * Kept as items so a window's sound button (CaptionService#onSound) offers the same.
      */
     private List<CaptionMenu.Item> mediaOutputItems() {
         List<CaptionMenu.Item> items = new ArrayList<>();
-        String mode = DexMedia.audioMode(this);
-        items.add(CaptionMenu.item(getString(R.string.lx_audio_computer), null,
-                DexMedia.AUDIO_COMPUTER.equals(mode),
-                () -> pickForwarding(DexMedia.AUDIO_COMPUTER)));
-        items.add(CaptionMenu.item(getString(R.string.lx_audio_both), null,
-                DexMedia.AUDIO_BOTH.equals(mode),
-                () -> pickForwarding(DexMedia.AUDIO_BOTH)));
-        items.add(CaptionMenu.separator());
-
-        // The phone's own outputs. Which row is lit: only meaningful while
-        // sound stays on the phone, and then it is the remembered pick when
-        // one exists — MediaRouter cannot see a strategy pin, it names the
-        // active Bluetooth device even while the pin routes past it — and the
-        // active route by name otherwise. When nothing matches, it is the
-        // speaker: the one output with no name of its own.
-        java.util.List<DexMedia.Output> outputs = DexMedia.outputs(this);
-        int lit = -1;
-        if (DexMedia.AUDIO_PHONE.equals(mode)) {
-            DexMedia.Output pick = DexMedia.phonePick(this);
-            String route = pick != null ? pick.name : DexMedia.outputName(this);
-            for (int ix = 0; ix < outputs.size(); ix++) {
-                if (outputs.get(ix).name.equalsIgnoreCase(route)) {
-                    lit = ix;
-                    break;
-                }
-            }
-            if (lit < 0) lit = 0;
+        List<AudioOutputs.Out> outs = AudioOutputs.list(this);
+        String sel = AudioOutputs.selectedId(this);
+        for (AudioOutputs.Out o : outs) {
+            items.add(CaptionMenu.item(o.label, null, o.id.equals(sel),
+                    () -> chooseAudioOutput(o)));
         }
-        for (int ix = 0; ix < outputs.size(); ix++) {
-            final DexMedia.Output out = outputs.get(ix);
-            items.add(CaptionMenu.item(out.name, null, ix == lit, () -> routeToPhoneOutput(out)));
-        }
-
         items.add(CaptionMenu.separator());
         items.add(CaptionMenu.item(getString(R.string.lx_output_more), null, false,
                 this::openPhoneOutputPicker));
@@ -7759,14 +8388,14 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         });
     }
 
-    /** Z50U: tray sound flyout — output switch plus live volume sliders. */
+    /** Z50U: tray sound flyout (v20.27) — unified output list + touch-friendly volume sliders. */
     private void toggleAudioPopup() {
         if (audioPopup != null && audioPopup.isShowing()) {
             dismissPopups();
             return;
         }
         dismissPopups();
-        int panelWidth = dp(300);
+        int panelWidth = dp(316);
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(10), dp(10), dp(10), dp(10));
@@ -7778,24 +8407,171 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         header.setPadding(dp(4), 0, dp(4), dp(4));
         panel.addView(header);
 
+        List<AudioOutputs.Out> outs = AudioOutputs.list(this);
+        String sel = AudioOutputs.selectedId(this);
         TextView status = new TextView(this);
-        status.setText("正在读取当前输出…");
+        status.setText("当前输出：" + AudioOutputs.selectedLabel(this, outs));
         status.setTextColor(theme.textDim);
         status.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
-        status.setPadding(dp(4), 0, dp(4), dp(8));
+        status.setPadding(dp(4), 0, dp(4), dp(6));
         panel.addView(status);
 
-        LinearLayout outputs = new LinearLayout(this);
-        outputs.setOrientation(LinearLayout.HORIZONTAL);
-        TextView speaker = audioOutButton("手机扬声器", "speaker", status);
-        TextView hdmi = audioOutButton("外接屏 / HDMI", "hdmi", status);
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        leftLp.rightMargin = dp(6);
-        outputs.addView(speaker, leftLp);
-        outputs.addView(hdmi, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        panel.addView(outputs, new LinearLayout.LayoutParams(panelWidth,
+        // Scrollable so a desk full of Bluetooth / USB audio devices still fits; rows carry
+        // a check column like the Settings SOUND OUTPUT chooser (both list AudioOutputs).
+        ScrollView listScroll = new ScrollView(this);
+        listScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (AudioOutputs.Out o : outs) {
+            TextView row = audioOutputRow(o.label, o.id.equals(sel), panelWidth - dp(4));
+            row.setOnClickListener(v -> chooseAudioOutput(o));
+            list.addView(row, new LinearLayout.LayoutParams(panelWidth - dp(4),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        TextView more = audioOutputRow(getString(R.string.lx_output_more), false,
+                panelWidth - dp(4));
+        more.setOnClickListener(v -> {
+            dismissPopups();
+            openPhoneOutputPicker();
+        });
+        list.addView(more, new LinearLayout.LayoutParams(panelWidth - dp(4),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        listScroll.addView(list);
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(panelWidth,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        scrollLp.height = Math.min(dp(140), Math.max(dp(44),
+                dp(44) * Math.min(outs.size() + 1, 3)));
+        panel.addView(listScroll, scrollLp);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(theme.divider);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(panelWidth, dp(1));
+        divLp.topMargin = dp(8);
+        divLp.bottomMargin = dp(6);
+        panel.addView(divider, divLp);
+
+        // Media volume: the slider is touch-friendly on its own and starting a drag also
+        // raises the upright Douyin-style HUD at the screen edge.
+        panel.addView(buildVolumeRow(AudioManager.STREAM_MUSIC, "媒体音量", panelWidth));
+        panel.addView(buildVolumeRow(AudioManager.STREAM_RING, "铃声音量", panelWidth));
+
+        TextView hudChip = new TextView(this);
+        hudChip.setText("📱 触屏大音量条（上下滑动调节媒体音量）");
+        hudChip.setTextColor(theme.accent);
+        hudChip.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11f));
+        hudChip.setGravity(Gravity.CENTER);
+        hudChip.setPadding(dp(10), dp(9), dp(10), dp(9));
+        hudChip.setBackground(tapBackground(theme.field, theme.hover, 10));
+        hudChip.setOnClickListener(v -> {
+            dismissPopups();
+            showVolumeHud(AudioManager.STREAM_MUSIC, null);
+        });
+        LinearLayout.LayoutParams hudLp = new LinearLayout.LayoutParams(panelWidth,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        hudLp.topMargin = dp(6);
+        panel.addView(hudChip, hudLp);
+
+        audioPopup = makePopup(panel);
+        showTrayPopup(audioPopup, Gravity.END);
+    }
+
+    /** One checked row in the sound-output chooser (shared look for tray + Settings icon). */
+    private TextView audioOutputRow(String label, boolean selected, int width) {
+        TextView row = new TextView(this);
+        row.setText((selected ? "✓  " : "    ") + label);
+        row.setTextColor(selected ? theme.accent : theme.text);
+        row.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
+        row.setSingleLine(true);
+        row.setEllipsize(TextUtils.TruncateAt.END);
+        row.setPadding(dp(10), dp(11), dp(10), dp(11));
+        row.setBackground(tapBackground(0x00000000, theme.hover, 9));
+        row.setLayoutParams(new LinearLayout.LayoutParams(width,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
+    /**
+     * v20.27: apply one unified audio output through wmd (AUDIOOUT / AUDIOROUTE), remember
+     * the pick, and refresh whichever flyout is open. Used by the tray sound icon, the
+     * Settings SOUND OUTPUT chooser and the cast centres.
+     */
+    private void chooseAudioOutput(AudioOutputs.Out o) {
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        client.post(() -> {
+            boolean ok = AudioOutputs.apply(client, o);
+            runOnUiThread(() -> {
+                if (ok) {
+                    AudioOutputs.remember(this, o);
+                    Toast.makeText(this, "声音输出已切换到 " + o.label, Toast.LENGTH_SHORT).show();
+                    if (audioPopup != null && audioPopup.isShowing()) {
+                        dismissPopups();
+                        toggleAudioPopup();
+                    } else if (mediaPopup != null && mediaPopup.isShowing()) {
+                        dismissPopups();
+                        toggleMediaOutputPopup();
+                    }
+                } else {
+                    Toast.makeText(this, "切换失败：设备可能已断开或 wmd 未响应", Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    /** The platform's own output picker — the pre-flyout behaviour, kept as the fallback. */
+    private void openPhoneOutputPicker() {
+        if (!DexMedia.openOutputSwitcher(this,
+                desktopWindowOptions(desktopWindowRect(dp(560), dp(620))))) {
+            Toast.makeText(this, getString(R.string.lx_output_no_switcher),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // ── v20.27: 网络连接 (Wi-Fi picker, Windows-style network flyout) ──────────────
+
+    /** Tray 网络 entry: connection status + Wi‑Fi toggle + scanned network list + connect. */
+    private void toggleNetworkPopup() {
+        if (networkPopup != null && networkPopup.isShowing()) {
+            dismissPopups();
+            return;
+        }
+        dismissPopups();
+        final int panelWidth = dp(336);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(12), dp(10), dp(12), dp(10));
+        netPanel = panel;
+
+        TextView header = new TextView(this);
+        header.setText("网络连接");
+        header.setTextColor(theme.textFaint);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
+        header.setPadding(dp(4), 0, dp(4), dp(4));
+        panel.addView(header);
+
+        netStatusView = new TextView(this);
+        netStatusView.setText("正在读取 Wi‑Fi 状态…");
+        netStatusView.setTextColor(theme.textDim);
+        netStatusView.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        netStatusView.setPadding(dp(4), 0, dp(4), dp(8));
+        panel.addView(netStatusView);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        netWifiToggle = chargeSepChip("打开 / 关闭 Wi‑Fi", this::toggleWifiFromUi);
+        TextView scanBtn = chargeSepChip("刷新扫描", () -> refreshNetworkPanel(true));
+        TextView sysBtn = chargeSepChip("系统设置", this::openSystemWifiSettings);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+        lp1.rightMargin = dp(5);
+        actions.addView(netWifiToggle, lp1);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f);
+        lp2.rightMargin = dp(5);
+        actions.addView(scanBtn, lp2);
+        actions.addView(sysBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f));
+        panel.addView(actions, new LinearLayout.LayoutParams(panelWidth,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         View divider = new View(this);
@@ -7805,81 +8581,333 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         divLp.bottomMargin = dp(4);
         panel.addView(divider, divLp);
 
-        panel.addView(volumeLabel("媒体音量"));
-        panel.addView(buildVolumeRow(AudioManager.STREAM_MUSIC, "", panelWidth));
-        panel.addView(volumeLabel("铃声音量"));
-        panel.addView(buildVolumeRow(AudioManager.STREAM_RING, "", panelWidth));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        netListView = new LinearLayout(this);
+        netListView.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(netListView);
+        Point screen = new Point();
+        getWindowManager().getDefaultDisplay().getRealSize(screen);
+        int listH = Math.min(dp(350), Math.max(dp(150), screen.y - dp(360)));
+        panel.addView(scroll, new LinearLayout.LayoutParams(panelWidth, listH));
 
-        if (qsWm == null) qsWm = new WmClient();
-        final WmClient client = qsWm;
-        client.post(() -> {
-            String reply = client.audioOut("STATUS");
-            runOnUiThread(() -> {
-                if (audioPopup != null && audioPopup.isShowing()) {
-                    status.setText(audioOutputLabel(reply));
-                }
-            });
+        // password entry for a secured network (hidden until one is tapped)
+        netPwdBox = new LinearLayout(this);
+        netPwdBox.setOrientation(LinearLayout.VERTICAL);
+        netPwdBox.setVisibility(View.GONE);
+        netPwdBox.setBackground(roundedFill(theme.field, 12));
+        netPwdBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+        netPwdTitle = new TextView(this);
+        netPwdTitle.setTextColor(theme.text);
+        netPwdTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11.5f));
+        netPwdTitle.setPadding(dp(2), 0, dp(2), dp(4));
+        netPwdBox.addView(netPwdTitle);
+        netPassEdit = new EditText(this);
+        netPassEdit.setHint("输入 Wi‑Fi 密码");
+        netPassEdit.setHintTextColor(theme.textFaint);
+        netPassEdit.setTextColor(theme.text);
+        netPassEdit.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(13f));
+        netPassEdit.setSingleLine(true);
+        netPassEdit.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        netPassEdit.setBackground(roundedFill(theme.bar(), 9));
+        netPassEdit.setPadding(dp(10), dp(8), dp(10), dp(8));
+        netPwdBox.addView(netPassEdit, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout pwdBtns = new LinearLayout(this);
+        pwdBtns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView connect = chargeSepChip("连接", () -> {
+            String pass = netPassEdit != null ? netPassEdit.getText().toString() : "";
+            if (pass.isEmpty()) {
+                Toast.makeText(this, "请输入 Wi‑Fi 密码", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            connectWifi(netPwdSsid, netPwdSec, pass);
         });
+        TextView cancel = chargeSepChip("取消", this::hideNetPassword);
+        pwdBtns.addView(connect, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cLp.leftMargin = dp(6);
+        pwdBtns.addView(cancel, cLp);
+        LinearLayout.LayoutParams btnsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnsLp.topMargin = dp(6);
+        netPwdBox.addView(pwdBtns, btnsLp);
+        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(panelWidth,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        boxLp.topMargin = dp(6);
+        panel.addView(netPwdBox, boxLp);
 
-        audioPopup = makePopup(panel);
-        showTrayPopup(audioPopup, Gravity.END);
+        networkPopup = makePopup(panel);
+        // Focusable so the password field can take a physical keyboard (and the display's
+        // IME) on the external screen; outside taps still dismiss (makePopup sets it).
+        networkPopup.setFocusable(true);
+        showTrayPopup(networkPopup, Gravity.END);
+        refreshNetworkPanel(true);
     }
 
-    private TextView volumeLabel(String text) {
-        TextView label = new TextView(this);
-        label.setText(text);
-        label.setTextColor(theme.text);
-        label.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
-        label.setPadding(dp(6), dp(4), dp(6), 0);
-        return label;
-    }
-
-    private TextView audioOutButton(String text, String command, TextView status) {
-        TextView button = new TextView(this);
-        button.setText(text);
-        button.setTextColor(theme.text);
-        button.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12));
-        button.setGravity(Gravity.CENTER);
-        button.setPadding(dp(8), dp(9), dp(8), dp(9));
-        button.setBackground(tapBackground(theme.field, theme.hover, 10));
-        button.setOnClickListener(v -> chooseAudioOut(command, text, status));
-        return button;
-    }
-
-    private void chooseAudioOut(String command, String label, TextView status) {
-        DexMedia.setAudioMode(this, DexMedia.AUDIO_PHONE);
-        if (qsWm == null) qsWm = new WmClient();
-        final WmClient client = qsWm;
-        client.post(() -> {
-            String reply = client.audioOut(command);
-            String now = client.audioOut("STATUS");
-            runOnUiThread(() -> {
-                if (reply != null && reply.startsWith("OK")) {
-                    Toast.makeText(this, "声音输出已切换到 " + label, Toast.LENGTH_SHORT).show();
-                    if (status != null) status.setText(audioOutputLabel(now));
-                } else {
-                    Toast.makeText(this, "切换失败，请确认 wmd 服务正在运行", Toast.LENGTH_SHORT).show();
-                }
-            });
-        });
-    }
-
-    private static String audioOutputLabel(String reply) {
-        if (reply == null) return "当前输出：未知（wmd 未响应）";
-        String[] parts = reply.trim().split("\\s+");
-        if (parts.length >= 2 && "OK".equals(parts[0])) {
-            if ("1".equals(parts[1])) return "当前输出：手机扬声器";
-            if ("0".equals(parts[1])) return "当前输出：外接屏 / HDMI（自动）";
+    private void refreshNetworkPanel(boolean scan) {
+        if (networkPopup == null || !networkPopup.isShowing()) return;
+        final int seq = ++netRefreshSeq;
+        if (netStatusView != null) {
+            netStatusView.setText(scan ? "正在扫描附近 Wi‑Fi…" : "正在读取网络…");
         }
-        return "当前输出：未知";
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        client.post(() -> {
+            WmClient.WifiStatus st = client.wifiStatus();
+            List<WmClient.WifiNet> nets = null;
+            if (st != null && st.enabled) {
+                if (scan) {
+                    client.wifiScan();
+                    // A fresh 'cmd wifi start-scan' clears the previous result list; give the
+                    // driver a moment (Android throttles scans) before reading it back, or
+                    // the first list is only the handful of saved networks.
+                    SystemClock.sleep(2200);
+                }
+                nets = client.wifiList();
+            }
+            final WmClient.WifiStatus fst = st;
+            final List<WmClient.WifiNet> fnets = nets;
+            runOnUiThread(() -> {
+                if (seq != netRefreshSeq) return;
+                if (networkPopup == null || !networkPopup.isShowing()) return;
+                applyNetworkUi(fst, fnets);
+            });
+        });
     }
 
-    /** The platform's own output picker — the pre-flyout behaviour, kept as the fallback. */
-    private void openPhoneOutputPicker() {
-        if (!DexMedia.openOutputSwitcher(this,
-                desktopWindowOptions(desktopWindowRect(dp(560), dp(620))))) {
-            Toast.makeText(this, getString(R.string.lx_output_no_switcher),
-                    Toast.LENGTH_LONG).show();
+    private void applyNetworkUi(WmClient.WifiStatus st, List<WmClient.WifiNet> nets) {
+        if (netStatusView == null || netListView == null) return;
+        netWifiOn = st != null && st.enabled;
+        if (st == null) {
+            netStatusView.setText("无法读取 Wi‑Fi 状态（wmd 未响应）");
+            if (netWifiToggle != null) netWifiToggle.setText("Wi‑Fi 开关");
+        } else if (!st.enabled) {
+            netStatusView.setText("Wi‑Fi 已关闭 · 打开后再扫描连接");
+            if (netWifiToggle != null) netWifiToggle.setText("打开 Wi‑Fi");
+        } else if (st.ssid != null && !st.ssid.isEmpty()) {
+            netStatusView.setText("已连接：" + st.ssid
+                    + (st.ip == null || st.ip.isEmpty() ? "" : " · IP " + st.ip)
+                    + (nets == null ? "" : " · 发现 " + nets.size() + " 个网络"));
+            if (netWifiToggle != null) netWifiToggle.setText("关闭 Wi‑Fi");
+        } else {
+            netStatusView.setText("Wi‑Fi 已开启 · 未连接"
+                    + (nets == null ? "" : " · 发现 " + nets.size() + " 个网络"));
+            if (netWifiToggle != null) netWifiToggle.setText("关闭 Wi‑Fi");
+        }
+        netListView.removeAllViews();
+        if (st == null) {
+            netListView.addView(netInfoRow("wmd 未响应，无法列出网络"));
+            return;
+        }
+        if (!st.enabled) {
+            netListView.addView(netInfoRow("Wi‑Fi 已关闭。点击上方“打开 Wi‑Fi”后会自动扫描。"));
+            return;
+        }
+        if (nets == null) {
+            netListView.addView(netInfoRow("读取网络列表失败（wmd 未响应或扫描超时）"));
+            return;
+        }
+        if (nets.isEmpty()) {
+            netListView.addView(netInfoRow("附近没有发现 Wi‑Fi 网络，点“刷新扫描”重试"));
+            return;
+        }
+        final int rowWidth = Math.max(dp(200), dp(312));
+        for (WmClient.WifiNet n : nets) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(8), dp(10), dp(8), dp(10));
+            row.setBackground(tapBackground(0x00000000, theme.hover, 9));
+            TextView sig = new TextView(this);
+            sig.setText(wifiSignalGlyph(n.rssi));
+            sig.setTextColor(n.connected ? theme.accent : theme.textDim);
+            sig.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+            sig.setGravity(Gravity.CENTER);
+            row.addView(sig, new LinearLayout.LayoutParams(dp(38),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            TextView label = new TextView(this);
+            label.setText(n.ssid + (isOpenSec(n.security) ? "" : "  🔒"));
+            label.setTextColor(n.connected ? theme.accent : theme.text);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12.5f));
+            label.setSingleLine(true);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(label, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView state = new TextView(this);
+            state.setText(n.connected ? "已连接" : (n.saved ? "已保存" : ""));
+            state.setTextColor(n.connected ? theme.accent : theme.textFaint);
+            state.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+            state.setPadding(dp(6), 0, dp(2), 0);
+            row.addView(state);
+            row.setOnClickListener(v -> onNetworkTap(n));
+            if (n.saved) {
+                row.setOnLongClickListener(v -> {
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle("忘记网络")
+                            .setMessage("从已保存列表移除 “" + n.ssid + "”？")
+                            .setPositiveButton("忘记", (d, w) -> forgetWifi(n.ssid))
+                            .setNegativeButton("取消", null)
+                            .show();
+                    return true;
+                });
+            }
+            netListView.addView(row, new LinearLayout.LayoutParams(rowWidth,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+    }
+
+    private TextView netInfoRow(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(theme.textFaint);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(12f));
+        t.setPadding(dp(8), dp(14), dp(8), dp(14));
+        return t;
+    }
+
+    private static String wifiSignalGlyph(int rssi) {
+        if (rssi >= -55) return "▂▄▆█";
+        if (rssi >= -65) return "▂▄▆";
+        if (rssi >= -75) return "▂▄";
+        if (rssi >= -92) return "▂";
+        return "▁";
+    }
+
+    private static boolean isOpenSec(String sec) {
+        return sec == null || "open".equalsIgnoreCase(sec) || "owe".equalsIgnoreCase(sec);
+    }
+
+    private void onNetworkTap(WmClient.WifiNet n) {
+        if (n.connected) {
+            Toast.makeText(this, "已连接到 " + n.ssid, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (isOpenSec(n.security)) {
+            connectWifi(n.ssid, n.security, "");
+            return;
+        }
+        netPwdSsid = n.ssid;
+        netPwdSec = n.security == null || n.security.isEmpty() ? "wpa2" : n.security;
+        if (netPwdBox != null && netPwdTitle != null && netPassEdit != null) {
+            netPwdTitle.setText((n.saved ? "已保存的网络 · " : "") + n.ssid
+                    + (n.saved ? "（重新输入密码可直接连接）" : ""));
+            netPassEdit.setText("");
+            netPwdBox.setVisibility(View.VISIBLE);
+            // Let the external screen's IME/physical keyboard reach the EditText.
+            if (networkPopup != null) {
+                try {
+                    networkPopup.update();
+                } catch (Throwable ignored) {
+                }
+            }
+            netPassEdit.requestFocus();
+            try {
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager)
+                                getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(netPassEdit, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void hideNetPassword() {
+        if (netPwdBox != null) netPwdBox.setVisibility(View.GONE);
+        if (netPassEdit != null) netPassEdit.setText("");
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager)
+                            getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null && netPassEdit != null) imm.hideSoftInputFromWindow(
+                    netPassEdit.getWindowToken(), 0);
+        } catch (Throwable ignored) {
+        }
+        if (networkPopup != null) {
+            try {
+                networkPopup.update();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void connectWifi(String ssid, String security, String pass) {
+        hideNetPassword();
+        if (netStatusView != null) netStatusView.setText("正在连接 " + ssid + " …");
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        client.post(() -> {
+            final String r = client.wifiConnect(ssid, security, pass);
+            boolean ok = r != null && r.startsWith("OK");
+            boolean connected = false;
+            if (ok) {
+                SystemClock.sleep(1600);
+                WmClient.WifiStatus st = client.wifiStatus();
+                connected = st != null && ssid.equals(st.ssid);
+            }
+            final boolean fconnected = connected;
+            runOnUiThread(() -> {
+                if (ok) {
+                    Toast.makeText(this, fconnected
+                                    ? "已连接到 " + ssid
+                                    : "已发起连接：" + ssid + "（若长时间未连接，请检查密码/信号）",
+                            Toast.LENGTH_SHORT).show();
+                    if (networkPopup != null && networkPopup.isShowing()) {
+                        refreshNetworkPanel(false);
+                    }
+                } else {
+                    String msg = r == null ? "wmd 未响应" : r;
+                    if (msg.length() > 120) msg = msg.substring(0, 120);
+                    Toast.makeText(this, "连接失败：" + msg, Toast.LENGTH_LONG).show();
+                    if (netStatusView != null) netStatusView.setText("连接失败：" + msg);
+                }
+            });
+        });
+    }
+
+    private void toggleWifiFromUi() {
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        final boolean target = !netWifiOn;
+        if (netStatusView != null) netStatusView.setText(target ? "正在打开 Wi‑Fi…" : "正在关闭 Wi‑Fi…");
+        client.post(() -> {
+            boolean ok = client.wifiEnabled(target);
+            if (ok) SystemClock.sleep(900);
+            runOnUiThread(() -> {
+                if (!ok) {
+                    Toast.makeText(this, "Wi‑Fi 切换失败（wmd 未响应）", Toast.LENGTH_SHORT).show();
+                }
+                if (networkPopup != null && networkPopup.isShowing()) {
+                    refreshNetworkPanel(target);
+                }
+            });
+        });
+    }
+
+    private void forgetWifi(String ssid) {
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        client.post(() -> {
+            boolean ok = client.wifiForget(ssid);
+            runOnUiThread(() -> {
+                Toast.makeText(this, ok ? "已忘记 " + ssid : "忘记失败（网络未保存或 wmd 未响应）",
+                        Toast.LENGTH_SHORT).show();
+                if (networkPopup != null && networkPopup.isShowing()) refreshNetworkPanel(false);
+            });
+        });
+    }
+
+    private void openSystemWifiSettings() {
+        dismissPopups();
+        try {
+            Intent intent = new Intent(Settings.ACTION_WIFI_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent, desktopWindowOptions(desktopWindowRect(dp(560), dp(720))));
+        } catch (Exception e) {
+            Toast.makeText(this, "无法打开系统 Wi‑Fi 设置：" + e, Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -8005,6 +9033,22 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 getString(R.string.lx_volume_media), panelWidth));
         panel.addView(buildVolumeRow(AudioManager.STREAM_RING,
                 getString(R.string.lx_volume_ring), panelWidth));
+        // v20.27: the finger-first alternative to aiming at the sliders above.
+        TextView hudChip = new TextView(this);
+        hudChip.setText("📱 触屏大音量条（上下滑动）");
+        hudChip.setTextColor(theme.accent);
+        hudChip.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(10.5f));
+        hudChip.setGravity(Gravity.CENTER);
+        hudChip.setPadding(dp(8), dp(7), dp(8), dp(7));
+        hudChip.setBackground(tapBackground(theme.field, theme.hover, 9));
+        hudChip.setOnClickListener(v -> {
+            dismissPopups();
+            showVolumeHud(AudioManager.STREAM_MUSIC, null);
+        });
+        LinearLayout.LayoutParams hudLp = new LinearLayout.LayoutParams(panelWidth,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        hudLp.topMargin = dp(2);
+        panel.addView(hudChip, hudLp);
 
         // Under the sliders, because it answers the question a slider that
         // changed nothing audible leaves behind.
@@ -8646,12 +9690,22 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
     private void refreshOpenApps() {
         if (openAppsRow == null) return;
         openAppsRow.removeAllViews();
+        // v20.28: drop temporary hides whose app has fully closed; refreshOpenApps is also
+        // called by every other writer of runningPkgs/phonePkgs, so this keeps the set tight.
+        if (!tempHiddenPkgs.isEmpty()) {
+            java.util.Iterator<String> it = tempHiddenPkgs.iterator();
+            while (it.hasNext()) {
+                String p = it.next();
+                if (!runningPkgs.contains(p) && !phonePkgs.contains(p)) it.remove();
+            }
+        }
         // Our own windows (Settings, Linux) never resolve to an AppEntry —
         // loadApps() skips our package — so the loop below drops them. Add them
         // by hand, or an open Linux window would have no taskbar presence at
         // all and a minimised one no way back.
         addOwnWindowTiles();
         for (String pkg : runningPkgs) {
+            if (tempHiddenPkgs.contains(pkg)) continue;
             AppEntry entry = findByPackage(pkg);
             if (entry == null) continue;
             final AppEntry app = entry;
@@ -8663,6 +9717,37 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
             item.setOnClickListener(v -> launch(app)); // relaunch = refocus
             // right-click (forwarded by scrcpy) or long-press → app menu
+            item.setOnContextClickListener(v -> {
+                showTaskbarAppMenu(v, app);
+                return true;
+            });
+            item.setOnLongClickListener(v -> {
+                showTaskbarAppMenu(v, app);
+                return true;
+            });
+            openAppsRow.addView(item, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        // v20.27: apps running on the PHONE side (background tasks / live processes) also
+        // get a tile, marked with a small 📱 badge. They are not windows on this desktop, so
+        // a click casts them over; long-press offers 在手机屏幕显示 / 投到外接屏显示.
+        for (String pkg : phonePkgs) {
+            if (runningPkgs.contains(pkg)) continue;
+            if (tempHiddenPkgs.contains(pkg)) continue;
+            AppEntry entry = findByPackage(pkg);
+            if (entry == null) continue;
+            final AppEntry app = entry;
+            final String phonePkg = pkg;
+            ImageView icon = new ImageView(this);
+            icon.setImageDrawable(app.icon);
+            icon.setContentDescription(app.label);
+            LinearLayout item = taskbarTile(icon, true);
+            item.setTooltipText(app.label + " · 手机后台运行");
+            item.setOnClickListener(v -> {
+                dismissPopups();
+                hideDrawer();
+                openCastApp(phonePkg, "max");
+            });
             item.setOnContextClickListener(v -> {
                 showTaskbarAppMenu(v, app);
                 return true;
@@ -8690,6 +9775,11 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
      * asks for its pointer here rather than relying on that walk.
      */
     private LinearLayout taskbarTile(View icon) {
+        return taskbarTile(icon, false);
+    }
+
+    /** v20.27: phoneSide tiles carry a small 📱 badge and a green running dot. */
+    private LinearLayout taskbarTile(View icon, boolean phoneSide) {
         LinearLayout item = new LinearLayout(this);
         item.setOrientation(LinearLayout.VERTICAL);
         item.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -8697,10 +9787,24 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         item.setBackground(tapBackground(0x00000000, theme.hover, theme.win11 ? 6 : 10));
 
         int side = theme.win11 ? dp(compact ? 22 : 26) : dp(compact ? 27 : 34);
-        item.addView(icon, new LinearLayout.LayoutParams(side, side));
+        if (!phoneSide) {
+            item.addView(icon, new LinearLayout.LayoutParams(side, side));
+        } else {
+            FrameLayout box = new FrameLayout(this);
+            box.addView(icon, new FrameLayout.LayoutParams(side, side));
+            TextView badge = new TextView(this);
+            badge.setText("📱");
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(compact ? 7.5f : 8.5f));
+            badge.setGravity(Gravity.CENTER);
+            badge.setBackground(roundedFill(0xCC1B2230, 4));
+            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                    dp(compact ? 13 : 15), dp(compact ? 13 : 15), Gravity.END | Gravity.BOTTOM);
+            box.addView(badge, blp);
+            item.addView(box, new LinearLayout.LayoutParams(side, side));
+        }
 
         View dot = new View(this);
-        dot.setBackground(roundedFill(theme.accent, 2));
+        dot.setBackground(roundedFill(phoneSide ? theme.positive : theme.accent, 2));
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(
                 theme.win11 ? dp(compact ? 12 : 16) : dp(compact ? 10 : 12), dp(3));
         dotLp.topMargin = dp(theme.win11 ? 5 : 3);
@@ -8708,6 +9812,20 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
         DexCursors.apply(item, DexCursors.ROLE_HAND);
         return item;
+    }
+
+    /** Phone-side filter for the taskbar: system apps / preloads stay off the strip. */
+    private boolean isSystemApp(String pkg) {
+        try {
+            android.content.pm.ApplicationInfo ai =
+                    getPackageManager().getApplicationInfo(pkg, 0);
+            boolean system = (ai.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
+            boolean updated = (ai.flags
+                    & android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
+            return system && !updated;
+        } catch (Throwable t) {
+            return true;
+        }
     }
 
     /**
@@ -8950,68 +10068,135 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
 
     private void showTaskbarAppMenu(View anchor, AppEntry app) {
         // v20.6 (TNT-inspired): the tile menu doubles as the window-mode menu.
-        // 1 phone ratio, 2 proportional enlarge, 3 landscape fit, 4 full screen,
-        // 5 restore default window; 0/6/7 keep the original window actions.
-        // v20.6: the taskbar tile menu always opens as its own window on the external
-        // desktop. A PopupMenu is attached to the launcher window, which sits BELOW the
-        // app windows, so a long-press (or right-click that doesn't come through the
-        // shield) showed the menu half-hidden behind the very app it belongs to.
-        DexLog.step("tilemenu", "menu for " + app.label + " anchor=" + anchor.getWidth() + "x" + anchor.getHeight());
+        // v20.27: the first rows switch the app between the phone screen and the external
+        // display (phone-side background apps now get tiles too), then the existing window
+        // actions follow.
+        DexLog.step("tilemenu", "menu for " + app.label + " anchor="
+                + anchor.getWidth() + "x" + anchor.getHeight());
         boolean prevMenuAsWindow = taskbarMenuAsWindow;
         taskbarMenuAsWindow = true;
         try {
-        CaptionService.refreshPinned();
-        final String pinLabel = CaptionService.isPinnedPkg(app.component.getPackageName())
-                ? "取消窗口置顶" : "窗口置顶";
-        showTileMenu(anchor, new String[]{
-                getString(R.string.lx_maximize_restore),
-                "手机比例小窗",
-                "等比放大",
-                "横屏适配（最大化）",
-                "全屏显示",
-                "恢复默认窗口",
-                getString(R.string.lx_close_app),
-                getString(R.string.lx_app_info),
-                pinLabel,
-                "关闭其它应用",
-                "横屏小窗（19.5:9）",
-                "外接屏旋转 0°（正向）",
-                "外接屏旋转 90°",
-                "外接屏旋转 180°",
-                "外接屏旋转 270°",
-                "竖屏全屏（全屏观看）",
-        }, pick -> {
-            String pkg = app.component.getPackageName();
-            if (pick == 0) {
+            CaptionService.refreshPinned();
+            final String pkg = app.component.getPackageName();
+            final boolean onExt = runningPkgs.contains(pkg);
+            final boolean onPhoneIcon = phonePkgs.contains(pkg);
+            final boolean onPhoneTask = phoneTaskPkgs.contains(pkg);
+            final boolean pinned = CaptionService.isPinnedPkg(pkg);
+            final List<String> labels = new ArrayList<>();
+            final List<Runnable> actions = new ArrayList<>();
+
+            if (onExt || onPhoneIcon) {
+                labels.add("在手机屏幕显示");
+                actions.add(() -> showAppOnPhone(app, onExt, onPhoneTask));
+                labels.add("投到外接屏显示");
+                actions.add(() -> showAppOnExternal(app, onExt));
+            }
+            // v20.28: declutter always-on background apps — hide this icon until the app is
+            // closed & reopened (or the desktop restarts); nothing is killed.
+            labels.add("临时隐藏图标（关闭重开恢复）");
+            actions.add(() -> {
+                tempHiddenPkgs.add(pkg);
+                refreshOpenApps();
+                Toast.makeText(this, "已临时隐藏：" + app.label + "（关闭并重新打开应用后恢复）",
+                        Toast.LENGTH_SHORT).show();
+            });
+
+            labels.add(getString(R.string.lx_maximize_restore));
+            actions.add(() -> {
                 // Z50U standalone: the PC request queue has no pump here, so toggle
                 // maximize/restore directly through wmd's WindowChrome. Fall back
                 // to the upstream PC request channel only when no live task is known.
                 if (!CaptionService.toggleMaximisePkg(pkg)) {
                     RequestProvider.enqueue("window", pkg);
                 }
-            } else if (pick >= 1 && pick <= 4) {
-                if (!CaptionService.setWindowModePkg(pkg, pick)) {
-                    Toast.makeText(this, "窗口模式：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+            });
+            labels.add("手机比例小窗");
+            actions.add(() -> {
+                if (!CaptionService.setWindowModePkg(pkg, 1)) toastNoWindow();
+            });
+            labels.add("等比放大");
+            actions.add(() -> {
+                if (!CaptionService.setWindowModePkg(pkg, 2)) toastNoWindow();
+            });
+            labels.add("横屏适配（最大化）");
+            actions.add(() -> {
+                if (!CaptionService.setWindowModePkg(pkg, 3)) toastNoWindow();
+            });
+            labels.add("全屏显示");
+            actions.add(() -> {
+                if (!CaptionService.setWindowModePkg(pkg, 4)) toastNoWindow();
+            });
+            labels.add("恢复默认窗口");
+            actions.add(() -> {
+                if (!CaptionService.setWindowModePkg(pkg, 0)) toastNoWindow();
+            });
+            labels.add(getString(R.string.lx_close_app));
+            actions.add(() -> {
+                // Same for Close: end the app task through wmd on-device; drop the
+                // icon immediately so the menu feels instant.
+                boolean closed = CaptionService.closePkg(pkg);
+                if (!closed && onPhoneIcon) {
+                    // v20.28: a phone-side background app has no external task — close it
+                    // by force-stopping its process (so reopening it restores a 临时隐藏 icon).
+                    if (qsWm == null) qsWm = new WmClient();
+                    final WmClient cc = qsWm;
+                    cc.post(() -> {
+                        try {
+                            cc.forceStop(pkg);
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                    phonePkgs.remove(pkg);
+                    phoneTaskPkgs.remove(pkg);
+                    closed = true;
                 }
-            } else if (pick == 5) {
-                if (!CaptionService.setWindowModePkg(pkg, 0)) {
-                    Toast.makeText(this, "窗口模式：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
-                }            } else if (pick == 10) {
-                if (!CaptionService.setWindowModePkg(pkg, 5)) {
-                    Toast.makeText(this, "窗口模式：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+                if (!closed) RequestProvider.enqueue("close", pkg);
+                appClosedLocally(pkg);
+                Toast.makeText(this, getString(R.string.lx_closing, app.label),
+                        Toast.LENGTH_SHORT).show();
+            });
+            labels.add(getString(R.string.lx_app_info));
+            actions.add(() -> openAppInfo(app));
+            labels.add(pinned ? "取消窗口置顶" : "窗口置顶");
+            actions.add(() -> {
+                // v20.7 (TNT): pin the window on top / release it.
+                boolean on = !CaptionService.isPinnedPkg(pkg);
+                if (!CaptionService.setPinnedPkg(pkg, on)) {
+                    Toast.makeText(this, "窗口置顶：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, (on ? "已置顶：" : "已取消置顶：") + app.label,
+                            Toast.LENGTH_SHORT).show();
                 }
-            } else if (pick >= 11 && pick <= 14) {
-                // v20.14: whole external display rotation (display-level, not this window).
-                final int deg = (pick - 11) * 90;
-                if (qsWm == null) qsWm = new WmClient();
-                final WmClient rotClient = qsWm;
-                rotClient.post(() -> {
-                    final String r = rotClient.tvRot(deg);
-                    runOnUiThread(() -> Toast.makeText(this,
-                            r != null ? "外接屏旋转 " + deg + "°" : "外接屏旋转失败：wmd 未响应",
-                            Toast.LENGTH_SHORT).show());
+            });
+            labels.add("关闭其它应用");
+            actions.add(() -> {
+                // v20.7 (TNT): close every other app window, keep this one.
+                if (!CaptionService.closeOthersPkg(pkg)) {
+                    Toast.makeText(this, "关闭其它应用：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "已关闭其它应用", Toast.LENGTH_SHORT).show();
+                }
+            });
+            labels.add("横屏小窗（19.5:9）");
+            actions.add(() -> {
+                if (!CaptionService.setWindowModePkg(pkg, 5)) toastNoWindow();
+            });
+            for (final int deg : new int[]{0, 90, 180, 270}) {
+                labels.add("外接屏旋转 " + deg + "°" + (deg == 0 ? "（正向）" : ""));
+                actions.add(() -> {
+                    // v20.14: whole external display rotation (display-level, not this window).
+                    if (qsWm == null) qsWm = new WmClient();
+                    final WmClient rotClient = qsWm;
+                    rotClient.post(() -> {
+                        final String r = rotClient.tvRot(deg);
+                        runOnUiThread(() -> Toast.makeText(this,
+                                r != null ? "外接屏旋转 " + deg + "°" : "外接屏旋转失败：wmd 未响应",
+                                Toast.LENGTH_SHORT).show());
+                    });
                 });
-            } else if (pick == 15) {
+            }
+            labels.add("竖屏全屏（全屏观看）");
+            actions.add(() -> {
                 // v20.19: 竖屏全屏（全屏观看）— flip this task to a real system fullscreen root
                 // task (WINDOWMODE 6); WMS letterboxes it to a phone-proportioned window and
                 // Douyin then draws its 「全屏观看」 entry (freeform / 最大化 hides it).
@@ -9021,37 +10206,80 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
                 } else {
                     Toast.makeText(this, "竖屏全屏：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
                 }
-            } else if (pick == 6) {
-                // Same for Close: end the app task through wmd on-device; drop the
-                // icon immediately so the menu feels instant.
-                boolean closed = CaptionService.closePkg(pkg);
-                if (!closed) RequestProvider.enqueue("close", pkg);
-                appClosedLocally(pkg);
-                Toast.makeText(this, getString(R.string.lx_closing, app.label),
-                        Toast.LENGTH_SHORT).show();
-            } else if (pick == 7) {
-                openAppInfo(app);
-            } else if (pick == 8) {
-                // v20.7 (TNT): pin the window on top / release it.
-                boolean on = !CaptionService.isPinnedPkg(pkg);
-                if (!CaptionService.setPinnedPkg(pkg, on)) {
-                    Toast.makeText(this, "窗口置顶：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
-                } else {
-                    Toast.makeText(this, (on ? "已置顶：" : "已取消置顶：") + app.label,
-                            Toast.LENGTH_SHORT).show();
+            });
+
+            showTileMenu(anchor, labels.toArray(new String[0]), pick -> {
+                if (pick >= 0 && pick < actions.size() && actions.get(pick) != null) {
+                    actions.get(pick).run();
                 }
-            } else {
-                // v20.7 (TNT): close every other app window, keep this one.
-                if (!CaptionService.closeOthersPkg(pkg)) {
-                    Toast.makeText(this, "关闭其它应用：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
-                } else {
-                    Toast.makeText(this, "已关闭其它应用", Toast.LENGTH_SHORT).show();
-                }
-            }
-        });
+            });
         } finally {
             taskbarMenuAsWindow = prevMenuAsWindow;
         }
+    }
+
+    private void toastNoWindow() {
+        Toast.makeText(this, "窗口模式：未找到运行中的窗口", Toast.LENGTH_SHORT).show();
+    }
+
+    /** v20.27: "在手机屏幕显示" — raise the phone copy, or move an external task back. */
+    private void showAppOnPhone(AppEntry app, boolean onExt, boolean onPhoneTask) {
+        final String pkg = app.component.getPackageName();
+        if (qsWm == null) qsWm = new WmClient();
+        final WmClient client = qsWm;
+        if (onPhoneTask) {
+            client.post(() -> {
+                boolean ok = client.focusPhone(pkg);
+                runOnUiThread(() -> {
+                    Toast.makeText(this, ok ? "已切到手机屏幕：" + app.label
+                                    : "已在手机屏幕显示：" + app.label, Toast.LENGTH_SHORT).show();
+                    if (ok) handler.postDelayed(phoneAppPoll, 600L);
+                });
+            });
+            return;
+        }
+        if (onExt) {
+            Toast.makeText(this, "正在把 " + app.label + " 切回手机屏幕…", Toast.LENGTH_SHORT).show();
+            client.post(() -> {
+                final String r = client.pullPkg(pkg);
+                runOnUiThread(() -> {
+                    Toast.makeText(this, r != null ? "已切回手机屏幕：" + app.label
+                                    : "切回失败：" + app.label + "（应用可能不允许跨屏移动）",
+                            Toast.LENGTH_SHORT).show();
+                    if (r != null) {
+                        runningPkgs.remove(pkg);
+                        phonePkgs.add(pkg);
+                        phoneTaskPkgs.add(pkg);
+                        refreshOpenApps();
+                        handler.postDelayed(phoneAppPoll, 800L);
+                    }
+                });
+            });
+            return;
+        }
+        // Only a background process on the phone (no task yet, nothing on the TV): let
+        // FOCUSPHONE launch its launcher activity on display 0.
+        client.post(() -> {
+            boolean ok = client.focusPhone(pkg);
+            runOnUiThread(() -> {
+                Toast.makeText(this, ok ? "已在手机屏幕显示：" + app.label
+                                : "无法在手机屏幕显示：" + app.label, Toast.LENGTH_SHORT).show();
+                handler.postDelayed(phoneAppPoll, 600L);
+            });
+        });
+    }
+
+    /** v20.27: "投到外接屏显示" — focus its external window, or cast it from the phone. */
+    private void showAppOnExternal(AppEntry app, boolean onExt) {
+        final String pkg = app.component.getPackageName();
+        if (onExt) {
+            boolean ok = CaptionService.focusPkg(pkg);
+            Toast.makeText(this, ok ? "已切到外接屏：" + app.label : "正在切换到外接屏…",
+                    Toast.LENGTH_SHORT).show();
+            if (ok) return;
+        }
+        dismissPopups();
+        openCastApp(pkg, "max");
     }
 
     private void openAppInfo(AppEntry app) {
@@ -9673,6 +10901,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         }
         hideDrawer();
         dismissPopups();
+        // v20.28: opening (or reopening) an app brings its taskbar icon back after 临时隐藏.
+        if (tempHiddenPkgs.remove(app.component.getPackageName())) refreshOpenApps();
         if (app.linux != null) {
             // Every launch is a new window, as running the program again would
             // be on any desktop; the app decides whether it is a second one.
@@ -10082,6 +11312,8 @@ public class LauncherActivity extends Activity implements WidgetLaunch.Desktop {
         // window. This also closes the MULTIPLE_TASK decision above for the next click:
         // from here on the app counts as "open here", so a second tap refocuses this
         // window instead of minting a second one.
+        // v20.28: launching an app (again) always brings its icon back if it was hidden.
+        tempHiddenPkgs.remove(pkg);
         if (runningPkgs.add(pkg)) refreshOpenApps();
     }
 }

@@ -66,6 +66,7 @@ import java.util.List;
  *   KEY <display> <keycode>                   -> OK          one key, to what has the keyboard
  *   TASKKEY <display> <task> <keycode> [meta] -> OK <ms>     one key, to that window, once it has the keyboard
  *   FOCUS <display>                           -> OK [<task>] the keyboard back to <display>
+ *   MIRRORWIN 0|1                             -> OK 0|1    floating phone-screen mirror window
  *   TOP <display>                             -> OK <task> <pkg> | OK -1 -   what is in front
  *   SHAPE <display> <name>                    -> OK <seq>    the pointer's shape there (CSS name)
  *   SHAPEWAIT <display> <seq> <ms>            -> OK <seq> <name>  …once it is not <seq> (PC)
@@ -1170,7 +1171,62 @@ public final class WmDaemon {
             }
 
             case "CASTSTATE": {
-                out.println(DisplayMirror.stateLine() + castInputState());
+                out.println(DisplayMirror.stateLine() + castInputState() + PhoneMirrorWindow.castState());
+                return;
+            }
+
+            case "MIRRORWIN": {
+                // v20.30: MIRRORWIN 0|1 — toggle the floating phone-screen mirror window
+                // on the external desktop (PhoneMirrorWindow; visible state in CASTSTATE).
+                if (a.length < 2 || (!"0".equals(a[1]) && !"1".equals(a[1]))) {
+                    out.println("ERR usage: MIRRORWIN 0|1");
+                    return;
+                }
+                out.println(PhoneMirrorWindow.setEnabled("1".equals(a[1])));
+                return;
+            }
+
+            case "TEMPFOCUS": {
+                // v20.30: input-method focus follow. TEMPFOCUS <display> temporarily hands the
+                // keyboard/mouse focus to the display the user tapped an input field on;
+                // TEMPFOCUS off hands it back to whatever the 键鼠焦点 setting was before.
+                if (a.length < 2) {
+                    out.println("ERR usage: TEMPFOCUS <display|off>");
+                    return;
+                }
+                if ("off".equalsIgnoreCase(a[1]) || "-1".equals(a[1])) {
+                    tempFocusEnd("ime");
+                    out.println("OK off focus=" + AppTasks.focusedDisplay());
+                    return;
+                }
+                int d = i(a, 1);
+                int ext = DisplayMirror.externalId();
+                if (d != 0 && d != ext) {
+                    out.println("ERR no such display " + d);
+                    return;
+                }
+                int px = a.length > 3 ? i(a, 2) : -1;
+                int py = a.length > 3 ? i(a, 3) : -1;
+                int before = AppTasks.focusedDisplay();
+                tempFocusBegin("ime", d);
+                if (AppTasks.focusedDisplay() == d && px >= 0 && py >= 0) {
+                    // The field's showSoftInput ran while the OTHER display owned focus; after
+                    // the focus handoff taps the field once on THIS display so the keyboard
+                    // actually comes up (tap goes through display input, not accessibility).
+                    sleep(120);
+                    if (!imeShown(d)) {
+                        tapFinger(d, px, py);
+                    }
+                }
+                out.println("OK " + d + " focus=" + AppTasks.focusedDisplay());
+                return;
+            }
+
+            case "IMEVIS": {
+                // v20.30: IMEVIS [display] — is the on-screen keyboard currently shown on
+                // that display (hidden IMM API; window height > 0 when shown).
+                int d = a.length > 1 ? i(a, 1) : 0;
+                out.println("OK " + (imeShown(d) ? 1 : 0));
                 return;
             }
 
@@ -1246,7 +1302,13 @@ public final class WmDaemon {
                                         Rect b = Wm.taskById(ext, top.id).bounds;
                                         // bounds are already on the external display;
                                         // padInput uses the same pixel space as its view.
-                                        boolean sent = padInput(ext).pressTakenBack(b.centerX(), b.centerY());
+                                        boolean sent;
+                                        PhoneMirrorWindow.setTouchSuspended(true);
+                                        try {
+                                            sent = padInput(ext).pressTakenBack(b.centerX(), b.centerY());
+                                        } finally {
+                                            PhoneMirrorWindow.setTouchSuspended(false);
+                                        }
                                         log("focusany: ext press=" + sent + " task=" + top.id
                                                 + " attempt=" + attempt);
                                         if (sent) sleep(140);
@@ -1287,39 +1349,218 @@ public final class WmDaemon {
                     out.println("ERR no app on external display");
                     return;
                 }
-                Wm.moveTaskToDisplay(app.id, 0);
-                // v12: moving an external freeform root task to the phone leaves its
-                // bounds at the external display's logical geometry (e.g. 2560x1371 on
-                // the 1116x2480 phone), so the app renders as a clipped landscape slab
-                // at the top of the screen. Reset the task to the full phone bounds.
-                try {
-                    PhoneScreen ps = PhoneScreen.now();
-                    sleep(350);
-                    Wm.TaskRec moved = Wm.taskById(0, app.id);
-                    Rect full = new Rect(0, 0, ps.width, ps.height);
-                    Object wct = Wm.newTransaction();
-                    // v20.4: returning from an external freeform task must also leave
-                    // freeform windowing mode. Bounds alone made apps such as Douyin render
-                    // as a full-screen freeform slab on the phone: status bar missing,
-                    // content inset by the freeform caption metrics and bottom tabs clipped.
-                    Wm.setWindowingMode(wct, moved.token, 1 /* WINDOWING_MODE_FULLSCREEN */);
-                    Wm.setBounds(wct, moved.token, full);
-                    Wm.setAppBounds(wct, moved.token, full);
-                    Wm.transition(wct);
-                    sleep(250);
-                    try {
-                        Wm.TaskRec check = Wm.taskById(0, app.id);
-                        log("pullapp: " + app.id + " -> display 0 bounds=" + full
-                                + " mode=" + check.windowingMode + " actual=" + check.bounds.toShortString());
-                    } catch (Throwable ignored) {
-                        log("pullapp: " + app.id + " -> display 0 bounds=" + full);
-                    }
-                } catch (Throwable t) {
-                    log("pullapp resize: " + t);
-                }
-                AppTasks.focus(app.id);
+                pullTaskToPhone(app.id, app.pkg);
                 out.println("OK " + app.pkg + " " + app.id);
                 return;
+            }
+
+            case "PULLPKG": {
+                // v20.27: move one named app (not just whatever is on top) from the
+                // external display back to the phone screen, leaving it fullscreen there.
+                if (a.length < 2 || !PACKAGE.matcher(a[1]).matches()) {
+                    out.println("ERR bad package");
+                    return;
+                }
+                int ext = DisplayMirror.externalId();
+                if (ext < 0) {
+                    out.println("ERR no external display");
+                    return;
+                }
+                String pkg = a[1];
+                Wm.TaskRec pick = null;
+                try {
+                    for (Wm.TaskRec t : Wm.tasksOnDisplay(ext)) {
+                        if (!t.visible || t.pkg == null || !t.pkg.equals(pkg)) continue;
+                        if (LAUNCHER.equals(t.pkg)) continue;
+                        pick = t;
+                        break;
+                    }
+                } catch (Throwable t) {
+                    log("pullpkg: list failed: " + t);
+                }
+                if (pick == null) {
+                    out.println("ERR no app on external display");
+                    return;
+                }
+                pullTaskToPhone(pick.taskId, pkg);
+                out.println("OK " + pkg + " " + pick.taskId);
+                return;
+            }
+
+            case "FOCUSPHONE": {
+                // v20.27: bring an app's task on the phone display to the front (the
+                // taskbar's phone-side icons / "在手机屏幕显示" menu entry).
+                if (a.length < 2 || !PACKAGE.matcher(a[1]).matches()) {
+                    out.println("ERR bad package");
+                    return;
+                }
+                String pkg = a[1];
+                Wm.TaskRec pick = null;
+                try {
+                    for (Wm.TaskRec t : Wm.runningTasks()) {
+                        if (t.displayId != 0) continue;
+                        if (pkg.equals(t.pkg)) {
+                            pick = t;
+                            break;
+                        }
+                    }
+                } catch (Throwable t) {
+                    log("focusphone: list failed: " + t);
+                }
+                if (pick == null) {
+                    // No task on the phone (e.g. a background/push-only process): start the
+                    // app's launcher activity on the phone display instead.
+                    try {
+                        String line = "";
+                        for (String l : WmDaemon.sh("cmd package resolve-activity --brief "
+                                + pkg).split("\\r?\\n")) {
+                            l = l.trim();
+                            if (!l.isEmpty()) line = l;
+                        }
+                        int slash = line.indexOf('/');
+                        if (slash > 0 && line.startsWith(pkg)) {
+                            String r = WmDaemon.sh("am start --user 0 --display 0 -n "
+                                    + line + " </dev/null");
+                            if (!r.contains("Error") && !r.contains("Exception")) {
+                                out.println("OK started " + pkg + " on display 0");
+                                return;
+                            }
+                            out.println("ERR start: " + r.trim());
+                            return;
+                        }
+                    } catch (Throwable t) {
+                        log("focusphone launch: " + t);
+                    }
+                    out.println("ERR app not on phone");
+                    return;
+                }
+                try {
+                    AppTasks.focus(pick.taskId);
+                    out.println("OK " + pick.taskId);
+                } catch (Throwable t) {
+                    out.println("ERR focus: " + t);
+                }
+                return;
+            }
+
+            case "PHONEAPPS": {
+                // v20.27: apps running on the phone side, for the taskbar's phone-background
+                // icons: first the tasks on display 0 (from getTasks, which carries the real
+                // topActivity), then app processes from /proc so push-only / background
+                // processes that currently hold no task still show up. Launcher filters to
+                // user apps with a launcher icon.
+                java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+                try {
+                    for (Wm.TaskRec t : Wm.runningTasks()) {
+                        if (t.displayId != 0) continue;
+                        String p = t.pkg == null ? "" : t.pkg;
+                        if (p.isEmpty() || "?".equals(p)) continue;
+                        if (LAUNCHER.equals(p) || "com.android.systemui".equals(p)
+                                || "com.zte.mifavor.launcher".equals(p)) continue;
+                        if (!seen.add(p)) continue;
+                        out.println("APP " + t.taskId + " " + p);
+                    }
+                } catch (Throwable t) {
+                    log("phoneapps tasks: " + t);
+                }
+                try {
+                    // wmd runs as uid 2000 without the readproc group, so /proc/<pid>/cmdline
+                    // of other uids comes back empty here (PROCS only sees its own); the root
+                    // `ps` through su sees every app process on the phone.
+                    String ps = sh("su -c 'ps -A -o USER,NAME'");
+                    java.util.regex.Pattern appUid =
+                            java.util.regex.Pattern.compile("^u\\d+_a\\d+$");
+                    for (String raw : ps.split("\\r?\\n")) {
+                        String line = raw.trim();
+                        if (line.isEmpty() || line.startsWith("USER") || line.startsWith("[")) {
+                            continue;
+                        }
+                        String[] cols = line.split("\\s+");
+                        if (cols.length < 2) continue;
+                        // Only real app uids (u0_aNNN / u10_aNNN); native HAL services also have
+                        // dotted names but run as root/system and are never launchable apps.
+                        if (!appUid.matcher(cols[0]).matches()) continue;
+                        String p = cols[cols.length - 1];
+                        if (p.isEmpty() || p.indexOf('/') >= 0 || p.indexOf('.') < 0) continue;
+                        int colon = p.indexOf(':');
+                        if (colon > 0) p = p.substring(0, colon);
+                        if (p.isEmpty() || p.indexOf('.') < 0) continue;
+                        if (LAUNCHER.equals(p) || "com.android.systemui".equals(p)
+                                || "com.zte.mifavor.launcher".equals(p)
+                                || "android".equals(p)) continue;
+                        if (!seen.add(p)) continue;
+                        out.println("APP 0 " + p);
+                        if (seen.size() >= 200) break;
+                    }
+                } catch (Throwable t) {
+                    log("phoneapps procs: " + t);
+                }
+                out.println("END");
+                return;
+            }
+
+            case "OADENSURE": {
+                // v20.27: phone-side guard / QS tile asks for the OAD desktop on the
+                // external display (TV mode). If it is already there this is a quick OK.
+                String gate = DisplayMirror.waitReady(0, (int) DisplayMirror.READY_WAIT_MS,
+                        "oadensure");
+                if (!gate.startsWith("OK ")) {
+                    out.println(gate);
+                    return;
+                }
+                String reply;
+                try {
+                    reply = DisplayMirror.ensureDesktop();
+                } catch (Throwable t) {
+                    reply = "ERR " + t;
+                }
+                out.println(reply);
+                return;
+            }
+
+            case "WIFI": {
+                // v20.27: taskbar 网络 picker backend (root `cmd wifi` through su).
+                if (a.length < 2) {
+                    out.println("ERR usage: WIFI STATUS|ON|OFF|SCAN|LIST|CONNECT|FORGET");
+                    return;
+                }
+                switch (a[1].toUpperCase()) {
+                    case "STATUS":
+                        out.println(Wifi.statusLine());
+                        return;
+                    case "ON":
+                        out.println(Wifi.setEnabled(true));
+                        return;
+                    case "OFF":
+                        out.println(Wifi.setEnabled(false));
+                        return;
+                    case "SCAN":
+                        out.println(Wifi.startScan());
+                        return;
+                    case "LIST": {
+                        for (String line : Wifi.listLines()) out.println(line);
+                        return;
+                    }
+                    case "CONNECT": {
+                        if (a.length < 5) {
+                            out.println("ERR usage: WIFI CONNECT <b64ssid> <sec> <b64pass|->");
+                            return;
+                        }
+                        out.println(Wifi.connect(a[2], a[3], a[4]));
+                        return;
+                    }
+                    case "FORGET": {
+                        if (a.length < 3) {
+                            out.println("ERR usage: WIFI FORGET <b64ssid>");
+                            return;
+                        }
+                        out.println(Wifi.forget(a[2]));
+                        return;
+                    }
+                    default:
+                        out.println("ERR unknown wifi " + a[1]);
+                        return;
+                }
             }
 
             case "BARS": {
@@ -1693,6 +1934,45 @@ public final class WmDaemon {
                 return;
             }
 
+            case "TOUCHASSIST": {
+                // v20.29: TOUCHASSIST 0|1 — enable click-assist snapping for the
+                // external touchscreen (small accessible targets get a ~22dp halo).
+                if (a.length < 2) {
+                    out.println("ERR usage: TOUCHASSIST 0|1");
+                    return;
+                }
+                TouchRouter.setAssist(!"0".equals(a[1]));
+                out.println("OK " + (!"0".equals(a[1]) ? 1 : 0));
+                return;
+            }
+
+            case "HITTARGETS": {
+                // v20.29: HITTARGETS <display> <l,t,r,b[,candidate]> ... — clickable bounds
+                // from CaptionService's accessibility tree for touch-assist snapping.
+                // candidate=1 (default): snap target for a tap landing just outside it.
+                // candidate=0: absorb-only (our own launcher controls / system overlays):
+                // a tap inside it is left untouched and never snapped elsewhere.
+                if (a.length < 2) {
+                    out.println("ERR usage: HITTARGETS <display> [l,t,r,b ...]");
+                    return;
+                }
+                int d = i(a, 1);
+                java.util.List<int[]> rects = new java.util.ArrayList<>();
+                for (int k = 2; k < a.length && rects.size() < 300; k++) {
+                    String[] f = a[k].split(",");
+                    if (f.length < 4) continue;
+                    try {
+                        int mode = f.length > 4 ? Integer.parseInt(f[4]) : 1;
+                        rects.add(new int[]{Integer.parseInt(f[0]), Integer.parseInt(f[1]),
+                                Integer.parseInt(f[2]), Integer.parseInt(f[3]), mode});
+                    } catch (Throwable ignored) {
+                    }
+                }
+                TouchRouter.setTargets(d, rects);
+                out.println("OK " + rects.size());
+                return;
+            }
+
             case "WHEEL": {
                 // "WHEEL <display> <x> <y> <h> <v>" — the wheel, in notches, which a
                 // touchpad sends in fractions. Up and right are positive.
@@ -1851,6 +2131,201 @@ public final class WmDaemon {
     /** Serializes FOCUSANY handoffs (press → verify → capture start/stop must not interleave). */
     private static final Object FOCUS_LOCK = new Object();
 
+    /** v20.30: on-screen keyboard visible on {@code display} now (parsed from dumpsys input_method). */
+    static boolean imeShown(int display) {
+        try {
+            String out = sh("dumpsys input_method | grep -E 'mInputShown=|mCurTokenDisplayId='");
+            if (out == null || out.isEmpty()) return false;
+            boolean shown = false;
+            int tokenDisplay = -1;
+            for (String line : out.split("\n")) {
+                line = line.trim();
+                if (line.contains("mInputShown=")) {
+                    shown = line.contains("mInputShown=true");
+                } else if (line.startsWith("mCurTokenDisplayId=")) {
+                    try {
+                        tokenDisplay = Integer.parseInt(line.substring("mCurTokenDisplayId=".length()).trim());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (!shown) return false;
+            if (display >= 0 && tokenDisplay >= 0) return tokenDisplay == display;
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    // v20.30: temporary keyboard/mouse focus held while an input field is being typed in
+    // (CaptionService owner "ime") or while the mirror window forwards a phone touch
+    // (PhoneMirrorWindow owner "mirror"). The first hold remembers the focus display and
+    // mouse capture state; the last release restores them.
+    private static final java.util.HashSet<String> tempFocusOwners = new java.util.HashSet<>();
+    private static volatile int tempFocusDisplay = -1;
+    private static int tempFocusRestore = -1;
+    private static boolean tempFocusRestoreMouse;
+    private static int tempFocusRestoreExt = -1;
+    private static long tempFocusLastTouch;
+
+    static void tempFocusBegin(String owner, int display) {
+        synchronized (FOCUS_LOCK) {
+            tempFocusLastTouch = android.os.SystemClock.uptimeMillis();
+            int ext = DisplayMirror.externalId();
+            if (display != 0 && display != ext) return;
+            boolean already = tempFocusOwners.contains(owner) && tempFocusDisplay == display;
+            if (!already) {
+                if (tempFocusOwners.isEmpty()) {
+                    tempFocusRestore = AppTasks.focusedDisplay();
+                    tempFocusRestoreMouse = MouseRouter.active();
+                    tempFocusRestoreExt = ext;
+                }
+                tempFocusOwners.add(owner);
+                tempFocusDisplay = display;
+            }
+            if (AppTasks.focusedDisplay() != display) {
+                if (display == 0) {
+                    focusPhoneForTemp();
+                } else {
+                    if (MouseRouter.active()) MouseRouter.stop();
+                    focusExtForTemp(ext);
+                }
+            }
+            if (!already) {
+                log("tempfocus begin owner=" + owner + " display=" + display
+                        + " restore=" + tempFocusRestore + " now=" + AppTasks.focusedDisplay());
+            }
+        }
+    }
+
+    static void tempFocusEnd(String owner) {
+        synchronized (FOCUS_LOCK) {
+            tempFocusOwners.remove(owner);
+            tempFocusReleaseIfEmptyLocked(owner);
+        }
+    }
+
+    /** Release stale holds (e.g. the launcher was killed by an APK update mid-input). */
+    private static void tempFocusWatchdog() {
+        synchronized (FOCUS_LOCK) {
+            if (tempFocusOwners.isEmpty()) return;
+            long idle = android.os.SystemClock.uptimeMillis() - tempFocusLastTouch;
+            if (idle < 9000L) return;
+            log("tempfocus stale owners=" + tempFocusOwners + " idle=" + idle);
+            tempFocusOwners.clear();
+            tempFocusReleaseIfEmptyLocked("stale");
+        }
+    }
+
+    private static void tempFocusReleaseIfEmptyLocked(String owner) {
+        {
+            if (!tempFocusOwners.isEmpty()) return;
+            int restore = tempFocusRestore;
+            boolean restoreMouse = tempFocusRestoreMouse;
+            int restoreExt = tempFocusRestoreExt;
+            tempFocusDisplay = -1;
+            tempFocusRestore = -1;
+            tempFocusRestoreMouse = false;
+            tempFocusRestoreExt = -1;
+            int now = AppTasks.focusedDisplay();
+            log("tempfocus end owner=" + owner + " restore=" + restore + " now=" + now);
+            if (restore < 0 || restore == now) {
+                if (restore == 0 && restoreMouse) {
+                    int ext = DisplayMirror.externalId();
+                    if (ext > 0 && !MouseRouter.active()) MouseRouter.start(ext);
+                }
+                return;
+            }
+            if (restore == 0) {
+                focusPhoneForTemp();
+                if (restoreMouse) {
+                    int ext = DisplayMirror.externalId();
+                    if (ext > 0) MouseRouter.start(ext);
+                }
+            } else if (restore == restoreExt && restoreExt > 0) {
+                if (MouseRouter.active()) MouseRouter.stop();
+                focusExtForTemp(restoreExt);
+            }
+        }
+    }
+
+    /** Hand the top focused display to the phone screen (like FOCUSANY 0, without mouse capture). */
+    /** A finger tap on {@code display} at (x,y) via AppInput (used to re-show the IME). */
+    private static void tapFinger(int display, int x, int y) {
+        try {
+            AppInput in = padInput(display);
+            synchronized (in) {
+                java.util.TreeMap<Integer, int[]> at = new java.util.TreeMap<>();
+                at.put(90, new int[]{Math.max(0, x), Math.max(0, y)});
+                in.fingersTo(at);
+            }
+            sleep(60);
+            synchronized (in) {
+                in.fingersTo(new java.util.TreeMap<>());
+            }
+            log("tempfocus tap display=" + display + " at " + x + "," + y);
+        } catch (Throwable t) {
+            log("tempfocus tap: " + t);
+        }
+    }
+
+    private static void focusPhoneForTemp() {
+        if (AppTasks.focusedDisplay() == 0) return;
+        try {
+            AppInput in0 = padInput(0);
+            for (int attempt = 0; attempt < 2 && AppTasks.focusedDisplay() != 0; attempt++) {
+                PhoneScreen ps = PhoneScreen.now();
+                boolean sent = in0.pressTakenBack(ps.width / 2, ps.height / 2);
+                if (!sent) {
+                    in0.releaseAll();
+                    sleep(20);
+                    sent = in0.pressTakenBack(ps.width / 2, ps.height / 2);
+                }
+                if (sent) sleep(140);
+                focusTopTask(0);
+                if (AppTasks.focusedDisplay() == 0) break;
+                sleep(60);
+            }
+            if (AppTasks.focusedDisplay() != 0) focusTopTask(0);
+            log("tempfocus phone -> " + AppTasks.focusedDisplay());
+        } catch (Throwable t) {
+            log("tempfocus phone: " + t);
+        }
+    }
+
+    /** Hand the top focused display back to the external desktop (FOCUSANY ext logic). */
+    private static void focusExtForTemp(int ext) {
+        if (ext <= 0 || AppTasks.focusedDisplay() == ext) return;
+        try {
+            for (int attempt = 0; attempt < 2 && AppTasks.focusedDisplay() != ext; attempt++) {
+                if (AppTasks.focusedDisplay() == 0) {
+                    try {
+                        AppTasks.Task top = AppTasks.topApp(ext, LAUNCHER);
+                        if (top != null) {
+                            Rect b = Wm.taskById(ext, top.id).bounds;
+                            boolean sent;
+                            PhoneMirrorWindow.setTouchSuspended(true);
+                            try {
+                                sent = padInput(ext).pressTakenBack(b.centerX(), b.centerY());
+                            } finally {
+                                PhoneMirrorWindow.setTouchSuspended(false);
+                            }
+                            if (sent) sleep(140);
+                        }
+                    } catch (Throwable t) {
+                        log("tempfocus ext press: " + t);
+                    }
+                }
+                giveKeyboard(ext);
+                if (AppTasks.focusedDisplay() == ext) break;
+                sleep(60);
+            }
+            log("tempfocus ext -> " + AppTasks.focusedDisplay());
+        } catch (Throwable t) {
+            log("tempfocus ext: " + t);
+        }
+    }
+
     /** Notches in one WHEEL line, at most: a flick sends a few, never this many. */
     private static final float WHEEL_MAX = 100f;
 
@@ -1939,9 +2414,14 @@ public final class WmDaemon {
             } catch (Throwable ignored) {
             }
         }
+        int tempFocus;
+        synchronized (FOCUS_LOCK) {
+            tempFocus = tempFocusOwners.isEmpty() ? -1 : tempFocusDisplay;
+        }
         return " focus=" + focus + " extPkg=" + pkg + " extTask=" + task
                 + " mouse=" + (MouseRouter.active() ? 1 : 0)
-                + " panel=" + (Screen.isOff() ? 0 : 1);
+                + " panel=" + (Screen.isOff() ? 0 : 1)
+                + " tempFocus=" + tempFocus;
     }
 
     /** Raise the top visible task of a display even if ATM already calls it focused. */
@@ -2317,6 +2797,7 @@ public final class WmDaemon {
             // Keep the Z50U mirror overlay in step with hot-plug, rotation and
             // resolution changes (also re-creates the SF layer after an HDMI reset).
             DisplayMirror.tick();
+            try { tempFocusWatchdog(); } catch (Throwable ignoredTf) {}
             // v20.24: physical mouse capture belongs to the phone display only. Focus can
             // move back to the external desktop without a FOCUS command (touchscreen tap,
             // keyboard handoff, an activity taking focus), which used to leave oad-mouse
@@ -2710,6 +3191,48 @@ public final class WmDaemon {
     }
 
     /** Run a shell command with this process's own authority, stdout back. */
+    /**
+     * v20.27: hand one task from the external display back to the phone screen: the same
+     * move+reshape+focus PULLAPP always did, shared so PULLPKG can target a named app.
+     */
+    private static void pullTaskToPhone(int taskId, String pkg) {
+        Wm.moveTaskToDisplay(taskId, 0);
+        // v12: moving an external freeform root task to the phone leaves its
+        // bounds at the external display's logical geometry (e.g. 2560x1371 on
+        // the 1116x2480 phone), so the app renders as a clipped landscape slab
+        // at the top of the screen. Reset the task to the full phone bounds.
+        try {
+            PhoneScreen ps = PhoneScreen.now();
+            sleep(350);
+            Wm.TaskRec moved = Wm.taskById(0, taskId);
+            Rect full = new Rect(0, 0, ps.width, ps.height);
+            Object wct = Wm.newTransaction();
+            // v20.4: returning from an external freeform task must also leave
+            // freeform windowing mode. Bounds alone made apps such as Douyin render
+            // as a full-screen freeform slab on the phone: status bar missing,
+            // content inset by the freeform caption metrics and bottom tabs clipped.
+            Wm.setWindowingMode(wct, moved.token, 1 /* WINDOWING_MODE_FULLSCREEN */);
+            Wm.setBounds(wct, moved.token, full);
+            Wm.setAppBounds(wct, moved.token, full);
+            Wm.transition(wct);
+            sleep(250);
+            try {
+                Wm.TaskRec check = Wm.taskById(0, taskId);
+                log("pullapp: " + taskId + " (" + pkg + ") -> display 0 bounds=" + full
+                        + " mode=" + check.windowingMode + " actual=" + check.bounds.toShortString());
+            } catch (Throwable ignored) {
+                log("pullapp: " + taskId + " (" + pkg + ") -> display 0 bounds=" + full);
+            }
+        } catch (Throwable t) {
+            log("pullapp resize: " + t);
+        }
+        try {
+            AppTasks.focus(taskId);
+        } catch (Throwable t) {
+            log("pullapp focus: " + t);
+        }
+    }
+
     static String sh(String cmd) {
         if (cmd == null || cmd.trim().isEmpty()) return "";
         try {

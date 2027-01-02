@@ -133,6 +133,22 @@ final class WindowChrome {
     private static int barPx, edgePx, topEdgePx, cornerPx;
     private static int workLeft, workTop, workRight, workBottom;
     private static float density;
+
+    /** v20.29: current display density (for touch-assist snap radii). */
+    static float densityPx() {
+        return density > 0f ? density : 1.5f;
+    }
+
+    // v20.30: read-only view of the external display the chrome is armed on, shared with
+    // the phone-screen mirror window (PhoneMirrorWindow) so it uses the same display
+    // context / WindowManager / main Looper / metrics.
+    static android.os.Handler handler() { return main; }
+    static Context shellCtx() { return shellContext; }
+    static Context displayCtx() { return displayContext; }
+    static WindowManager chromeWm() { return windowManager; }
+    static int chromeDisplayId() { return displayId; }
+    static int chromeRealW() { return realWidth; }
+    static int chromeRealH() { return realHeight; }
     private static Display display;
     private static DisplayManager displayManager;
     private static WindowManager windowManager;
@@ -166,6 +182,15 @@ final class WindowChrome {
 
     private static final SparseArray<Entry> entries = new SparseArray<>();
     private static final Set<Integer> strippedIds = new HashSet<>();
+    /**
+     * v20.27: task id -> rectangles occupied by the visible tasks ABOVE it (topmost first),
+     * refreshed every poll. The edge strips are separate overlay windows, so a covered
+     * window's border line (and its touchable resize strip) would otherwise stay painted on
+     * top of the foreground window that covers it. layoutOverlays parks any strip whose
+     * rectangle intersects one of these.
+     */
+    private static final java.util.HashMap<Integer, java.util.ArrayList<Rect>> higherByTask =
+            new java.util.HashMap<>();
     // v11: tasks whose close button was just pressed. The close is an async binder call
     // and MyOS can keep listing the task as visible for a poll or two; without this the
     // poll re-created a title bar for the dying task, and if its strip transaction then
@@ -883,11 +908,13 @@ final class WindowChrome {
         main.removeCallbacks(POLL);
         main.post(POLL);
         updateTaskbarRevealLocked();
+        PhoneMirrorWindow.onDisplayReady(wanted);
         return true;
     }
 
     private static void stopLocked() {
         enabled = false;
+        PhoneMirrorWindow.onDisplayLost(displayId);
         TaskbarShield.hide();
         main.removeCallbacks(POLL);
         main.removeCallbacks(TASK_KICK);
@@ -918,6 +945,7 @@ final class WindowChrome {
     /** Remove all chrome while the display is off or the phone is on its keyguard. */
     private static void pauseLocked() {
         if (!paused) log("pausing (display off or keyguard)");
+        PhoneMirrorWindow.onChromePause(true);
         TaskbarShield.hide();
         paused = true;
         interaction = null;
@@ -1132,6 +1160,7 @@ final class WindowChrome {
         if (paused) {
             paused = false;
             log("resuming chrome");
+            PhoneMirrorWindow.onChromePause(false);
         }
         refreshMetricsLocked();
 
@@ -1243,6 +1272,7 @@ final class WindowChrome {
         // it. The desktop / ZTE launcher occlude everything below them; a fullscreen task
         // occludes all others (only its exit pill is shown).
         HashSet<Integer> chromeAllowed = new HashSet<>();
+        higherByTask.clear();
         int topAppTaskId = -1;
         boolean taskbarMenuUp = false;
         {
@@ -1263,7 +1293,8 @@ final class WindowChrome {
                 boolean launcher = isDesktopTask(t) || "com.zte.mifavor.launcher".equals(t.pkg);
                 if (launcher) {
                     Rect hr = new Rect(t.bounds);
-                    if (t.bounds.top > 0) hr.top -= barPx;
+                    if (barAtBottom) hr.bottom += barPx;
+                    else if (t.bounds.top > 0) hr.top -= barPx;
                     higher.add(hr);
                     continue;
                 }
@@ -1271,15 +1302,22 @@ final class WindowChrome {
                     // v20.19: the 竖屏全屏 system-fullscreen root task occludes everything
                     // below it (like a full-bounds freeform window) and owns only its exit pill.
                     if (t.taskId == phoneFullTaskId) {
+                        higherByTask.put(t.taskId, new java.util.ArrayList<>(higher));
                         if (topAppTaskId < 0) topAppTaskId = t.taskId;
                         higher.add(new Rect(t.bounds));
                         chromeAllowed.add(t.taskId);
                     }
                     continue;
                 }
+                // Snapshot what is above THIS task before adding its own footprint.
+                higherByTask.put(t.taskId, new java.util.ArrayList<>(higher));
                 if (topAppTaskId < 0) topAppTaskId = t.taskId;
-                Rect bar = new Rect(t.bounds.left, t.bounds.top - barPx,
-                        t.bounds.right, t.bounds.top);
+                // v20.27: in bottom-bar mode the title bar sits BELOW the content, so the
+                // occlusion test has to look at that rectangle (and the task's footprint
+                // must include it) rather than the old top-strip geometry.
+                Rect bar = barAtBottom
+                        ? new Rect(t.bounds.left, t.bounds.bottom, t.bounds.right, t.bounds.bottom + barPx)
+                        : new Rect(t.bounds.left, t.bounds.top - barPx, t.bounds.right, t.bounds.top);
                 boolean blocked = false;
                 if (bar.height() > 0) {
                     for (Rect hr : higher) {
@@ -1288,7 +1326,8 @@ final class WindowChrome {
                 }
                 if (!blocked) chromeAllowed.add(t.taskId);
                 Rect occ = new Rect(t.bounds);
-                if (t.bounds.top > 0) occ.top -= barPx;
+                if (barAtBottom) occ.bottom += barPx;
+                else if (t.bounds.top > 0) occ.top -= barPx;
                 higher.add(occ);
             }
         }
@@ -1490,6 +1529,14 @@ final class WindowChrome {
                 applyStrip(e, e.bounds, false);
             }
             layoutOverlays(e);
+        }
+        // v20.27: window stacking changes which edges are covered even when no task's own
+        // bounds changed; re-run the (idempotent, only-updates-on-change) overlay layout for
+        // every tracked window so parked/restored strips follow the new z-order.
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.valueAt(i);
+            if (e.suppressed) continue;
+            if (e.fullscreen ? e.fullExit != null : e.bar != null) layoutOverlays(e);
         }
         applyReflowLocked(now);
         updateTaskbarShieldLocked(tasks, frontTask, desktopOnTop);
@@ -2466,9 +2513,19 @@ final class WindowChrome {
         int maxBottomY = Math.max(0, Math.min(maxY, workBottom - edgePx));
         int bottomY = Math.max(0, Math.min(maxBottomY, b.bottom - edgePx));
         int sideH = Math.max(1, b.height());
-        layoutEdge(e.leftEdge, e.leftLp, leftX, b.top, edgePx, sideH, b.left - leftX);
-        layoutEdge(e.rightEdge, e.rightLp, rightX, b.top, edgePx, sideH, b.right - rightX);
-        layoutEdge(e.bottomEdge, e.bottomLp, b.left, bottomY, w, edgePx, b.bottom - bottomY);
+        // v20.27: a resize strip is its own overlay window, so while ANOTHER window lies
+        // above this one its strip would still be painted (and stay touchable) over that
+        // higher window. Park each strip whose rectangle intersects anything above this
+        // task; the topmost window keeps all of its edges.
+        layoutEdgeMaybeOccluded(e, e.leftEdge, e.leftLp,
+                new Rect(leftX, b.top, leftX + edgePx, b.top + sideH),
+                leftX, b.top, edgePx, sideH, b.left - leftX);
+        layoutEdgeMaybeOccluded(e, e.rightEdge, e.rightLp,
+                new Rect(rightX, b.top, rightX + edgePx, b.top + sideH),
+                rightX, b.top, edgePx, sideH, b.right - rightX);
+        layoutEdgeMaybeOccluded(e, e.bottomEdge, e.bottomLp,
+                new Rect(b.left, bottomY, b.left + w, bottomY + edgePx),
+                b.left, bottomY, w, edgePx, b.bottom - bottomY);
         // v20.7: in BOTTOM title-bar mode the top edge of the content has no title bar to
         // carry the top resize zone, so this dedicated grip strip takes it over. Top-bar
         // mode keeps the resize zone inside the title bar itself and parks the strip off
@@ -2477,12 +2534,38 @@ final class WindowChrome {
             if (barAtBottom) {
                 int topY = Math.max(0, b.top - outer);
                 int topH = Math.max(1, (b.top - topY) + inner);
-                layoutEdge(e.topEdge, e.topLp, b.left, topY, w, topH, Math.max(1, b.top - topY));
+                layoutEdgeMaybeOccluded(e, e.topEdge, e.topLp,
+                        new Rect(b.left, topY, b.left + w, topY + topH),
+                        b.left, topY, w, topH, Math.max(1, b.top - topY));
             } else if (e.topLp.width != 1 || e.topLp.height != 1
                     || e.topLp.x != -4 || e.topLp.y != -4) {
                 layoutEdge(e.topEdge, e.topLp, -4, -4, 1, 1, 0);
             }
         }
+    }
+
+    /** v20.27: lay out a resize strip unless a higher window's rectangle covers it. */
+    private static void layoutEdgeMaybeOccluded(Entry e, View v, WindowManager.LayoutParams lp,
+                                                Rect strip, int x, int y, int w, int h, int linePos) {
+        if (v == null || lp == null) return;
+        if (coveredByHigher(e.taskId, strip)) {
+            // Park off screen: a 1x1 transparent window at -4,-4 draws nothing and cannot
+            // swallow touches meant for the window above.
+            if (lp.width != 1 || lp.height != 1 || lp.x != -4 || lp.y != -4) {
+                layoutEdge(v, lp, -4, -4, 1, 1, 0);
+            }
+            return;
+        }
+        layoutEdge(v, lp, x, y, w, h, linePos);
+    }
+
+    private static boolean coveredByHigher(int taskId, Rect r) {
+        java.util.ArrayList<Rect> above = higherByTask.get(taskId);
+        if (above == null || above.isEmpty()) return false;
+        for (Rect hr : above) {
+            if (Rect.intersects(hr, r)) return true;
+        }
+        return false;
     }
 
     private static void layoutEdge(View v, WindowManager.LayoutParams lp,

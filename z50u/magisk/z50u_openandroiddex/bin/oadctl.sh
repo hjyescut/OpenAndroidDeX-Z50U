@@ -212,10 +212,22 @@ ensure_a11y_bound() {
         *":$A11Y:"*) ;;
         *) return 0 ;;
     esac
-    if dumpsys accessibility 2>/dev/null | grep -q 'label=Open Android DeX'; then
+    a11y_dump=$(dumpsys accessibility 2>/dev/null)
+    bound=0
+    echo "$a11y_dump" | grep -q 'Bound services:{.*label=Open Android DeX' && bound=1
+    # v20.29: after an APK update / hard process death MyOS keeps the service in
+    # Bound services but also lists it under Crashed services; in that state
+    # CaptionService.getServiceInfo() is null and getWindowsOnAllDisplays()
+    # returns nothing, so 触控辅助 sees no clickable targets (and phones' taskbar
+    # overlay ownership is stale). Toggling our component clears the flag.
+    if [ "$bound" = 1 ] && ! echo "$a11y_dump" | grep -q 'Crashed services:{.*CaptionService'; then
         return 0
     fi
-    log "accessibility service enabled but not bound — rebinding"
+    if echo "$a11y_dump" | grep -q 'Crashed services:{.*CaptionService'; then
+        log "accessibility service marked crashed — rebinding"
+    else
+        log "accessibility service enabled but not bound — rebinding"
+    fi
     rest=$(printf '%s' "$enabled" | sed -e "s|$A11Y||" -e 's|::*|:|g' -e 's|^:||' -e 's|:$||')
     if [ -z "$rest" ]; then
         settings delete secure enabled_accessibility_services >/dev/null 2>&1

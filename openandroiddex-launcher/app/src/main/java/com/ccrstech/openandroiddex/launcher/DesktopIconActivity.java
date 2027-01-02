@@ -52,25 +52,18 @@ public final class DesktopIconActivity extends Activity {
     }
 
     private void open() {
-        LauncherActivity shell = LauncherActivity.desktopShell();
-        int desktop = shell == null ? -1 : shell.displayId();
+        // v20.27: the app icon is a normal app entry now — always open the phone-side OAD
+        // home (state, 投屏中心 entry, guard switch, desktop relaunch). Previously a desktop
+        // already running elsewhere answered this tap with only a toast and finished, which
+        // felt like the icon was broken; and a bare LauncherActivity start put a desktop
+        // shell on the phone screen with no way to reach the cast controls.
         int here = getWindowManager().getDefaultDisplay().getDisplayId();
-        if (desktop > Display.DEFAULT_DISPLAY && desktop != here) {
-            DexLog.step("launcher", "app icon on display " + here
-                    + ": the desktop is running on display " + desktop + " — left there");
-            Toast.makeText(this, getString(R.string.lx_desktop_elsewhere), Toast.LENGTH_LONG).show();
-            finish();
-            return;
-        }
-        // NEW_TASK because the desktop belongs in its own task, never in this one — and
-        // because this activity is finishing out from under it. Started from here, so it
-        // opens on this display: the phone's screen for the phone's icon, as before.
+        DexLog.step("launcher", "app icon on display " + here + " → OAD phone home");
         try {
-            startActivity(new Intent(this, LauncherActivity.class)
-                    .setAction(Intent.ACTION_MAIN)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            startActivity(new Intent(this, OadPhoneActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
         } catch (Exception e) {
-            DexLog.warn("launcher", "app icon: cannot open the desktop", e);
+            DexLog.warn("launcher", "app icon: cannot open OAD phone home", e);
         }
         finish();
     }

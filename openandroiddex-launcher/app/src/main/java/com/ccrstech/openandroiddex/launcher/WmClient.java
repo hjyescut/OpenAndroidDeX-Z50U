@@ -754,10 +754,276 @@ final class WmClient {
         return r != null && r.startsWith("OK") ? r : null;
     }
 
-    private synchronized String requestLong(String command) {
+    // ---- v20.27: 网络 picker / phone-side app switch / OAD guard -----------------
+
+    /** v20.27: Wi-Fi state as {enabled, ssid, ip} or null. */
+    static final class WifiStatus {
+        boolean enabled;
+        String ssid = "";
+        String ip = "";
+    }
+
+    WifiStatus wifiStatus() {
+        String r = requestLongTimeout("WIFI STATUS", 9000);
+        if (r == null || !r.startsWith("OK ")) return null;
+        String[] p = r.trim().split("\\s+");
+        if (p.length < 4) return null;
+        WifiStatus st = new WifiStatus();
+        st.enabled = "1".equals(p[1]);
+        st.ssid = unb64(p[2]);
+        st.ip = unb64(p[3]);
+        return st;
+    }
+
+    boolean wifiEnabled(boolean on) {
+        String r = requestLongTimeout("WIFI " + (on ? "ON" : "OFF"), 12000);
+        return r != null && r.startsWith("OK");
+    }
+
+    boolean wifiScan() {
+        String r = requestLongTimeout("WIFI SCAN", 12000);
+        return r != null && r.startsWith("OK");
+    }
+
+    static final class WifiNet {
+        String ssid = "";
+        int rssi = -127;
+        int freq = 0;
+        String security = "open";
+        boolean saved;
+        boolean connected;
+    }
+
+    /** Merged scanned + saved networks (topmost useful first); null when wmd is absent. */
+    List<WifiNet> wifiList() {
+        List<WifiNet> nets = new ArrayList<>();
+        synchronized (this) {
+            if (!connectSlow(15000)) return null;
+            try {
+                out.println("WIFI LIST");
+                String line;
+                boolean sawEnd = false;
+                while ((line = in.readLine()) != null) {
+                    if ("END".equals(line)) {
+                        sawEnd = true;
+                        break;
+                    }
+                    if (line.startsWith("ERR")) {
+                        close();
+                        return null;
+                    }
+                    if (!line.startsWith("WIFI ")) continue;
+                    String[] p = line.trim().split("\\s+");
+                    if (p.length < 7) continue;
+                    WifiNet n = new WifiNet();
+                    n.ssid = unb64(p[1]);
+                    try {
+                        n.rssi = Integer.parseInt(p[2]);
+                        n.freq = Integer.parseInt(p[3]);
+                    } catch (NumberFormatException ignored) {
+                    }
+                    n.security = p[4];
+                    n.saved = "1".equals(p[5]);
+                    n.connected = "1".equals(p[6]);
+                    nets.add(n);
+                }
+                if (!sawEnd) {
+                    close();
+                    return null;
+                }
+                restoreTimeout();
+            } catch (Exception e) {
+                close();
+                return null;
+            }
+        }
+        return nets;
+    }
+
+    String wifiConnect(String ssid, String security, String passphrase) {
+        String sec = security == null || security.isEmpty() ? "open" : security;
+        String pass = (passphrase == null || passphrase.isEmpty())
+                ? "-" : b64(passphrase);
+        String r = requestLongTimeout("WIFI CONNECT " + b64(ssid) + " " + sec + " " + pass,
+                16000);
+        return r == null ? "ERR wmd 未响应" : r;
+    }
+
+    boolean wifiForget(String ssid) {
+        String r = requestLongTimeout("WIFI FORGET " + b64(ssid), 10000);
+        return r != null && r.startsWith("OK");
+    }
+
+    static final class PhoneApp {
+        int taskId;
+        String pkg = "";
+    }
+
+    /** v20.27: distinct app tasks on the phone display (background-running apps). */
+    List<PhoneApp> phoneApps() {
+        synchronized (this) {
+            boolean had = socket != null;
+            List<PhoneApp> once = phoneAppsOnce();
+            if (once == null && had) once = phoneAppsOnce();
+            return once == null ? null : once;
+        }
+    }
+
+    private List<PhoneApp> phoneAppsOnce() {
+        List<PhoneApp> apps = new ArrayList<>();
         if (!connect()) return null;
         try {
-            if (socket != null) socket.setSoTimeout(6000);
+            out.println("PHONEAPPS");
+            String line;
+            boolean sawEnd = false;
+            while ((line = in.readLine()) != null) {
+                if ("END".equals(line)) {
+                    sawEnd = true;
+                    break;
+                }
+                if (line.startsWith("ERR")) break;
+                if (!line.startsWith("APP ")) continue;
+                String[] p = line.trim().split("\\s+");
+                if (p.length < 3) continue;
+                PhoneApp a = new PhoneApp();
+                try {
+                    a.taskId = Integer.parseInt(p[1]);
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                a.pkg = p[2];
+                apps.add(a);
+            }
+            if (!sawEnd) {
+                close();
+                return null;
+            }
+        } catch (Exception e) {
+            close();
+            return null;
+        }
+        return apps;
+    }
+
+    /** v20.27: move one named app's external task back to the phone screen; null/ERR otherwise. */
+    String pullPkg(String pkg) {
+        String r = requestLongTimeout("PULLPKG " + pkg, 7000);
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
+    /** v20.27: raise the app's task on the phone screen. */
+    boolean focusPhone(String pkg) {
+        String r = requestLongTimeout("FOCUSPHONE " + pkg, 3000);
+        return r != null && r.startsWith("OK");
+    }
+
+    /** v20.27: ensure the OAD desktop is up on the external display (phone QS guard/tile). */
+    String oadEnsure() {
+        String r = requestLongTimeout("OADENSURE", 9000);
+        return r != null && r.startsWith("OK") ? r : null;
+    }
+
+    /** v20.29: enable/disable touch click-assist snapping in wmd (external touchscreen). */
+    boolean touchAssist(boolean on) {
+        String r = requestLongTimeout("TOUCHASSIST " + (on ? 1 : 0), 3000);
+        return r != null && r.startsWith("OK");
+    }
+
+    /** v20.29: clickable node bounds for touch-assist target snapping (logical display px). */
+    boolean hitTargets(int displayId, java.util.List<int[]> rects) {
+        StringBuilder b = new StringBuilder("HITTARGETS ").append(displayId);
+        if (rects != null) {
+            for (int[] r : rects) {
+                if (r == null || r.length < 4) continue;
+                b.append(' ').append(r[0]).append(',').append(r[1]).append(',')
+                        .append(r[2]).append(',').append(r[3]);
+                if (r.length > 4) b.append(',').append(r[4]);
+            }
+        }
+        String r = requestLongTimeout(b.toString(), 3000);
+        return r != null && r.startsWith("OK");
+    }
+
+    /** v20.30: floating phone-screen mirror window on the external desktop. */
+    boolean mirrorWindow(boolean on) {
+        String r = requestLongTimeout("MIRRORWIN " + (on ? 1 : 0), 3000);
+        return r != null && r.startsWith("OK");
+    }
+
+    /** v20.30: input-method focus follow — temporarily hand focus to a display. */
+    boolean tempFocus(int display) {
+        String r = requestLongTimeout("TEMPFOCUS " + display, 4500);
+        return r != null && r.startsWith("OK");
+    }
+
+    /** As above; when focus had to be switched, wmd taps this point so the IME re-opens. */
+    boolean tempFocusTap(int display, int x, int y) {
+        String r = requestLongTimeout("TEMPFOCUS " + display + " " + x + " " + y, 4500);
+        return r != null && r.startsWith("OK");
+    }
+
+    /** v20.30: input finished — restore the previous 键鼠焦点 setting. */
+    boolean tempFocusOff() {
+        String r = requestLongTimeout("TEMPFOCUS off", 4500);
+        return r != null && r.startsWith("OK");
+    }
+
+    /** v20.30: on-screen keyboard visible on display: 1 yes, 0 no, -1 wmd unavailable. */
+    int imeVisible(int display) {
+        String r = requestLongTimeout("IMEVIS " + display, 2500);
+        if (r == null) return -1;
+        r = r.trim();
+        if (r.equals("OK 1")) return 1;
+        if (r.equals("OK 0")) return 0;
+        return -1;
+    }
+
+    private static String b64(String s) {
+        try {
+            return android.util.Base64.encodeToString(
+                    (s == null ? "" : s).getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    android.util.Base64.NO_WRAP);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static String unb64(String s) {
+        if (s == null || s.isEmpty() || "-".equals(s)) return "";
+        try {
+            return new String(android.util.Base64.decode(s, android.util.Base64.NO_WRAP),
+                    java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return s;
+        }
+    }
+
+    private synchronized boolean connectSlow(int timeoutMs) {
+        if (!connect()) return false;
+        try {
+            if (socket != null) socket.setSoTimeout(timeoutMs);
+            return true;
+        } catch (Exception e) {
+            close();
+            return false;
+        }
+    }
+
+    private synchronized void restoreTimeout() {
+        try {
+            if (socket != null) socket.setSoTimeout(READ_TIMEOUT_MS);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private synchronized String requestLong(String command) {
+        return requestLongTimeout(command, 6000);
+    }
+
+    private synchronized String requestLongTimeout(String command, int timeoutMs) {
+        if (!connect()) return null;
+        try {
+            if (socket != null) socket.setSoTimeout(timeoutMs);
         } catch (Exception ignored) {
         }
         String reply = attempt(command);
@@ -765,12 +1031,7 @@ final class WmClient {
             close();
             reply = attempt(command);
         }
-        if (socket != null) {
-            try {
-                socket.setSoTimeout(READ_TIMEOUT_MS);
-            } catch (Exception ignored) {
-            }
-        }
+        restoreTimeout();
         return reply;
     }
 

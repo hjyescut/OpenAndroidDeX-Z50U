@@ -76,6 +76,39 @@ final class PhoneCastBar {
         }
     }
 
+    /** v20.28: the OAD phone home / QS tile is on the phone screen — never auto-shade it. */
+    static volatile boolean entryForeground;
+
+    static void setEntryForeground(boolean on) {
+        entryForeground = on;
+        if (on) dismissBurnShadeFromEntry();
+    }
+
+    /** v20.27: OAD phone home / QS tile — drop the idle burn-in black shade for a screen. */
+    static void dismissBurnShadeFromEntry() {
+        final PhoneCastBar b = inst;
+        if (b == null) return;
+        b.main.post(() -> {
+            if (b.burnShadeOn) b.hideBurnShade(true);
+        });
+    }
+
+    /** v20.27: phone-side OAD entry / QS tile — is the cast bar (CaptionService) alive? */
+    static boolean isRunning() {
+        return inst != null;
+    }
+
+    /** v20.27: open the full 投屏中心 panel on the phone from the OAD phone home / QS tile. */
+    static boolean showPanelFromEntry() {
+        final PhoneCastBar b = inst;
+        if (b == null) return false;
+        b.main.post(() -> {
+            b.hideQuickMenu();
+            b.showMenu();
+        });
+        return true;
+    }
+
     /** v20.20: desktop 投屏中心 reads/toggles the phone burn-in shade through these hooks. */
     static boolean isBurnShadeOn() {
         return inst != null && inst.burnShadeOn;
@@ -158,6 +191,8 @@ final class PhoneCastBar {
     private LinearLayout mirrorAdaptBox;
     private TextView mirrorAdaptState;
     private TextView audioOutNow;
+    private TextView touchAssistBtn;
+    private TextView mirrorWinBtn;
     private final List<TextView> audioOutChips = new ArrayList<>();
     private final List<AudioOutputs.Out> audioOutList = new ArrayList<>();
     private TextView mirrorLandBtn;
@@ -799,6 +834,8 @@ final class PhoneCastBar {
         mirrorAdaptBox = null;
         mirrorAdaptState = mirrorLandBtn = mirrorPortBtn = null;
         audioOutNow = null;
+        touchAssistBtn = null;
+        mirrorWinBtn = null;
         audioOutChips.clear();
         audioOutList.clear();
         resDrop = dpiDrop = null;
@@ -942,6 +979,36 @@ final class PhoneCastBar {
         audioOutHint.setLineSpacing(dp(1), 1.05f);
         audioOutHint.setPadding(0, dp(3), 0, 0);
         panel.addView(audioOutHint);
+
+        // v20.29: 触控辅助 — small controls get a ~22dp snapping halo; no dpi/res change.
+        panel.addView(divider());
+        panel.addView(sectionLabel("触控辅助（小图标点击容错）"));
+        LinearLayout taRow = row();
+        touchAssistBtn = chipView(phoneCtx, "点击容错：关", this::toggleTouchAssist);
+        taRow.addView(touchAssistBtn);
+        panel.addView(taRow);
+        TextView taHint = new TextView(phoneCtx);
+        taHint.setText("不改变分辨率/DPI：点击落在小控件附近约 22dp 内会吸附到控件中心；拖动、长按、多指不受影响。");
+        taHint.setTextColor(FAINT);
+        taHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        taHint.setLineSpacing(dp(1), 1.05f);
+        taHint.setPadding(0, dp(3), 0, 0);
+        panel.addView(taHint);
+
+        // v20.30: floating phone-screen mirror window on the external desktop
+        panel.addView(divider());
+        panel.addView(sectionLabel("手机屏幕镜像窗口（外接桌面悬浮窗）"));
+        LinearLayout mwRow = row();
+        mirrorWinBtn = chipView(phoneCtx, "镜像窗口：关", this::toggleMirrorWindow);
+        mwRow.addView(mirrorWinBtn);
+        panel.addView(mwRow);
+        TextView mwHint = new TextView(phoneCtx);
+        mwHint.setText("把手机屏幕画面镜像成一个可拖动、可缩放的外接桌面窗口（类似小窗，仅 TV 模式显示；窗口内可直接触控操作手机，右上角 ✕ 关闭）。");
+        mwHint.setTextColor(FAINT);
+        mwHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        mwHint.setLineSpacing(dp(1), 1.05f);
+        mwHint.setPadding(0, dp(3), 0, 0);
+        panel.addView(mwHint);
 
         // v20.25: mirror picture adaptation (phone display logical size/dpi override)
         mirrorAdaptBox = new LinearLayout(phoneCtx);
@@ -1253,13 +1320,13 @@ final class PhoneCastBar {
                 // second tap on the phone centre. Mirror input is injected directly, so
                 // never chase ATM focus back to the external display in mirror mode.
                 if (s != null && s.ext > 0 && menuRoot == null && focusWanted != 0
-                        && !"mirror".equals(s.mode) && s.focus != s.ext) {
+                        && !"mirror".equals(s.mode) && s.focus != s.ext && s.tempFocus < 0) {
                     final int ext = s.ext;
                     // v20.2: hand over completely (stop the phone mouse capture, press the
                     // external window and give it the keyboard). Plain FOCUS only moved ATM
                     // bookkeeping: capture stayed active and focus remained unstable.
                     wm.post(() -> wm.focusAny(ext));
-                } else if (s != null && s.ext > 0 && pinnedPhone && s.focus != 0) {
+                } else if (s != null && s.ext > 0 && pinnedPhone && s.focus != 0 && s.tempFocus < 0) {
                     // Pinned to phone across service restarts / HDMI id renumbering:
                     // re-assert the phone handoff (throttled so a failing switch cannot spin).
                     long now = android.os.SystemClock.uptimeMillis();
@@ -1398,7 +1465,8 @@ final class PhoneCastBar {
         if (!attached) return;
         boolean cond = autoBurnMin > 0 && !burnShadeOn && state.ext > 0
                 && state.panel != 0 && !panelOff && "tv".equals(state.mode)
-                && state.focus == state.ext && menuRoot == null && quickRoot == null;
+                && state.focus == state.ext && menuRoot == null && quickRoot == null
+                && !entryForeground;
         long now = android.os.SystemClock.uptimeMillis();
         if (!cond) {
             idleSince = 0;
@@ -1664,6 +1732,16 @@ final class PhoneCastBar {
             fitBtn.setText(state.fit ? "开" : "关");
             styleChip(fitBtn, state.fit);
         }
+        if (touchAssistBtn != null) {
+            boolean ta = TouchAssist.isEnabled(phoneCtx);
+            touchAssistBtn.setText("点击容错：" + (ta ? "开" : "关"));
+            styleChip(touchAssistBtn, ta);
+        }
+        if (mirrorWinBtn != null) {
+            boolean mw = state.mirrorWin;
+            mirrorWinBtn.setText("镜像窗口：" + (mw ? "开" : "关"));
+            styleChip(mirrorWinBtn, mw);
+        }
 
         boolean tvActive = extOn && "tv".equals(state.mode);
         boolean mirrorNow = extOn && "mirror".equals(state.mode);
@@ -1862,6 +1940,29 @@ final class PhoneCastBar {
         applyDpi(d);
     }
 
+    /** v20.30: floating phone-screen mirror window toggle (wmd MIRRORWIN). */
+    private void toggleMirrorWindow() {
+        final boolean next = state == null || !state.mirrorWin;
+        toast(next ? "手机屏幕镜像窗口：已开启（仅 TV 模式桌面显示）" : "手机屏幕镜像窗口：已关闭");
+        wm.post(() -> {
+            wm.mirrorWindow(next);
+            main.postDelayed(() -> {
+                if (attached) refreshOnce();
+            }, 500);
+        });
+        main.postDelayed(() -> {
+            if (attached) refreshOnce();
+        }, 350);
+    }
+
+    /** v20.29: touch click-assist toggle (shared pref + wmd TOUCHASSIST). */
+    private void toggleTouchAssist() {
+        boolean next = !TouchAssist.isEnabled(phoneCtx);
+        TouchAssist.setEnabled(phoneCtx, next);
+        toast(next ? "触控辅助已开启：小控件点击自动吸附（不改分辨率/DPI）" : "触控辅助已关闭");
+        updateMenuState();
+    }
+
     private void toggleFit() {
         final boolean target = !state.fit;
         toast(target ? "已开启智能去黑边：自动识别视频区域并铺满" : "已关闭视频去黑边");
@@ -1902,6 +2003,14 @@ final class PhoneCastBar {
                 if (attached) refreshOnce();
             }, 450);
         });
+    }
+
+    /** v20.30: 键鼠焦点 choice from the desktop 投屏中心 — persists like the phone panel's chips. */
+    static boolean focusSetting(int display) {
+        PhoneCastBar p = inst;
+        if (p == null || !p.attached) return false;
+        p.focusTo(display);
+        return true;
     }
 
     /** v20.19: show the 窗口 / 最大化 / 全屏 / 竖屏全屏 choices for the cast button. */
@@ -2392,10 +2501,12 @@ final class PhoneCastBar {
         int destL, destT, destR, destB;
         int focus = -1, extTask = -1;
         int panel = 1;
+        int tempFocus = -1;
         int rot = 0;
         int auto = 0, lock = 0;
         int phoneW = 0, phoneH = 0, phoneDpi = 0, phoneRot = 0, phoneOverride = 0;
         boolean mouse;
+        boolean mirrorWin;
         String extPkg = "";
 
         static CastState parse(String reply) {
@@ -2424,7 +2535,9 @@ final class PhoneCastBar {
                         case "extTask": s.extTask = Integer.parseInt(v); break;
                         case "extPkg": s.extPkg = "-".equals(v) ? "" : v; break;
                         case "mouse": s.mouse = "1".equals(v); break;
+                        case "mirrorWin": s.mirrorWin = "1".equals(v); break;
                         case "panel": s.panel = Integer.parseInt(v); break;
+                        case "tempFocus": s.tempFocus = Integer.parseInt(v); break;
                         case "rot": s.rot = Integer.parseInt(v); break;
                         case "auto": s.auto = Integer.parseInt(v); break;
                         case "lock": s.lock = Integer.parseInt(v); break;

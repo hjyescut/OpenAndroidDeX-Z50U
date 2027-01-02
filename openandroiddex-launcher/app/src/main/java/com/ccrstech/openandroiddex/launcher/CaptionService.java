@@ -490,6 +490,22 @@ public final class CaptionService extends AccessibilityService {
      */
     private boolean captionsOff;
     private int ticks;
+    /** v20.29: touch-assist clickable targets throttling. */
+    private long lastTargetsAt;
+    private long assistSyncAt;
+    private boolean assistOnSent;
+    private int lastTargetsCount = -1;
+    private int lastTargetsCandidates = -1;
+    /** v20.30: input-method focus follow (see handleInputFocusEvent). */
+    private int inputFocusDisplay = -1;
+    private long inputLastEditableAt;
+    private long inputSessionStart;
+    private boolean inputSawIme;
+    private boolean inputImeVisible;
+    private boolean inputImeQueryInFlight;
+    private int inputImeGen;
+    private long inputImeGoneAt;
+    private long inputSyncAt;
 
     /**
      * taskId -> uptime we started waiting for a shell caption window to host on.
@@ -664,7 +680,11 @@ public final class CaptionService extends AccessibilityService {
             // physical keyboard is connected (canRequestFilterKeyEvents in caption_service.xml).
             info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
                     | AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
-            info.eventTypes = AccessibilityEvent.TYPE_WINDOWS_CHANGED;
+            info.eventTypes = AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                    | AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    | AccessibilityEvent.TYPE_VIEW_FOCUSED
+                    | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+                    | AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED;
             setServiceInfo(info);
         }
         wm = new WmClient();
@@ -707,6 +727,12 @@ public final class CaptionService extends AccessibilityService {
     @Override
     public void onDestroy() {
         running = false;
+        if (inputFocusDisplay >= 0) {
+            inputFocusDisplay = -1;
+            main.removeCallbacks(inputFocusPoll);
+            final WmClient c0 = wm;
+            if (c0 != null) c0.post(() -> c0.tempFocusOff());
+        }
         PhoneCastBar.detach();
         MirrorCastBar.detach();
         live = null;
@@ -774,39 +800,246 @@ public final class CaptionService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event == null) return;
+        int type = event.getEventType();
         // Surface recreation silently orphans an attached overlay, and window changes are
         // when that happens, so re-run the whole reconcile rather than patching one entry.
-        main.removeCallbacks(reconcile);
-        main.post(reconcile);
+        if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            main.removeCallbacks(reconcile);
+            main.post(reconcile);
+        }
+        handleInputFocusEvent(event, type);
+    }
+
+    // ── v20.30: input-method focus follow ──────────────────────────────────
+    //
+    // MyOS 13 only ever gives ONE display the top focused window (AppTasks.focusedDisplay),
+    // and the on-screen keyboard appears on the display that owns focus. When the user taps
+    // a text field on the OTHER display (phone while 键鼠焦点 is on the external desktop, or
+    // an external app while it is pinned to the phone), the keyboard would open on the wrong
+    // display or not at all. Detect an editable accessibility node gaining input focus on
+    // display T, hand focus to T for the duration of the edit (wmd TEMPFOCUS / TempFocus
+    // hold, which also makes PhoneCastBar stop bouncing focus back), and when the field
+    // loses focus or the keyboard is dismissed, release the hold so wmd restores the
+    // previous 键鼠焦点 setting.
+
+    private boolean isEditableEvent(AccessibilityEvent event, int type) {
+        if (type != AccessibilityEvent.TYPE_VIEW_FOCUSED
+                && type != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+                && type != AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
+            return false;
+        }
+        CharSequence cls = event.getClassName();
+        String c = cls == null ? "" : cls.toString();
+        if (c.contains("EditText") || c.contains("TextInput") || c.contains("AutoComplete")) {
+            return true;
+        }
+        try {
+            android.view.accessibility.AccessibilityNodeInfo src = event.getSource();
+            if (src != null && src.isEditable()) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * True display of an accessibility event. MyOS reports getDisplayId() == 0 for events
+     * from app windows on the external display; the event's window id maps reliably
+     * through the per-display accessibility window lists instead.
+     */
+    private int eventDisplay(AccessibilityEvent event) {
+        int wid = event.getWindowId();
+        if (wid >= 0) {
+            try {
+                SparseArray<List<AccessibilityWindowInfo>> all = getWindowsOnAllDisplays();
+                if (all != null) {
+                    for (int k = 0; k < all.size(); k++) {
+                        List<AccessibilityWindowInfo> l = all.valueAt(k);
+                        if (l == null) continue;
+                        for (AccessibilityWindowInfo w : l) {
+                            if (w != null && w.getId() == wid) return all.keyAt(k);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return event.getDisplayId();
+    }
+
+    private void handleInputFocusEvent(AccessibilityEvent event, int type) {
+        if (!running) return;
+        if (type != AccessibilityEvent.TYPE_VIEW_FOCUSED
+                && type != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+                && type != AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
+            return;
+        }
+        int disp = eventDisplay(event);
+        if (disp != 0 && (desktopDisplayId <= 0 || disp != desktopDisplayId)) return;
+        if (!isEditableEvent(event, type)) return;
+        long now = SystemClock.uptimeMillis();
+        inputLastEditableAt = now;
+        if (inputFocusDisplay != disp) {
+            if (inputFocusDisplay >= 0) {
+                trace("input focus moved " + inputFocusDisplay + " -> " + disp);
+            } else {
+                trace("input focus display=" + disp + " (event display=" + event.getDisplayId()
+                        + ") class=" + event.getClassName());
+            }
+            inputFocusDisplay = disp;
+            inputSessionStart = now;
+            inputSawIme = false;
+            inputImeGoneAt = 0;
+            final int d = disp;
+            int tx = -1, ty = -1;
+            try {
+                android.graphics.Rect br = new android.graphics.Rect();
+                android.view.accessibility.AccessibilityNodeInfo src = event.getSource();
+                if (src != null) src.getBoundsInScreen(br);
+                android.graphics.Rect wr = new android.graphics.Rect();
+                boolean haveWin = false;
+                SparseArray<List<AccessibilityWindowInfo>> all = getWindowsOnAllDisplays();
+                List<AccessibilityWindowInfo> l = all == null ? null : all.get(disp);
+                if (l != null) {
+                    int wid = event.getWindowId();
+                    for (AccessibilityWindowInfo w : l) {
+                        if (w != null && w.getId() == wid) {
+                            w.getBoundsInScreen(wr);
+                            haveWin = true;
+                            break;
+                        }
+                    }
+                }
+                if (br.width() > 0 && br.height() > 0
+                        && (!haveWin || wr.contains(br.centerX(), br.centerY()))) {
+                    tx = br.centerX();
+                    ty = br.centerY();
+                } else if (haveWin && wr.width() > 0 && wr.height() > 0) {
+                    // MyOS accessibility sometimes reports node bounds outside the freeform
+                    // window; fall back to the upper-centre of the window (search/input row).
+                    tx = wr.left + wr.width() / 2;
+                    ty = wr.top + Math.min(wr.height() / 3, 96);
+                    trace("input focus fallback tap " + tx + "," + ty + " win=" + wr.toShortString());
+                }
+            } catch (Throwable ignored) {
+            }
+            if (tx >= 0 && ty >= 0) {
+                final int fx = tx, fy = ty;
+                wm.post(() -> wm.tempFocusTap(d, fx, fy));
+            } else {
+                wm.post(() -> wm.tempFocus(d));
+            }
+        }
+        main.removeCallbacks(inputFocusPoll);
+        main.postDelayed(inputFocusPoll, 450);
+    }
+
+    private final Runnable inputFocusPoll = new Runnable() {
+        @Override
+        public void run() {
+            if (!running || inputFocusDisplay < 0) return;
+            final int disp = inputFocusDisplay;
+            long now = SystemClock.uptimeMillis();
+            boolean editableFocused = false;
+            try {
+                SparseArray<List<AccessibilityWindowInfo>> all = getWindowsOnAllDisplays();
+                List<AccessibilityWindowInfo> wins = all == null ? null : all.get(disp);
+                if (wins != null) {
+                    for (AccessibilityWindowInfo w : wins) {
+                        if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                        try {
+                            android.view.accessibility.AccessibilityNodeInfo root = w.getRoot();
+                            if (root != null) {
+                                android.view.accessibility.AccessibilityNodeInfo f =
+                                        root.findFocus(
+                                                android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT);
+                                if (f != null && f.isEditable()) editableFocused = true;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (editableFocused) inputLastEditableAt = now;
+            if (!inputImeQueryInFlight && wm != null) {
+                inputImeQueryInFlight = true;
+                final int gen = ++inputImeGen;
+                final WmClient client = wm;
+                final int d2 = disp;
+                client.post(() -> {
+                    final int vis = client.imeVisible(d2);
+                    main.post(() -> handleImeVisibility(d2, gen, vis));
+                });
+            }
+            boolean end = false;
+            String why = "";
+            int ext = desktopDisplayId;
+            if (disp != 0 && (ext <= 0 || disp != ext)) {
+                end = true;
+                why = "display gone";
+            } else if (!editableFocused && !(inputSawIme && inputImeVisible)
+                    && now - inputLastEditableAt > 1500L) {
+                end = true;
+                why = "editor unfocused";
+            }
+            if (end) {
+                finishInputFocus(why, disp, editableFocused);
+            } else {
+                main.postDelayed(this, 350);
+            }
+        }
+    };
+
+    private void handleImeVisibility(int disp, int gen, int vis) {
+        inputImeQueryInFlight = false;
+        if (!running || gen != inputImeGen || inputFocusDisplay != disp) return;
+        long now = SystemClock.uptimeMillis();
+        if (vis == 1) {
+            inputImeVisible = true;
+            inputSawIme = true;
+            inputImeGoneAt = 0;
+            inputLastEditableAt = now;
+        } else if (vis == 0) {
+            inputImeVisible = false;
+            if (inputSawIme && inputImeGoneAt == 0) inputImeGoneAt = now;
+            if (inputSawIme && now - inputImeGoneAt > 700L) {
+                finishInputFocus("ime hidden", disp, false);
+            }
+        }
+        // vis < 0: wmd unavailable — keep the session, retry on the next poll.
+    }
+
+    private void finishInputFocus(String why, int disp, boolean editable) {
+        if (inputFocusDisplay < 0) return;
+        trace("input end (" + why + ") display=" + disp + " imeSeen=" + inputSawIme
+                + " imeVisible=" + inputImeVisible + " editable=" + editable);
+        inputFocusDisplay = -1;
+        inputSawIme = false;
+        inputImeGoneAt = 0;
+        inputImeVisible = false;
+        inputImeQueryInFlight = false;
+        inputImeGen++;
+        boolean pinPhone = false;
+        try {
+            pinPhone = getSharedPreferences("oad_cast_bar", MODE_PRIVATE)
+                    .getBoolean("pin_phone_focus", false);
+        } catch (Throwable ignored) {
+        }
+        final boolean restorePhone = pinPhone;
+        final WmClient client = wm;
+        if (client != null) {
+            client.post(() -> {
+                client.tempFocusOff();
+                // 键鼠焦点 setting = 手机屏幕: switch back to the phone right away (when the
+                // setting is 外接显示器 PhoneCastBar's own poll brings the desktop back).
+                if (restorePhone) client.focusAny(0);
+            });
+        }
     }
 
     @Override
     public void onInterrupt() {
-    }
-
-    /**
-     * v20.5.5: ESC on the external keyboard exits an OAD fullscreen window. Only consumed when
-     * wmd's chrome is armed on the event's display and an OAD fullscreen entry is active;
-     * otherwise ESC passes through to the app (e.g. HTML5 video's own fullscreen).
-     */
-    @Override
-    protected boolean onKeyEvent(KeyEvent event) {
-        if (event == null || event.getKeyCode() != KeyEvent.KEYCODE_ESCAPE) return false;
-        final int action = event.getAction();
-        if (action == KeyEvent.ACTION_DOWN) {
-            if (escConsumed) return true;
-            if (!chromeFullscreen || chromeDisplay <= 0 || wm == null) return false;
-            escConsumed = true;
-            trace("ESC exits fullscreen (chrome display=" + chromeDisplay + ")");
-            final WmClient client = wm;
-            client.post(() -> client.exitFull());
-            return true;
-        }
-        if (action == KeyEvent.ACTION_UP && escConsumed) {
-            escConsumed = false;
-            return true;
-        }
-        return false;
     }
 
     // ── reconcile ──────────────────────────────────────────────────────────
@@ -881,6 +1114,38 @@ public final class CaptionService extends AccessibilityService {
                     // see WmClient#list. Skipping the pass costs one tick; acting on it
                     // would release every caption and un-pin every minimised window.
                     boolean busy = live != null && applyTasks(display, live);
+                    // v20.29: while 触控辅助 is on, feed clickable bounds from the
+                    // external windows' accessibility trees to wmd's TouchRouter so a tap
+                    // landing just outside a SMALL control snaps onto it.
+                    boolean assistOn = display > 0 && TouchAssist.isEnabled(CaptionService.this);
+                    long assistNow = SystemClock.uptimeMillis();
+                    if (assistNow - assistSyncAt >= 2000L || assistOn != assistOnSent) {
+                        assistSyncAt = assistNow;
+                        // Keep wmd's TouchRouter assist flag in step with the pref: wmd can
+                        // restart without the launcher process noticing (load_config / OADENSURE).
+                        wm.post(() -> wm.touchAssist(assistOn));
+                    }
+                    if (assistOn) {
+                        if (assistNow - lastTargetsAt >= 450L) {
+                            lastTargetsAt = assistNow;
+                            final List<int[]> rects = collectClickableTargets(display);
+                            final int d = display;
+                            wm.post(() -> wm.hitTargets(d, rects));
+                        }
+                    } else if (assistOnSent) {
+                        final int d = display;
+                        wm.post(() -> wm.hitTargets(d, new ArrayList<>()));
+                    }
+                    assistOnSent = assistOn;
+                    long inNow = SystemClock.uptimeMillis();
+                    if (inputFocusDisplay >= 0) {
+                        // Re-assert the hold after a wmd restart (TempFocus lives in wmd).
+                        if (inNow - inputSyncAt >= 1500L) {
+                            inputSyncAt = inNow;
+                            final int idisp = inputFocusDisplay;
+                            wm.post(() -> wm.tempFocus(idisp));
+                        }
+                    }
                     if (live != null && !chromeEvents.isEmpty()) {
                         for (String ev : chromeEvents) handleChromeEvent(ev);
                     }
@@ -911,6 +1176,111 @@ public final class CaptionService extends AccessibilityService {
     private List<AccessibilityWindowInfo> windowsOnDisplay(int display) {
         SparseArray<List<AccessibilityWindowInfo>> all = getWindowsOnAllDisplays();
         return all == null ? null : all.get(display);
+    }
+
+    /**
+     * v20.29: clickable + enabled + visible nodes of the third-party windows on the
+     * external display, in that display's logical pixel coordinates. Bounded (depth/size)
+     * so a WebView-heavy app cannot stall the reconcile tick; runs on the service main
+     * thread (accessibility tree access must).
+     */
+    private List<int[]> collectClickableTargets(int display) {
+        List<int[]> out = new ArrayList<>();
+        SparseArray<List<AccessibilityWindowInfo>> allWins = getWindowsOnAllDisplays();
+        List<AccessibilityWindowInfo> wins = allWins == null ? null : allWins.get(display);
+        if (wins == null) {
+            if (lastTargetsCandidates != 0) {
+                lastTargetsCandidates = 0;
+                trace("assist targets=0 wins=null display=" + display);
+            }
+            return out;
+        }
+        final String self = getPackageName();
+        // Density of the EXTERNAL display (the service's own resources follow the phone
+        // panel, 480dpi, not the desktop display 213dpi).
+        float extDensity = 3f;
+        try {
+            android.hardware.display.DisplayManager dm =
+                    getSystemService(android.hardware.display.DisplayManager.class);
+            android.view.Display dd = dm == null ? null : dm.getDisplay(display);
+            if (dd != null) {
+                extDensity = createDisplayContext(dd).getResources().getDisplayMetrics().density;
+            }
+        } catch (Throwable ignored) {
+        }
+        // Our own launcher window covers the whole desktop as a clickable surface; only its
+        // small controls (taskbar/desktop icons, menu rows) may absorb a tap. Big containers
+        // must not, or they would veto snapping everywhere on the external display.
+        final int absorbMax = Math.round(96f * extDensity);
+        int apps = 0, roots = 0, visitedAll = 0, absorb = 0;
+        for (AccessibilityWindowInfo w : wins) {
+            if (w == null) continue;
+            // Non-application windows (system bars, our wmd title bars and resize strips,
+            // accessibility overlays) are passed through as absorb-only rects: a tap on
+            // them must never be snapped away onto an app control sitting nearby.
+            if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                android.graphics.Rect wr = new android.graphics.Rect();
+                w.getBoundsInScreen(wr);
+                if (wr.width() > 0 && wr.height() > 0 && out.size() < 300) {
+                    out.add(new int[]{wr.left, wr.top, wr.right, wr.bottom, 0});
+                    absorb++;
+                }
+                continue;
+            }
+            apps++;
+            boolean oursWin = false;
+            java.util.List<int[]> winRects = new java.util.ArrayList<>();
+            try {
+                android.view.accessibility.AccessibilityNodeInfo root = w.getRoot();
+                if (root == null) continue;
+                roots++;
+                CharSequence pkg = root.getPackageName();
+                oursWin = pkg != null && self.contentEquals(pkg.toString());
+                java.util.ArrayDeque<android.view.accessibility.AccessibilityNodeInfo> stack =
+                        new java.util.ArrayDeque<>();
+                stack.push(root);
+                int visited = 0;
+                while (!stack.isEmpty() && visited < 1400 && out.size() + winRects.size() < 300) {
+                    android.view.accessibility.AccessibilityNodeInfo n = stack.pop();
+                    visited++;
+                    visitedAll++;
+                    try {
+                        if (n.isVisibleToUser() && n.isEnabled() && n.isClickable()) {
+                            android.graphics.Rect r = new android.graphics.Rect();
+                            n.getBoundsInScreen(r);
+                            if (r.width() > 0 && r.height() > 0
+                                    && r.right > 0 && r.bottom > 0
+                                    && !(oursWin && Math.min(r.width(), r.height()) > absorbMax)) {
+                                winRects.add(new int[]{r.left, r.top, r.right, r.bottom,
+                                        oursWin ? 0 : 1});
+                            }
+                        }
+                        int cnt = n.getChildCount();
+                        for (int k = 0; k < cnt && stack.size() < 900; k++) {
+                            try {
+                                android.view.accessibility.AccessibilityNodeInfo ch = n.getChild(k);
+                                if (ch != null) stack.push(ch);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            for (int[] r : winRects) {
+                if (out.size() >= 300) break;
+                if (r[4] == 0) absorb++;
+                out.add(r);
+            }
+        }
+        int cand = out.size() - absorb;
+        if (cand != lastTargetsCandidates) {
+            lastTargetsCandidates = cand;
+            trace("assist targets=" + cand + " absorb=" + absorb + " wins=" + wins.size()
+                    + " apps=" + apps + " roots=" + roots + " visited=" + visitedAll);
+        }
+        return out;
     }
 
     private List<AccessibilityWindowInfo> windowsOn(int display) {

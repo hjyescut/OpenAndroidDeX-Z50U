@@ -246,6 +246,10 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // v20.28: hide MyOS's own DecorCaptionView strip under our OAD title bar on the
+        // external display (LauncherActivity does this too; SettingsActivity did not, so
+        // the duplicate native maximize/close icons stayed visible below our bar).
+        Z50UCompat.hideFreeformCaption(this);
         // Our own package has no taskbar icon, so this window's only presence
         // there is the tile OwnWindows drives.
         OwnWindows.opened(this);
@@ -332,6 +336,7 @@ public class SettingsActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        Z50UCompat.hideFreeformCaption(this);
         if (narrow != (newConfig.screenWidthDp < NARROW_DP)) buildUi();
         // The resize a Display size that just landed asked for: once it is
         // laid out, the controls that size was picked with come back into view.
@@ -3511,7 +3516,7 @@ public class SettingsActivity extends Activity {
         hero.addView(version);
         // v20.12: this fork's build stack, so 关于与更新 shows what the device actually runs.
         TextView fork = new TextView(this);
-        fork.setText("Z50U fork（nubia NX712J / MyOS 13）· wmd v20.26 · oad-guard v1.8 · 模块 v3.11");
+        fork.setText("Z50U fork（nubia NX712J / MyOS 13）· wmd v20.30 · oad-guard v1.8 · 模块 v3.12");
         fork.setTextColor(theme.textFaint);
         fork.setTextSize(TypedValue.COMPLEX_UNIT_PX, sp(11));
         fork.setGravity(Gravity.CENTER_HORIZONTAL);

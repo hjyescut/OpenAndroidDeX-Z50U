@@ -747,5 +747,41 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Runs a user-launched Docker engine inside a local QEMU virtual machine" />
         </service>
+        <!-- v20.27: phone-side OAD home (app icon + QS tile entry): state, 投屏中心 entry,
+             guard switch, desktop relaunch. Own affinity so it never drags the desktop task. -->
+        <activity
+            android:name=".OadPhoneActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.ccrstech.openandroiddex.launcher.phonehome"
+            android:theme="@style/Theme.OpenAndroidDeX"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboard|keyboardHidden|navigation|uiMode|locale|layoutDirection|fontScale" />
+
+        <!-- v20.27: phone-side guard for the OAD process: low-key foreground service that
+             keeps the 投屏条 accessibility host enabled and asks wmd to relaunch the
+             external desktop whenever it is missing. -->
+        <service
+            android:name=".OadGuardService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the OpenAndroidDeX cast bar and external-desktop session alive on the phone" />
+        </service>
+
+        <!-- v20.27: notification-shade quick-settings tile: OAD entry + guard active state. -->
+        <service
+            android:name=".OadTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_oad_tile"
+            android:label="OAD 投屏"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

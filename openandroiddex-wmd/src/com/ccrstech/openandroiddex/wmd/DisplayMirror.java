@@ -623,6 +623,34 @@ final class DisplayMirror {
         return input;
     }
 
+    // v20.30: touch forwarding for the floating phone-screen mirror window
+    // (PhoneMirrorWindow) into display 0. Same ScreenInput as mirror mode's touch.
+    static void phoneScreenDims(int w, int h) {
+        synchronized (LOCK) {
+            ensureInput().screen(w, h);
+        }
+    }
+
+    static void phoneMirrorPointer(boolean down, int px, int py) {
+        synchronized (LOCK) {
+            ensureInput().pointer(px, py, down ? MotionEvent.BUTTON_PRIMARY : 0, 0);
+        }
+    }
+
+    static void phoneMirrorCancel() {
+        synchronized (LOCK) {
+            ensureInput().cancel();
+        }
+    }
+
+    /** External display's logical layer stack for the phone mirror window's picture layer. */
+    static int externalLayerStack() {
+        synchronized (LOCK) {
+            Ext d = activeExt != null ? activeExt : external();
+            return d != null ? d.layerStack : -1;
+        }
+    }
+
     private static void startPicture(Ext d, PhoneScreen ps) {
         if (layer == null || layerW != d.w || layerH != d.h || layerStack != d.layerStack) {
             makeLayer(d);
@@ -679,6 +707,7 @@ final class DisplayMirror {
                 startPicture(d, ps);
                 activeExt = d;
                 mode = "mirror";
+                PhoneMirrorWindow.setMirrorMode(true);
                 // v20.25: if "follow phone gravity" is enabled (and not locked), pick the
                 // external rotation matching the phone's attitude right away.
                 applyAutoRotationLocked(false);
@@ -701,6 +730,7 @@ final class DisplayMirror {
             if (videoCropActive || !videoCrop.isEmpty()) clearVideoCropLocked(d);
             mode = "tv";
             activeExt = d;
+            PhoneMirrorWindow.setMirrorMode(false);
             // v20.25: phone-display size/dpi adaptation is mirror-only; restore on leaving.
             PhoneDisplay.restoreAll();
             return stateLine();
@@ -730,6 +760,20 @@ final class DisplayMirror {
             sleep(80);
         }
         return false;
+    }
+
+    /** v20.27: make sure the OAD desktop task is alive on the external display (any mode). */
+    static String ensureDesktop() {
+        synchronized (LOCK) {
+            Ext d = external();
+            if (d == null) return "ERR no external display";
+            if (dispState != DS_READY || readyDisplayId != d.id) {
+                return "ERR display_not_ready id=" + d.id + " state=" + stateName(dispState);
+            }
+            activeExt = d;
+            if (!ensureLauncher(d)) return "ERR launcher not ready on display " + d.id;
+            return "OK " + d.id;
+        }
     }
 
     static String castApp(String pkg) {
